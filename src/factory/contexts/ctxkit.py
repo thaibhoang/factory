@@ -86,8 +86,8 @@ class CtxkitContext:
         h = h.model_copy(update={"id": res.id, "created": self.native.clock.now()})
         return _finalize(h, list(res.finding_ids))  # ctxkit numbers findings itself
 
-    def checks_passed(self, project: ProjectRef, worktree: Path, subject: str) -> None:
-        self.native.checks_passed(project, worktree, subject)
+    def checks_passed(self, project: ProjectRef, worktree: Path, subject: str, role: str) -> None:
+        self.native.checks_passed(project, worktree, subject, role)
 
     def route(self, project: ProjectRef, worktree: Path, h: Handoff) -> str:
         if h.from_role == SYSTEM:

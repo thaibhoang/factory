@@ -4,7 +4,7 @@ plugins: []
 runner: {kind: claude_code, binary: claude, extra_args: [], permission_mode: dontAsk, restrict_tools: true,
          exclude_dynamic_prompt: true}
 worker: {kind: simple}
-max_visits: 4
+max_visits_without_progress: 4
 context: {kind: "null", pack_budget_tokens: 6000}
 projects: {}
 roles:

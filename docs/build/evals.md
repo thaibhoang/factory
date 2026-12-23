@@ -5,7 +5,7 @@ and recurring review findings turn into cheap deterministic checks.
 
 ## evals (`src/factory/evals/`, `golden/`)
 1. **Golden task format** `golden/<suite>/<task>/`: `task.yaml` (`id`, `stack`, `start_role` dev|ba,
-   `subject`, `spec` text or files, `budget_usd`, `max_rounds`, `tags`), `repo/` (seed repo files, turned into a
+   `subject`, `spec` text or files, `budget_usd`, `max_visits_without_progress` (optional config override), `tags`), `repo/` (seed repo files, turned into a
    tmp git repo at run time), `hidden/` (acceptance tests copied in **after** the factory finishes — the agent
    never sees them), `expect.yaml` (`must_pass: [hidden test cmd]`, optional `must_not_change: [globs]`).
 2. Suites: `golden/smoke/` — 3 tiny Go tasks (add a function with edge cases; fix a bug given a failing test;

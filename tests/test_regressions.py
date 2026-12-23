@@ -230,7 +230,7 @@ def test_max_visits_caps_ping_pong_without_repeated_ids(tmp_path: Path) -> None:
     assert nexts == ["dev", "dev", "dev", "dev", "human"]
     assert [c.role for c in r.calls].count("gate_code") == 4  # the 5th gate run never started
     reason = o.s.store.events.list(kind="escalated")[-1].data["reason"]
-    assert "max_visits 4" in reason
+    assert "max_visits_without_progress 4" in reason
 
 
 def test_handoff_accepted_event_carries_findings(tmp_path: Path) -> None:
@@ -464,3 +464,90 @@ def test_join_key_changes_with_a_new_task_wave(tmp_path: Path) -> None:
     second = o.run_stage(stage_job(T2, "qa"))
     keys = {j.idempotency_key for j in o.s.queue.jobs() if j.id in first.enqueued + second.enqueued}  # type: ignore[attr-defined]
     assert len(first.enqueued) == 1 and len(second.enqueued) == 1 and len(keys) == 2
+
+
+# -- round 4 (reviewer repros R11-R12)
+
+F = "FEAT-012"
+
+
+def test_R11_pm_run_closes_devs_failing_verify_findings(tmp_path: Path) -> None:
+    """verify.md: after_agent runs for dev and qa only (returns None for pm). dev's build is red and dev says
+    blocked -> pm on the task. pm 'passed every check' (no outcome at all), so checks_passed closes V-build:
+    the next dev pack has no 'Factory checks failed' note and the finding's rounds restart from 0."""
+    o = _orch(tmp_path)
+    bad = GateOutcome(
+        passed=False, summary="build red", findings=[Finding(id="V-build", sev="major", msg="undefined: H")]
+    )
+    o.s.hooks.add_after_agent(lambda c, r, h: bad if c.plan.role in ("dev", "qa") else None)
+    r = _r(o)
+    r.add("dev", ho(T1, "dev", "pm", "blocked", open=["which SMS provider?"]), subject=T1)
+    r.add("pm", ho(T1, "pm", "dev", "ready_for_dev"), subject=T1)
+    o.run_stage(stage_job(T1, "dev"))  # red build + blocked -> pm (synthetic recorded first)
+    o.run_stage(stage_job(T1, "pm"))  # pm answers; no verify outcome for pm
+    p = o.cfg.project("demo")
+    fs = [(f.id, f.state) for f in o.s.context.findings(p, p.repo_path, T1)]
+    assert fs == [(f"{T1}.V-build", "open")], fs
+    assert "V-build" in o.s.context.pack(p, p.repo_path, "dev", T1, {}).notes
+
+
+def test_R12_healthy_feature_hits_max_visits_at_the_join(tmp_path: Path) -> None:
+    """Flow per the prompts: gate_spec approved -> pm -> tech plan_ready -> pm needs_review -> gate_plan
+    changes_requested (x2, back to pm) -> approved -> dev -> gate_code -> qa done -> join pm.
+    pm is a hub role: its 5th stage on the feature is the join; it must not count as a loop."""
+    o = _orch(tmp_path)
+    r = _r(o)
+    r.add("gate_spec", ho(F, "gate_spec", "pm", "approved"), subject=F)
+    r.add("pm", ho(F, "pm", "tech", "ready_for_plan"), subject=F)
+    r.add("tech", ho(F, "tech", "pm", "plan_ready"), subject=F)
+    for _ in range(3):
+        r.add("pm", ho(F, "pm", "gate_plan", "needs_review", refs=[T1]), subject=F)
+    cr = [{"sev": "minor", "msg": "split the task"}]
+    r.add("gate_plan", ho(F, "gate_plan", "pm", "changes_requested", findings=cr), subject=F)
+    r.add("gate_plan", ho(F, "gate_plan", "pm", "changes_requested", findings=cr), subject=F)
+    r.add("gate_plan", ho(F, "gate_plan", "dev", "approved"), subject=F)
+    r.add("dev", ho(T1, "dev", "gate_code", "ready_for_review", verify=V), subject=T1)
+    r.add("gate_code", ho(T1, "gate_code", "qa", "approved"), subject=T1)
+    r.add("qa", ho(T1, "qa", "pm", "done", verify=V), subject=T1)
+    r.add("pm", ho(F, "pm", "human", "needs_human", open=["feature done, export + PR"]), subject=F)
+    seq = [
+        (F, "gate_spec"),
+        (F, "pm"),
+        (F, "tech"),
+        (F, "pm"),
+        (F, "gate_plan"),
+        (F, "pm"),
+        (F, "gate_plan"),
+        (F, "pm"),
+        (F, "gate_plan"),
+        (T1, "dev"),
+        (T1, "gate_code"),
+        (T1, "qa"),
+    ]
+    for subj, role in seq:
+        o.run_stage(stage_job(subj, role))
+    o.run_stage(stage_job(F, "pm"))  # the join
+    assert [c.role for c in r.calls].count("pm") == 5, "join pm never ran"
+    reasons = [e.data.get("reason", "") for e in o.s.store.events.list(kind="escalated")]
+    assert not any("max_visits" in x for x in reasons), reasons
+    done = o.s.store.events.list(kind="feature.done")
+    assert [e.subject for e in done] == [F] and done[0].data["tasks"] == [T1]
+    causes = [e.data["cause"] for e in o.s.store.events.list(kind="escalated")]
+    assert causes == ["needs_human"]
+
+
+def test_human_resume_gets_a_fresh_visit_budget(tmp_path: Path) -> None:
+    o = _orch(tmp_path, max_visits_without_progress=2)
+    r = _r(o)
+    for _ in range(4):
+        r.add("dev", ho(T1, "dev", "pm", "blocked"), subject=T1)
+        r.add("pm", ho(T1, "pm", "dev", "ready_for_dev"), subject=T1)
+    o.run_stage(stage_job(T1, "dev"))
+    o.run_stage(stage_job(T1, "pm"))
+    o.run_stage(stage_job(T1, "dev"))
+    o.run_stage(stage_job(T1, "pm"))
+    capped = o.run_stage(stage_job(T1, "dev"))  # 3rd dev stage without progress → human, not run
+    assert capped.next_role == "human" and [c.role for c in r.calls].count("dev") == 2
+    assert o.s.store.events.list(kind="escalated")[-1].data["cause"] == "max_visits"
+    resumed = o.run_stage(stage_job(T1, "dev"))  # a human re-enqueues: fresh budget
+    assert resumed.next_role == "pm" and [c.role for c in r.calls].count("dev") == 3

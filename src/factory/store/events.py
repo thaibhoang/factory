@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import json
 from datetime import datetime
 
@@ -31,6 +32,17 @@ class EventRepo:
                 ),
             )
 
+    def subject_tree(self, project: str, subject: str, kinds: list[str]) -> list[Event]:
+        """Events of `kinds` on `subject` and, for a feature `FEAT-NNN`, on its tasks `T-NNN-*`, in order."""
+        sql = (
+            f"SELECT * FROM events WHERE project=? AND kind IN ({','.join('?' * len(kinds))}) AND (subject=?"
+        )
+        params = [project, *kinds, subject]
+        if subject.startswith("FEAT-"):
+            sql += " OR subject LIKE ?"
+            params.append("T-" + subject[len("FEAT-") :] + "-%")
+        return self._rows(sql + ") ORDER BY seq", tuple(params))
+
     def list(
         self,
         *,
@@ -48,6 +60,9 @@ class EventRepo:
         sql += " ORDER BY seq"
         if limit:
             sql += f" LIMIT {int(limit)}"
+        return self._rows(sql, tuple(params))
+
+    def _rows(self, sql: str, params: tuple[object, ...]) -> builtins.list[Event]:
         return [
             Event(
                 id=r["id"],
@@ -60,5 +75,5 @@ class EventRepo:
                 job_id=r["job_id"],
                 data=json.loads(r["data"]),
             )
-            for r in self.db.query(sql, tuple(params))
+            for r in self.db.query(sql, params)
         ]

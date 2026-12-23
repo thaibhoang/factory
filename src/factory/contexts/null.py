@@ -61,7 +61,11 @@ class NullContext:
             last = self.latest_handoff(project, worktree, feat)
         if last is not None:
             parts.append(f"## Latest handoff ({last.id})\n```yaml\n{note_text(last)}```\n")
-        open_f = [f for f in self.findings(project, worktree, subject) if f.state != "closed"]
+        open_f = [  # verify/anticheat findings travel in `notes`, as with every provider
+            f
+            for f in self.findings(project, worktree, subject)
+            if f.state != "closed" and f.source not in DETERMINISTIC_SOURCES
+        ]
         if open_f:
             lines = [
                 f"- {f.id} [{f.sev}] {f.ref or ''} {f.msg} (state {f.state}, rounds {f.rounds})"
@@ -90,6 +94,7 @@ class NullContext:
             hash=hashlib.sha256(body.encode()).hexdigest()[:16],
             overflow=overflow,
             push=True,
+            notes=self.verify_notes(project.name, subject),
         )
 
     @staticmethod
@@ -150,7 +155,8 @@ class NullContext:
             for f in h.findings:
                 prev = self.repo.finding(project, f.id)
                 rounds = prev[0].rounds + 1 if prev and prev[0].state != "closed" else 0
-                f = f.model_copy(update={"state": "open", "rounds": rounds, "opened_by": SYSTEM})
+                opener = f"{SYSTEM}:{h.to_role}"  # whose run failed the check
+                f = f.model_copy(update={"state": "open", "rounds": rounds, "opened_by": opener})
                 self.repo.put_finding(project, f, claim=None, now=now)
                 out.append(f)
             return out
@@ -229,15 +235,13 @@ class NullContext:
         lines = [f"- {f.id} [{f.sev}] {f.ref} {f.msg} (rounds {f.rounds})" for f in open_f]
         return "## Factory checks failed — fix these first\n" + "\n".join(lines) + "\n"
 
-    def checks_passed(self, project: ProjectRef, worktree: Path, subject: str) -> None:
-        self.close_deterministic(project.name, subject)
-
-    def close_deterministic(self, project: str, subject: str) -> None:
-        """Close open verify/anticheat findings of `subject` (the author's last run passed the checks)."""
-        now = self.clock.now()
-        for f, claim in self.repo.findings(project, subject):
-            if f.source in DETERMINISTIC_SOURCES and f.state != "closed":
-                self.repo.put_finding(project, f.model_copy(update={"state": "closed"}), claim=claim, now=now)
+    def checks_passed(self, project: ProjectRef, worktree: Path, subject: str, role: str) -> None:
+        """`role`'s run on `subject` passed every check: close verify/anticheat findings sent back to it."""
+        now, opener = self.clock.now(), f"{SYSTEM}:{role}"
+        for f, claim in self.repo.findings(project.name, subject):
+            if f.source in DETERMINISTIC_SOURCES and f.state != "closed" and f.opened_by == opener:
+                closed = f.model_copy(update={"state": "closed"})
+                self.repo.put_finding(project.name, closed, claim=claim, now=now)
 
     def route(self, project: ProjectRef, worktree: Path, h: Handoff) -> str:
         if h.status == NEEDS_HUMAN:

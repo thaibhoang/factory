@@ -135,6 +135,7 @@ def test_R9_agent_stored_handoff_closes_verify_findings(repo: Path, tmp_path: Pa
     o = Orchestrator(
         cfg, make_services(tmp_path, cfg, store=store, clock=clock, context=ctx, runner=StoringRunner())
     )
+    o.s.hooks.add_after_agent(lambda c, r, h: GateOutcome(passed=True))  # this run's build is green
     proj = cfg.project("demo")
 
     fail = GateOutcome(passed=False, findings=[Finding(id="V-build", sev="major", msg="undefined: Handle")])

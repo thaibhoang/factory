@@ -76,7 +76,7 @@ class ContextProvider(Protocol):   # `project` scopes the store: subject IDs rep
     def submit_handoff(self, project, worktree, h: Handoff) -> Handoff: ...  # id + stored finding ids; HandoffError
     def route(self, project, worktree, h: Handoff) -> str: ...               # next role or "human"
     def findings(self, project, worktree, subject) -> list[Finding]: ...
-    def checks_passed(self, project, worktree, subject) -> None: ...         # close open verify/anticheat findings
+    def checks_passed(self, project, worktree, subject, role) -> None: ...   # close verify findings sent to role
     def tasks(self, project, worktree, feature) -> dict[str, str]: ...       # task -> todo|doing|review|qa|done|blocked
 class Sandbox(Protocol):
     def exec(self, spec: ExecSpec) -> ExecResult: ...   # ExecSpec: argv|shell, cwd(worktree), env, timeout_s,
@@ -178,8 +178,10 @@ repos `.runs`, `.events`, `.context`); blocks put their repos in their own `stor
    `status: verify_failed`, findings = outcome findings (source `verify`/`anticheat`), so the LLM gate is
    never called on code that does not build/test. Counts as a round for escalation: verify findings need a
    **stable `id`** (else one is derived from `source|ref|msg`); a repeat of an open id gets `rounds += 1`. They
-   close when an author run passes every `after_agent` check: the orchestrator calls
-   `context.checks_passed` (also when the agent stored its handoff itself). System handoffs are stored natively even under
+   are stored with `opened_by = "system:<role>"` and close only when a run of **that role** gets at least one
+   `after_agent` outcome and all pass: the orchestrator calls `context.checks_passed(…, role)` (also when the
+   agent stored its handoff itself). A run no check looked at (e.g. pm) closes nothing. Open verify findings
+   always travel in `Pack.notes`, with every provider. System handoffs are stored natively even under
    ctxkit (not a ctxkit role); `Pack.notes` brings them back to the agent. Failed outcomes always emit
    `after_agent.failed`. An author handoff asking for help (`blocked`, `needs_human`, `open`) is kept; the
    synthetic handoff is submitted just before it, so the failing findings and their rounds are recorded. On a non-author run (gates) a failed outcome escalates to `human`.
@@ -198,9 +200,18 @@ included). The event log is the source of truth for trace/learning, also under c
 Escalation (native `NullContext` and ctxkit alike): a blocker/major finding with `rounds ≥ 2` → `human`.
 NullContext replay = ctxkit's, plus: a gate re-listing a not-closed id adds a round (never resets) and keeps
 the worst severity; a new finding never reuses an existing id; an approval closes the open findings its own
-role opened (`opened_by`). Loop cap (orchestrator, any context, one rule for every cycle): a role runs at most
-`max_visits` (default 4) stages per subject (counted from `route.decided` events); the next stage of that role
-escalates to `human` **before** running.
+role opened (`opened_by`).
+
+Loop cap (orchestrator, any context, one rule for every cycle): `max_visits_without_progress` (default 4). Count
+the `route.decided` stages of the role on the subject since the subject's last **progress**. Progress is a
+`handoff.accepted` with status `approved|done|spec_ready|plan_ready`, on the subject or (for a feature) on one
+of its tasks. An `escalated` event on the subject also resets the count, so a human resume gets a fresh
+budget. When the count is ≥ the cap, the stage escalates **before** running. Hub roles do not trip it, e.g. the
+pm join after qa `done`.
+
+Every `escalated` event has `data.cause` ∈ `needs_human | max_visits | rounds | denied | overflow |
+no_handoff | after_agent | submit`, plus a free-text `reason`. `feature.done` (data `tasks`) is emitted on the
+feature when its last task is done and the pm join is enqueued.
 Routing table = ctxkit `handoff_to` defaults (ba: spec_ready→pm, needs_review→gate_spec; pm: ready_for_plan→
 tech, ready_for_dev→dev, needs_review→gate_plan; tech: plan_ready→pm, needs_review→gate_plan; dev:
 ready_for_review→gate_code, blocked→pm; gate_spec: approved→pm, changes_requested→ba; gate_plan: approved→dev,
@@ -221,7 +232,7 @@ runner: {kind: claude_code, binary: claude, extra_args: [], permission_mode: don
          restrict_tools: true, exclude_dynamic_prompt: true}  # fake: + script: F
 context: {kind: "null", pack_budget_tokens: 6000}  # "null" | ctxkit (unquoted null is accepted too)
 worker: {kind: simple}            # worker provider (queue block adds a durable one)
-max_visits: 4                     # stages per (subject, role); the next one goes to a human instead
+max_visits_without_progress: 4    # stages per (subject, role) without progress; the next goes to a human
 projects:
   demo: {repo_path: /srv/repos/demo, base_branch: main, stack: go}
 roles:

@@ -27,8 +27,9 @@ context:
 worker:
   kind: simple
 
-# Loop cap: a role runs at most this many stages per subject; the next one goes to a human instead.
-max_visits: 4
+# Loop cap: a role runs at most this many stages on a subject without progress (approved/done/spec_ready/
+# plan_ready on it or its tasks, or a human resume); the next one goes to a human instead of running.
+max_visits_without_progress: 4
 
 # Projects the factory works on (repo_path may be relative to this file). stack = verify profile name.
 projects:

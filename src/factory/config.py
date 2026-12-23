@@ -78,9 +78,10 @@ class FactoryConfig(_Strict):
     projects: dict[str, ProjectConfig] = Field(default_factory=dict)
     roles: dict[str, RoleConfig] = Field(default_factory=dict)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
-    # Loop cap: a role runs at most this many stages on one subject; the next one escalates to a human
-    # instead of running. Catches every cycle (dev↔gate, gate→qa→dev, blocked↔pm, verify loops).
-    max_visits: int = 4
+    # Loop cap: a role runs at most this many stages on one subject without progress (an approved/done/
+    # spec_ready/plan_ready handoff on the subject or one of its tasks, or a human resume after escalation);
+    # the next one escalates to a human instead of running. One rule for every cycle.
+    max_visits_without_progress: int = 4
 
     _sections: dict[str, Any] = PrivateAttr(default_factory=dict)
     _raw_sections: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)

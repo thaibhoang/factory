@@ -40,6 +40,11 @@ log = logging.getLogger(__name__)
 
 FIXUP_MAX_TURNS = 5
 NO_RETRY_STATUSES = frozenset({"killed", "timeout", "budget"})  # no handoff can come out of these
+# a handoff with one of these statuses moves its subject forward (resets the no-progress loop cap)
+PROGRESS_STATUSES = frozenset({"approved", "done", "spec_ready", "plan_ready"})
+ESCALATION_CAUSES = frozenset(
+    {"needs_human", "max_visits", "rounds", "denied", "overflow", "no_handoff", "after_agent", "submit"}
+)
 DISPATCHABLE = frozenset({"todo", "blocked"})  # task states a gate_plan approval (re)sends to dev
 CARRY_PAYLOAD = ("worktree", "base")  # payload keys inherited by the next stage job
 PLAN_OVERRIDES = ("model", "effort", "max_turns", "timeout_s", "max_cost_usd")
@@ -113,10 +118,11 @@ class Orchestrator:
         worktree = Path(job.payload.get("worktree") or project.repo_path)
         plan = self._plan(job, project, worktree)
         self._emit(ev.RUN_PLANNED, plan, job, model=plan.model, effort=plan.effort, max_turns=plan.max_turns)
-        visits = self._visits(project.name, plan.subject, plan.role)
-        if visits >= self.cfg.max_visits:  # general loop cap: no role runs more than N stages per subject
-            reason = f"max_visits {self.cfg.max_visits} reached for {plan.role} on {plan.subject}"
-            self._emit(ev.ESCALATED, plan, job, reason=reason, visits=visits)
+        cap = self.cfg.max_visits_without_progress
+        visits = self._visits_without_progress(project.name, plan.subject, plan.role)
+        if visits >= cap:  # loop cap: this role keeps coming back to the subject and nothing moves forward
+            reason = f"max_visits_without_progress {cap} reached for {plan.role} on {plan.subject}"
+            self._escalate(plan, job, "max_visits", reason, visits=visits)
             return self._human(plan, None, "escalated")
         ctx = StageCtx(job=job, project=project, plan=plan, worktree=worktree, services=self.s, cfg=self.cfg)
         gated = self._plan_run(plan, ctx, job)
@@ -129,7 +135,7 @@ class Orchestrator:
         ctxp = self.s.context
         pack = ctxp.pack(project, worktree, plan.role, plan.subject, job.payload)
         if pack.overflow:
-            self._emit(ev.ESCALATED, plan, job, reason="pack overflow", pack_tokens=pack.tokens)
+            self._escalate(plan, job, "overflow", "pack overflow", pack_tokens=pack.tokens)
             return self._human(plan, None, "escalated")
 
         before = ctxp.latest_handoff(project, worktree, plan.subject)
@@ -162,11 +168,12 @@ class Orchestrator:
             handoff, stored, errors = self._collect(project, worktree, plan, result, before)
         if handoff is None:
             self._emit(ev.HANDOFF_INVALID, plan, job, errors=errors[:10], run_status=result.status)
-            self._emit(ev.ESCALATED, plan, job, reason=f"no valid handoff (run {result.status})")
+            self._escalate(plan, job, "no_handoff", f"no valid handoff (run {result.status})")
             return self._human(plan, None, "escalated")
 
         verify_failed = False
-        failed = [o for o in self.s.hooks.run_after_agent(ctx, result, handoff) if not o.passed]
+        outcomes = self.s.hooks.run_after_agent(ctx, result, handoff)
+        failed = [o for o in outcomes if not o.passed]
         if failed:
             self._emit(
                 ev.AFTER_AGENT_FAILED,
@@ -176,7 +183,7 @@ class Orchestrator:
                 findings=[_finding_data(f) for o in failed for f in o.findings],
             )
             if plan.role not in AUTHOR_ROLES:  # fail closed: a gate run that broke a check is not trusted
-                self._emit(ev.ESCALATED, plan, job, reason="after_agent failed on a non-author run")
+                self._escalate(plan, job, "after_agent", "after_agent failed on a non-author run")
                 return self._human(plan, None, "escalated")
             synthetic = synthetic_handoff(plan.subject, plan.role, failed)
             if _asks_for_help(handoff):
@@ -186,8 +193,8 @@ class Orchestrator:
                     return self._human(plan, None, "escalated")
             else:
                 handoff, stored, verify_failed = synthetic, False, True
-        elif plan.role in AUTHOR_ROLES:
-            ctxp.checks_passed(project, worktree, plan.subject)  # also when the agent stored the handoff
+        elif outcomes and plan.role in AUTHOR_ROLES:  # checked and passed (no outcome = nothing was checked)
+            ctxp.checks_passed(project, worktree, plan.subject, plan.role)  # also for agent-stored handoffs
         if not stored:
             submitted = self._submit(project, worktree, plan, job, handoff)
             if submitted is None:
@@ -199,10 +206,12 @@ class Orchestrator:
         self.s.store.runs.set_handoff(plan.run_id, handoff.id)
 
         next_role = ctxp.route(project, worktree, handoff)
-        reason = f"routed to human after {handoff.status}"
         self._emit(ev.ROUTE_DECIDED, plan, job, handoff_id=handoff.id, next_role=next_role)
         if next_role == HUMAN:
-            self._emit(ev.ESCALATED, plan, job, reason=reason, handoff_id=handoff.id)
+            asked = handoff.status == NEEDS_HUMAN or (bool(handoff.open) and plan.role == "pm")
+            cause = "needs_human" if asked else "rounds"  # otherwise the context escalated a repeated finding
+            reason = f"routed to human after {handoff.status}"
+            self._escalate(plan, job, cause, reason, handoff_id=handoff.id)
             return self._human(plan, handoff.id, "escalated")
         enqueued = self._enqueue_next(job, plan, project, worktree, handoff, next_role)
         return StageResult(
@@ -220,17 +229,30 @@ class Orchestrator:
             self._emit(ev.RUN_DENIED, plan, job, reason=e.reason)
             if not e.escalate:
                 return StageResult(run_id=plan.run_id, handoff_id=None, next_role=None, status="denied")
-            self._emit(ev.ESCALATED, plan, job, reason=f"run denied: {e.reason}")
+            self._escalate(plan, job, "denied", f"run denied: {e.reason}")
             return self._human(plan, None, "denied")
 
     @staticmethod
     def _human(plan: RunPlan, handoff_id: str | None, status: Any) -> StageResult:
         return StageResult(run_id=plan.run_id, handoff_id=handoff_id, next_role=HUMAN, status=status)
 
-    def _visits(self, project: str, subject: str, role: str) -> int:
-        """Stages of `role` on `subject` that reached routing so far (the loop cap counts these)."""
-        events = self.s.store.events.list(kind=ev.ROUTE_DECIDED, project=project, subject=subject)
-        return sum(1 for e in events if e.role == role)
+    def _visits_without_progress(self, project: str, subject: str, role: str) -> int:
+        """Stages of `role` on `subject` since the subject last moved forward: a progress handoff on it or on
+        one of its tasks (PROGRESS_STATUSES), or an escalation (a human resumes with a fresh budget)."""
+        kinds = [ev.ROUTE_DECIDED, ev.HANDOFF_ACCEPTED, ev.ESCALATED]
+        n = 0
+        for e in self.s.store.events.subject_tree(project, subject, kinds):
+            progress = e.kind == ev.HANDOFF_ACCEPTED and e.data.get("status") in PROGRESS_STATUSES
+            if progress or (e.kind == ev.ESCALATED and e.subject == subject):
+                n = 0
+            elif e.kind == ev.ROUTE_DECIDED and e.subject == subject and e.role == role:
+                n += 1
+        return n
+
+    def _escalate(self, plan: RunPlan, job: Job, cause: str, reason: str, **data: Any) -> None:
+        """`escalated` event; `cause` ∈ ESCALATION_CAUSES for metrics, `reason` for humans."""
+        assert cause in ESCALATION_CAUSES, cause
+        self._emit(ev.ESCALATED, plan, job, cause=cause, reason=reason, **data)
 
     def _submit(
         self, project: ProjectRef, worktree: Path, plan: RunPlan, job: Job, h: Handoff
@@ -240,7 +262,7 @@ class Orchestrator:
             stored = self.s.context.submit_handoff(project, worktree, h)
         except HandoffError as e:
             self._emit(ev.HANDOFF_INVALID, plan, job, errors=e.errors[:10])
-            self._emit(ev.ESCALATED, plan, job, reason="handoff rejected at submit")
+            self._escalate(plan, job, "submit", "handoff rejected at submit")
             return None
         self._accepted(plan, job, stored)
         return stored
@@ -398,6 +420,9 @@ class Orchestrator:
             pending = sorted(t for t, st in tasks.items() if st != "done")
             self._emit(ev.TASK_DONE, plan, job, task=h.subject, pending=pending)
             if not pending:  # join: the feature goes back to pm once every task is done
+                self.emit(
+                    ev.FEATURE_DONE, project=project.name, subject=feat, job_id=job.id, tasks=sorted(tasks)
+                )
                 done = hashlib.sha1(",".join(sorted(tasks)).encode()).hexdigest()[:8]  # new wave → new key
                 subjects = [(feat, f"{feat}:{next_role}:tasks-done:{done}")]
         else:
