@@ -31,4 +31,9 @@ steps:
      timeout_s: 300, parser: rubocop}
   - {name: zeitwerk, cmd: 'ruby bin/rails zeitwerk:check', when: 'test -f bin/rails', timeout_s: 300}
   - {name: test, kind: test, cmd: 'bundle exec rspec {tests}', collect: 'bundle exec rspec --dry-run {tests}',
-     scope: changed, timeout_s: 900, parser: rspec, evidence: '\b([1-9]\d*) examples?, 0 failures'}
+     scope: changed, timeout_s: 900, parser: rspec, evidence: '\b([1-9]\d*) examples?, 0 failures', when: 'test -d spec'}
+  # Minitest (Rails default) when the repo has no spec/: collect = compile the test files (no DB, no run).
+  - {name: test-minitest, kind: test, cmd: 'bin/rails test {tests}',
+     collect: 'ruby -e "ARGV.each { |f| RubyVM::InstructionSequence.compile_file(f) }" {tests}',
+     scope: changed, timeout_s: 900, when: 'test ! -d spec && test -d test',
+     evidence: '\b([1-9]\d*) runs, \d+ assertions, 0 failures, 0 errors'}

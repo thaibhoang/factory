@@ -181,3 +181,13 @@ def test_fakegit_attach_conflict_abort(tmp_path: Path) -> None:
     fg.merge_abort(tmp_path)
     assert fg.aborts == [tmp_path]
     assert fg.merge_no_ff(tmp_path, "other", "m")
+
+
+def test_pm_ready_for_dev_on_a_feature_fans_out_its_new_tasks(tmp_path: Path) -> None:
+    """pm at the join adds a follow-up task and sends the feature to dev: the task goes out."""
+    F, T3 = "FEAT-012", "T-012-03"
+    o = _meta_orch(tmp_path, {})
+    _r(o).add("pm", ho(F, "pm", "dev", "ready_for_dev", refs=[T3]), subject=F)
+    res = o.run_stage(stage_job(F, "pm"))
+    jobs = [j for j in o.s.queue.jobs() if j.id in res.enqueued]  # type: ignore[attr-defined]
+    assert [(j.subject, j.role) for j in jobs] == [(T3, "dev")]

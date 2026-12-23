@@ -314,5 +314,19 @@ def test_guards_deny_the_state_dir(tmp_path: Path) -> None:
     assert load("guard_write").decide(ev_w, cfg, str(tmp_path / "wt"))
     ev_b = {"tool_input": {"command": f"cat {state}/verify/pins/demo/T.json"}, "cwd": str(tmp_path)}
     assert load("guard_bash").decide(ev_b, cfg, str(tmp_path / "wt"))
+    # the agent's own worktree lives under the state dir: writable, by absolute path too
+    wt = state / "wt" / "demo" / "T-001-01"
+    ev_own = {"tool_input": {"file_path": str(wt / "app.rb")}, "cwd": str(wt)}
+    assert load("guard_write").decide(ev_own, cfg, str(wt)) is None
+    assert (
+        load("guard_bash").decide(
+            {"tool_input": {"command": f"ruby -c {wt}/app.rb"}, "cwd": str(wt)}, cfg, str(wt)
+        )
+        is None
+    )
+    escape = {"tool_input": {"command": f"cat {wt}/../../../factory.db"}, "cwd": str(wt)}
+    assert load("guard_bash").decide(escape, cfg, str(wt))
+    other = {"tool_input": {"file_path": str(state / "factory.db")}, "cwd": str(wt)}
+    assert load("guard_write").decide(other, cfg, str(wt))
     assert VerifyConfig().install_hooks is True
     assert json.dumps(cfg)  # config shape used by install_hooks

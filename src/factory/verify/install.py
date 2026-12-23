@@ -1,5 +1,8 @@
 """`factory verify install-hooks`: merge the factory's Claude Code hooks into
-`<worktree>/.claude/settings.json` (idempotent) and write their config `.claude/factory-hooks.json`.
+`<worktree>/.claude/settings.local.json` (idempotent) and write their config `.claude/factory-hooks.json`.
+Local settings, not `settings.json`: a repo often tracks `settings.json` (e.g. ctxkit's project hooks), and
+the hook commands hold this machine's absolute paths, so they must never be committed (both files go to
+`info/exclude`, which only works for untracked files).
 The anti-cheat accepts these two files only when they are exactly what this module renders."""
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ def _hooks_dir() -> Path:
 
 HOOKS_DIR = _hooks_dir()
 PYTHON = "python3"
-SETTINGS = ".claude/settings.json"
+SETTINGS = ".claude/settings.local.json"
 HOOK_CONFIG = ".claude/factory-hooks.json"
 ALWAYS_PROTECTED = (".claude/**", ".factory/**")
 ENTRIES = (  # (event, matcher, script)
