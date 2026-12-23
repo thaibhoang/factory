@@ -1,0 +1,236 @@
+"""Durable queue tables (queue block): jobs, control flags, task merges. All queue SQL lives here."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections import Counter
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from factory.models import Job
+from factory.store.db import Database
+
+_FMT = "%Y-%m-%dT%H:%M:%S.%fZ"
+_COLS = (
+    "id, kind, project, subject, role, payload, state, attempts, max_attempts, not_before, priority,"
+    " idempotency_key, lease_owner, lease_until, last_error"
+)
+
+
+def ts(dt: datetime) -> str:
+    """Sortable text timestamp (UTC, microseconds)."""
+    return dt.astimezone(UTC).strftime(_FMT)
+
+
+def _dt(s: str | None) -> datetime | None:
+    return datetime.strptime(s, _FMT).replace(tzinfo=UTC) if s else None
+
+
+def _job(r: sqlite3.Row) -> Job:
+    return Job(
+        id=r["id"],
+        kind=r["kind"],
+        project=r["project"],
+        subject=r["subject"],
+        role=r["role"],
+        payload=json.loads(r["payload"]),
+        state=r["state"],
+        attempts=r["attempts"],
+        max_attempts=r["max_attempts"],
+        not_before=_dt(r["not_before"]),
+        priority=r["priority"],
+        idempotency_key=r["idempotency_key"],
+        lease_owner=r["lease_owner"],
+        lease_until=_dt(r["lease_until"]),
+        last_error=r["last_error"],
+    )
+
+
+@dataclass(frozen=True)
+class LeaseCounts:
+    """Jobs currently leased: total, per project, per kind."""
+
+    total: int
+    project: Counter[str]
+    kind: Counter[str]
+
+
+class QueueRepo:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    # -- jobs
+    def insert(self, job: Job, now: datetime) -> Job:
+        """Insert unless the idempotency key (or id) exists; returns the stored job either way."""
+        with self.db.tx() as c:
+            c.execute(
+                f"INSERT INTO queue_jobs({_COLS}, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                (
+                    job.id,
+                    job.kind,
+                    job.project,
+                    job.subject,
+                    job.role,
+                    json.dumps(job.payload),
+                    "queued",
+                    0,
+                    job.max_attempts,
+                    ts(job.not_before) if job.not_before else None,
+                    job.priority,
+                    job.idempotency_key,
+                    None,
+                    None,
+                    None,
+                    ts(now),
+                    ts(now),
+                ),
+            )
+            if job.idempotency_key:
+                r = c.execute(
+                    f"SELECT {_COLS} FROM queue_jobs WHERE idempotency_key=?", (job.idempotency_key,)
+                ).fetchone()
+            else:
+                r = c.execute(f"SELECT {_COLS} FROM queue_jobs WHERE id=?", (job.id,)).fetchone()
+            return _job(r)
+
+    def get(self, job_id: str) -> Job | None:
+        rows = self.db.query(f"SELECT {_COLS} FROM queue_jobs WHERE id=?", (job_id,))
+        return _job(rows[0]) if rows else None
+
+    def jobs(self, *, state: str | None = None, project: str | None = None, limit: int = 1000) -> list[Job]:
+        sql = f"SELECT {_COLS} FROM queue_jobs WHERE (? IS NULL OR state=?) AND (? IS NULL OR project=?)"
+        rows = self.db.query(sql + " ORDER BY id LIMIT ?", (state, state, project, project, limit))
+        return [_job(r) for r in rows]
+
+    def subject_jobs(self, project: str, subject_like: str, *, kind: str, role: str) -> list[Job]:
+        """Jobs of one kind/role whose subject matches a LIKE pattern (fan-out: the tasks of a feature)."""
+        rows = self.db.query(
+            f"SELECT {_COLS} FROM queue_jobs WHERE project=? AND subject LIKE ? AND kind=? AND role=?"
+            " ORDER BY id",
+            (project, subject_like, kind, role),
+        )
+        return [_job(r) for r in rows]
+
+    def reap(self, now: datetime) -> list[str]:
+        """Expired leases → queued again (or dead when out of attempts). Returns the reaped job ids."""
+        with self.db.tx() as c:
+            rows = c.execute(
+                "UPDATE queue_jobs SET"
+                " state = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,"
+                " last_error='lease expired (owner ' || COALESCE(lease_owner, '?') || ')',"
+                " lease_owner=NULL, lease_until=NULL, updated_at=?"
+                " WHERE state='leased' AND lease_until <= ? RETURNING id",
+                (ts(now), ts(now)),
+            ).fetchall()
+            return [r["id"] for r in rows]
+
+    def candidates(self, kinds: list[str], now: datetime, limit: int) -> list[Job]:
+        """Ready queued jobs in lease order: priority, then not_before, then id."""
+        marks = ",".join("?" * len(kinds))
+        rows = self.db.query(
+            f"SELECT {_COLS} FROM queue_jobs WHERE state='queued' AND kind IN ({marks})"
+            " AND (not_before IS NULL OR not_before <= ?) ORDER BY priority DESC, not_before, id LIMIT ?",
+            (*kinds, ts(now), limit),
+        )
+        return [_job(r) for r in rows]
+
+    def take(self, job_id: str, owner: str, until: datetime, now: datetime) -> Job | None:
+        """The lease itself: one UPDATE … RETURNING, only if the job is still queued."""
+        with self.db.tx() as c:
+            r = c.execute(
+                "UPDATE queue_jobs SET state='leased', attempts=attempts+1, lease_owner=?, lease_until=?,"
+                f" updated_at=? WHERE id=? AND state='queued' RETURNING {_COLS}",
+                (owner, ts(until), ts(now), job_id),
+            ).fetchone()
+            return _job(r) if r else None
+
+    def leased_counts(self) -> LeaseCounts:
+        rows = self.db.query(
+            "SELECT project, kind, COUNT(*) AS n FROM queue_jobs WHERE state='leased' GROUP BY project, kind"
+        )
+        project: Counter[str] = Counter()
+        kind: Counter[str] = Counter()
+        for r in rows:
+            project[r["project"]] += r["n"]
+            kind[r["kind"]] += r["n"]
+        return LeaseCounts(total=sum(project.values()), project=project, kind=kind)
+
+    def heartbeat(self, job_id: str, owner: str, until: datetime, now: datetime) -> bool:
+        with self.db.tx() as c:
+            n = c.execute(
+                "UPDATE queue_jobs SET lease_until=?, updated_at=?"
+                " WHERE id=? AND state='leased' AND lease_owner=?",
+                (ts(until), ts(now), job_id, owner),
+            ).rowcount
+            return n == 1
+
+    def settle(
+        self,
+        job_id: str,
+        owner: str | None,
+        state: str,
+        now: datetime,
+        *,
+        error: str | None = None,
+        not_before: datetime | None = None,
+    ) -> bool:
+        """Leased job → `state`. With `owner`, only if that owner still holds the lease."""
+        with self.db.tx() as c:
+            n = c.execute(
+                "UPDATE queue_jobs SET state=?, last_error=COALESCE(?, last_error), not_before=COALESCE(?,"
+                " not_before), lease_owner=NULL, lease_until=NULL, updated_at=?"
+                " WHERE id=? AND state='leased' AND (? IS NULL OR lease_owner=?)",
+                (
+                    state,
+                    error,
+                    ts(not_before) if not_before else None,
+                    ts(now),
+                    job_id,
+                    owner,
+                    owner,
+                ),
+            ).rowcount
+            return n == 1
+
+    def cancel(self, job_id: str, now: datetime) -> bool:
+        with self.db.tx() as c:
+            n = c.execute(
+                "UPDATE queue_jobs SET state='cancelled', lease_owner=NULL, lease_until=NULL, updated_at=?"
+                " WHERE id=? AND state IN ('queued', 'leased')",
+                (ts(now), job_id),
+            ).rowcount
+            return n == 1
+
+    def state_counts(self) -> dict[str, int]:
+        rows = self.db.query("SELECT state, COUNT(*) AS n FROM queue_jobs GROUP BY state")
+        return {r["state"]: r["n"] for r in rows}
+
+    # -- control flags
+    def get_flag(self, key: str) -> str | None:
+        rows = self.db.query("SELECT value FROM queue_control WHERE key=?", (key,))
+        return str(rows[0]["value"]) if rows else None
+
+    def set_flag(self, key: str, value: str) -> None:
+        with self.db.tx() as c:
+            c.execute(
+                "INSERT INTO queue_control(key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    # -- merges (fan-out gating)
+    def record_merge(self, project: str, feature: str, task: str, sha: str, now: datetime) -> None:
+        with self.db.tx() as c:
+            c.execute(
+                "INSERT INTO queue_merges(project, task, feature, sha, merged_at) VALUES (?,?,?,?,?)"
+                " ON CONFLICT(project, task) DO UPDATE SET sha=excluded.sha, merged_at=excluded.merged_at",
+                (project, task, feature, sha, ts(now)),
+            )
+
+    def merged_tasks(self, project: str, feature: str) -> set[str]:
+        rows = self.db.query(
+            "SELECT task FROM queue_merges WHERE project=? AND feature=?", (project, feature)
+        )
+        return {r["task"] for r in rows}

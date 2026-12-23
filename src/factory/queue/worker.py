@@ -1,0 +1,205 @@
+"""`DurableWorker` (worker provider `durable`): N threads leasing from the durable queue, heartbeats while a
+stage runs, per-task worktrees, merge of finished tasks before the join, graceful SIGTERM/SIGINT (no new
+leases; running jobs finish). Several `factory worker` processes may share one DB."""
+
+from __future__ import annotations
+
+import logging
+import signal
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from types import FrameType
+from typing import Any
+
+from factory import events as ev
+from factory.models import FEATURE_RE, TASK_RE, Job, ProjectRef, StageResult, feature_of
+from factory.queue.mergeq import MergeQueue, plugin_verifier
+from factory.queue.sqlite import QueueConfig, SqliteQueue
+from factory.queue.worktrees import WorktreeManager
+from factory.worker import owner_name
+
+log = logging.getLogger(__name__)
+
+MERGE_DONE = "merge.done"
+MERGE_FAILED = "merge.failed"  # data: task, feature, reason, detail, route="human", cancelled
+
+
+class DurableWorker:
+    def __init__(self, cfg: QueueConfig, worktrees_root: Path) -> None:
+        self.cfg = cfg
+        self.root = worktrees_root
+        self.stop = threading.Event()
+        self._count_lock = threading.Lock()
+        self._leased = 0
+
+    # -- Worker port
+    def work(self, orch: Any, *, once: bool = False, max_jobs: int | None = None) -> int:
+        q = orch.s.queue
+        if not isinstance(q, SqliteQueue):
+            raise TypeError("worker kind 'durable' needs the durable queue (queue: {kind: sqlite})")
+        self.stop.clear()
+        self._leased = 0
+        n_threads = 1 if once else self.cfg.workers
+        with self._signals():
+            threads = [
+                threading.Thread(target=self._loop, args=(orch, q, i, once, max_jobs), name=f"worker-{i}")
+                for i in range(n_threads)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                while t.is_alive():
+                    t.join(0.2)  # short joins keep the main thread responsive to signals
+        return self._leased
+
+    @contextmanager
+    def _signals(self) -> Iterator[None]:
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+
+        def handler(signum: int, frame: FrameType | None) -> None:
+            log.info("signal %s: no new leases; finishing running jobs", signum)
+            self.stop.set()
+
+        old = {s: signal.signal(s, handler) for s in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            yield
+        finally:
+            for s, h in old.items():
+                signal.signal(s, h)
+
+    def _take_slot(self, max_jobs: int | None) -> bool:
+        with self._count_lock:
+            if max_jobs is not None and self._leased >= max_jobs:
+                return False
+            self._leased += 1
+            return True
+
+    def _give_back_slot(self) -> None:
+        with self._count_lock:
+            self._leased -= 1
+
+    def _loop(self, orch: Any, q: SqliteQueue, i: int, once: bool, max_jobs: int | None) -> None:
+        owner = f"{owner_name()}:{i}"
+        while not self.stop.is_set():
+            if q.paused():
+                log.info("queue paused: %s stops", owner)
+                return
+            if not self._take_slot(max_jobs):
+                return
+            job = q.lease(owner, ["stage"], self.cfg.lease_s)
+            if job is None:
+                self._give_back_slot()
+                if once:
+                    return
+                self.stop.wait(self.cfg.poll_s)
+                continue
+            try:
+                self.run_job(orch, q, job, owner)
+            except Exception:  # never let one job kill the thread
+                log.exception("job %s: worker error", job.id)
+            if once:
+                return
+
+    # -- one job
+    def run_job(self, orch: Any, q: SqliteQueue, job: Job, owner: str) -> StageResult | None:
+        emit = orch.emit
+        base = {"project": job.project, "subject": job.subject, "role": job.role, "job_id": job.id}
+        emit(ev.JOB_LEASED, **base, attempt=job.attempts, owner=owner)
+        done = threading.Event()
+        beat = threading.Thread(target=self._heartbeat, args=(q, job.id, owner, done), daemon=True)
+        beat.start()
+        try:
+            project = orch.cfg.project(job.project)
+            mgr = self._worktrees(orch)
+            job = self._place(mgr, project, job)
+            feature_lock = (
+                mgr.lock(project, job.subject) if mgr and FEATURE_RE.match(job.subject) else nullcontext()
+            )
+            with feature_lock:
+                res: StageResult = orch.run_stage(job)
+            if mgr is not None:
+                self._after(orch, mgr, project, job, res)
+        except Exception as e:
+            log.exception("stage job %s crashed", job.id)
+            err = f"{type(e).__name__}: {e}"
+            q.fail(job.id, err, retry=True, owner=owner)
+            emit(ev.JOB_FAILED, **base, error=err[:500])
+            return None
+        finally:
+            done.set()
+            beat.join()
+        q.complete(job.id, owner=owner)
+        emit(ev.JOB_DONE, **base, status=res.status, next_role=res.next_role)
+        return res
+
+    def _heartbeat(self, q: SqliteQueue, job_id: str, owner: str, done: threading.Event) -> None:
+        while not done.wait(self.cfg.heartbeat_s):
+            try:
+                if not q.heartbeat(job_id, owner, self.cfg.lease_s):
+                    log.warning("job %s: lease lost by %s", job_id, owner)
+                    return
+            except Exception:
+                log.exception("job %s: heartbeat failed", job_id)
+
+    def _worktrees(self, orch: Any) -> WorktreeManager | None:
+        if not self.cfg.worktrees:
+            return None
+        return WorktreeManager(orch.s.git, orch.s.proc, self.root)
+
+    @staticmethod
+    def _place(mgr: WorktreeManager | None, project: ProjectRef, job: Job) -> Job:
+        """Feature/task subjects run in their own worktree (the payload's worktree is replaced)."""
+        if mgr is None or not (FEATURE_RE.match(job.subject) or TASK_RE.match(job.subject)):
+            return job
+        feature = feature_of(job.subject)
+        assert feature is not None
+        with mgr.lock(project, feature):  # serialises creation of the shared feature worktree
+            wt = mgr.ensure(project, job.subject)
+        payload = {**job.payload, "worktree": str(wt)}
+        if "base" not in payload and TASK_RE.match(job.subject):  # diff base for verify: the fork point
+            payload["base"] = mgr.git.rev_parse(mgr.path(project, feature), "HEAD")
+        return job.model_copy(update={"payload": payload})
+
+    def _after(
+        self, orch: Any, mgr: WorktreeManager, project: ProjectRef, job: Job, res: StageResult
+    ) -> None:
+        """qa `done` on a task (routed to pm) → merge the task into its feature before the join runs."""
+        if not (
+            job.role == "qa"
+            and TASK_RE.match(job.subject)
+            and res.status == "routed"
+            and res.next_role == "pm"
+        ):
+            return
+        feature = feature_of(job.subject)
+        mq = MergeQueue(
+            orch.s.git,
+            orch.s.proc,
+            orch.s.sandbox,
+            mgr,
+            verifier=plugin_verifier(list(orch.cfg.plugins)),
+            fallback_verify=self.cfg.merge_verify,
+        )
+        out = mq.merge_task(project, job.subject)
+        data = {
+            "project": job.project,
+            "subject": job.subject,
+            "job_id": job.id,
+            "task": job.subject,
+            "feature": feature,
+        }
+        if out.ok:
+            assert out.sha is not None and feature is not None
+            q = orch.s.queue
+            q.repo.record_merge(job.project, feature, job.subject, out.sha, orch.s.clock.now())
+            orch.emit(MERGE_DONE, **data, sha=out.sha)
+            mgr.remove(project, job.subject)
+            return
+        cancelled = [j for j in res.enqueued if orch.s.queue.cancel(j)]  # no join on an unmerged task
+        orch.emit(
+            MERGE_FAILED, **data, reason=out.reason, detail=out.detail, route="human", cancelled=cancelled
+        )
