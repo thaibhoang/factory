@@ -27,17 +27,13 @@ $EDITOR factory.yaml       # projects, roles, plugins, block sections
 uv run factory doctor      # config, claude, git, state dir (prints no secrets)
 ```
 
-Config path: `--config FILE`, else `$FACTORY_CONFIG`, else `./factory.yaml`. The example has `plugins: []`.
-A production config turns on every block:
+Config path: `--config FILE`, else `$FACTORY_CONFIG`, else `./factory.yaml`. The example ships the production
+set: every block, the durable worker on the sqlite queue, the docker sandbox. Edit at least:
 
 ```yaml
-plugins: [factory.verify, factory.cost, factory.trace, factory.sandbox, factory.queue,
-          factory.evals, factory.learning]
-worker: {kind: durable}            # the queue block's worker
-queue: {kind: sqlite}
-sandbox: {kind: docker}            # local = no isolation (dev machines only)
 projects:
   demo: {repo_path: /srv/repos/demo, base_branch: main, stack: go}   # stack = verify profile
+sandbox: {kind: docker}            # local = no isolation (dev machines without Docker only)
 ```
 
 Each block's section and its defaults are documented in `factory.example.yaml`. Unknown keys are errors.

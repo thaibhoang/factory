@@ -48,9 +48,14 @@ def test_evals_absolute_golden_dir_allowed_other_absolute_paths_exit_2(tmp_path:
     check_isolated({"evals": {"golden_dir": str(golden)}})  # a read-only input: fine
     with pytest.raises(ConfigError):
         check_isolated({"learning": {"proposals_dir": "/srv/proposals"}})
-    doc = {"state_dir": "./state", "runner": {"kind": "fake"}, "projects": {},
-           "plugins": ["factory.evals", "factory.learning"],
-           "evals": {"golden_dir": str(golden)}, "learning": {"proposals_dir": str(tmp_path / "p")}}  # fmt: skip
+    doc = {
+        "state_dir": "./state",
+        "runner": {"kind": "fake"},
+        "projects": {},
+        "plugins": ["factory.evals", "factory.learning"],
+        "evals": {"golden_dir": str(golden)},
+        "learning": {"proposals_dir": str(tmp_path / "p")},
+    }
     cfg = tmp_path / "factory.yaml"
     cfg.write_text(yaml.safe_dump(doc))
     args = ["--config", str(cfg), "evals", "run", "--suite", "smoke", "--variant", "v", "--fake"]
@@ -58,3 +63,21 @@ def test_evals_absolute_golden_dir_allowed_other_absolute_paths_exit_2(tmp_path:
                          cwd=tmp_path, timeout=120)  # fmt: skip
     assert res.returncode == 2, res.stderr
     assert "proposals_dir" in res.stderr and "Traceback" not in res.stderr, res.stderr
+
+
+def test_example_config_loads_as_shipped_with_every_block(tmp_path: Path) -> None:
+    from factory.config import load_config
+    from factory.queue.sqlite import SqliteQueue
+    from factory.queue.worker import DurableWorker
+    from factory.sandbox.docker import DockerSandbox
+
+    text = (Path(__file__).resolve().parents[2] / "factory.example.yaml").read_text(encoding="utf-8")
+    (tmp_path / "factory.yaml").write_text(text)
+    cfg = load_config(tmp_path / "factory.yaml")
+    assert [p.rsplit(".", 1)[1] for p in cfg.plugins] == [
+        "verify", "cost", "trace", "sandbox", "queue", "evals", "learning"
+    ]  # fmt: skip
+    s = make_services(tmp_path, cfg)
+    assert isinstance(s.queue, SqliteQueue) and isinstance(s.worker, DurableWorker)
+    assert isinstance(s.sandbox, DockerSandbox)
+    s.store.close()

@@ -16,6 +16,7 @@ pytestmark = pytest.mark.skipif(shutil.which("go") is None, reason="needs the go
 PLUGINS = [f"factory.{p}" for p in ("verify", "cost", "trace", "sandbox", "queue", "evals", "learning")]
 
 
+@pytest.mark.timeout(900)
 def test_smoke_suite_good_solutions_pass_under_verify(tmp_path: Path) -> None:
     doc = {"state_dir": "./state", "plugins": PLUGINS, "runner": {"kind": "fake"}, "projects": {},
            "sandbox": {"kind": "local"}, "queue": {"kind": "sqlite"}}  # fmt: skip
