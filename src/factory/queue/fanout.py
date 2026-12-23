@@ -108,10 +108,13 @@ def plan_batches(tasks: Iterable[TaskDecl]) -> list[list[str]]:
 
 def waiting_for(task: str, tasks: Iterable[TaskDecl], merged: set[str]) -> list[str]:
     """Tasks of earlier batches not merged yet; `task` may run now iff this is empty."""
+    tasks = list(tasks)
+    known = {t.id for t in tasks}
+    unknown = [d for t in tasks if t.id == task for d in t.after if d not in known and d not in merged]
     earlier: list[str] = []
     for batch in plan_batches(tasks):
         if task in batch:
-            return [t for t in earlier if t not in merged]
+            return [t for t in earlier if t not in merged] + unknown  # a dependency without a job waits too
         earlier += batch
     return []  # not part of the plan: nothing to wait for
 

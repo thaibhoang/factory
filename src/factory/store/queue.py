@@ -170,6 +170,14 @@ class QueueRepo:
             kind[r["kind"]] += r["n"]
         return LeaseCounts(total=sum(project.values()), project=project, kind=kind)
 
+    def leased_on(self, project: str, subject: str) -> str | None:
+        """Id of a leased job on (project, subject), if any."""
+        rows = self.db.query(
+            "SELECT id FROM queue_jobs WHERE state='leased' AND project=? AND subject=? LIMIT 1",
+            (project, subject),
+        )
+        return str(rows[0]["id"]) if rows else None
+
     def heartbeat(self, job_id: str, owner: str, until: datetime, now: datetime) -> bool:
         with self.db.tx() as c:
             n = c.execute(

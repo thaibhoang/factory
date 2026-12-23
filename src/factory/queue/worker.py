@@ -46,6 +46,12 @@ class DurableWorker:
             raise TypeError("worker kind 'durable' needs the durable queue (queue: {kind: sqlite})")
         self.stop.clear()
         self._leased = 0
+        reap = getattr(orch.s.sandbox, "reap_orphans", None)  # docker sandbox: containers of dead workers
+        if callable(reap):
+            try:
+                reap()
+            except Exception:
+                log.exception("sandbox reap failed")
         n_threads = 1 if once else self.cfg.workers
         with self._signals():
             threads = [
@@ -143,11 +149,15 @@ class DurableWorker:
     def _run_stage(
         self, orch: Any, mgr: WorktreeManager | None, project: ProjectRef, job: Job
     ) -> StageResult:
+        q: SqliteQueue = orch.s.queue
         if mgr is None or not FEATURE_RE.match(job.subject):
-            res: StageResult = orch.run_stage(job)
+            with q.staged(job):  # the jobs this stage enqueues land together, keyed by this job
+                res: StageResult = orch.run_stage(job)
             return res
         with mgr.lock(project, job.subject):  # feature stages, task forks and merges never overlap
-            res = orch.run_stage(job)
+            mgr.abort_interrupted(mgr.path(project, job.subject))  # never run on (or commit) a half merge
+            with q.staged(job):  # fan-out: every dev job of the batch appears in one transaction
+                res = orch.run_stage(job)
             try:  # the stage's output (spec, plan) becomes part of the feature branch tasks fork from
                 mgr.git.commit_all(
                     mgr.path(project, job.subject), commit_message(job.subject, f"{job.role} output")
@@ -216,6 +226,9 @@ class DurableWorker:
         feature = feature_of(job.subject)
         assert feature is not None
         data = {"project": job.project, "subject": job.subject, "role": job.role, "job_id": job.id}
+        q: SqliteQueue = orch.s.queue
+        if job.subject in q.repo.merged_tasks(job.project, feature):  # verified and recorded before a crash
+            return
         try:
             mq = MergeQueue(
                 orch.s.git,
@@ -228,13 +241,18 @@ class DurableWorker:
             out = mq.merge_task(project, job.subject)
             if out.ok:
                 assert out.sha is not None
-                orch.s.queue.repo.record_merge(job.project, feature, job.subject, out.sha, orch.s.clock.now())
+                q.repo.record_merge(job.project, feature, job.subject, out.sha, orch.s.clock.now())
                 orch.emit(TASK_MERGED, **data, task=job.subject, feature=feature, sha=out.sha)
-                mgr.remove(project, job.subject)
-                return
         except Exception as e:
             log.exception("merge of %s failed", job.subject)
             out = MergeOutcome(False, reason="error", detail=f"{type(e).__name__}: {e}"[:1000])
+        else:
+            if out.ok:
+                try:  # the merge is recorded: a failed cleanup is only logged
+                    mgr.remove(project, job.subject)
+                except Exception:
+                    log.exception("removing the worktree of merged task %s failed", job.subject)
+                return
         merge = {"task": job.subject, "feature": feature}
         orch.emit(MERGE_FAILED, **data, **merge, reason=out.reason, detail=out.detail, route="human")
         why = f"merge of {job.subject} into {feature} failed ({out.reason}): {out.detail[:300]}"

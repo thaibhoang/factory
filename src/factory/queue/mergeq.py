@@ -68,13 +68,15 @@ class MergeQueue:
         self.fallback_verify = fallback_verify if fallback_verify is not None else ["make", "verify"]
 
     def merge_task(self, project: ProjectRef, task: str) -> MergeOutcome:
+        """Merge and verify `task`. `ok` means verify passed for exactly `sha` (the caller records that)."""
         feature = feature_of(task)
         if feature is None or feature == task:
             raise ValueError(f"not a task id: {task!r}")
         with self.worktrees.lock(project, feature):
             try:
-                task_wt = self.worktrees.ensure(project, task)
                 feat_wt = self.worktrees.ensure(project, feature)
+                self.worktrees.abort_interrupted(feat_wt)  # a merge cut short (crash mid-verify) restarts
+                task_wt = self.worktrees.ensure(project, task)
                 self.git.commit_all(task_wt, commit_message(task, "work"))
                 self.git.commit_all(feat_wt, commit_message(feature, "before merging " + task))
             except GitError as e:
@@ -89,8 +91,10 @@ class MergeQueue:
             if r.exit_code != 0:
                 self._abort(feat_wt)
                 return MergeOutcome(False, reason="conflict", detail=(r.stdout + r.stderr).strip()[-1000:])
-            if not self.worktrees.in_merge(feat_wt):  # nothing new on the task branch
-                return MergeOutcome(True, sha=before, detail="already merged")
+            if not self.worktrees.in_merge(
+                feat_wt
+            ):  # merged before (crash after the merge commit): verify it
+                return self._verify_head(project, feat_wt, task)
             try:
                 passed, summary = self._verify(project, feat_wt, before)
                 if not passed:
@@ -104,7 +108,32 @@ class MergeQueue:
                 raise
             return MergeOutcome(True, sha=self.git.rev_parse(feat_wt, "HEAD"), detail=summary[-1000:])
 
+    def _verify_head(self, project: ProjectRef, wt: Path, task: str) -> MergeOutcome:
+        """The task is already in the feature branch but nothing recorded a verify pass: verify the commit
+        that is checked out (it contains the merge). Red → the caller escalates; nothing is reverted."""
+        head = self.git.rev_parse(wt, "HEAD")
+        tip = self.git.rev_parse(wt, branch_of(task))
+        log_ = self.proc.run(["git", "log", "--merges", "--format=%H %P", "-n", "200"], cwd=wt, timeout_s=60)
+        base = next(
+            (ln.split()[1] for ln in log_.stdout.splitlines() if tip in ln.split()[2:]), head
+        )  # first parent of the merge commit of `task`
+        passed, summary = self._verify(project, wt, base)
+        if not passed:
+            return MergeOutcome(
+                False, reason="verify", detail=("merged earlier, verify red: " + summary)[-1000:]
+            )
+        return MergeOutcome(True, sha=head, detail=("merged earlier, verified now: " + summary)[-1000:])
+
     def _verify(self, project: ProjectRef, wt: Path, base: str) -> tuple[bool, str]:
+        """Verify on the (clean but for the merge) tree; files verify leaves behind are removed, so a later
+        factory commit does not pick them up."""
+        before = set(self.worktrees.untracked(wt))
+        try:
+            return self._run_verify(project, wt, base)
+        finally:
+            self.worktrees.remove_files(wt, sorted(set(self.worktrees.untracked(wt)) - before))
+
+    def _run_verify(self, project: ProjectRef, wt: Path, base: str) -> tuple[bool, str]:
         if self.verifier is not None:
             return self.verifier(project, wt, base)
         if not self.fallback_verify or not (wt / "Makefile").is_file():

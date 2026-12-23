@@ -116,7 +116,7 @@ def test_heartbeat_extends_and_only_for_owner(queue: SqliteQueue, clock: FakeClo
 
 def test_reap_requeues_expired_and_kills_exhausted(queue: SqliteQueue, clock: FakeClock) -> None:
     a = queue.enqueue(qjob(id="A", max_attempts=3))
-    b = queue.enqueue(qjob(id="B", max_attempts=1))
+    b = queue.enqueue(qjob(id="B", subject="FEAT-002", max_attempts=1))
     queue.lease("w", ["stage"], 5)
     queue.lease("w", ["stage"], 5)
     clock.advance(6)
@@ -290,3 +290,34 @@ def test_enqueue_takes_fanout_declarations_from_task_card(queue: SqliteQueue) ->
     assert queue.enqueue(qjob(id="D", subject="T-001-03", payload={"files": ["z"]})).payload == {
         "files": ["z"]
     }
+
+
+def test_staged_enqueue_is_atomic_and_keyed_by_parent(queue: SqliteQueue) -> None:
+    parent = qjob(id="GP", subject="FEAT-001", role="gate_plan")
+    with queue.staged(parent):
+        a = queue.enqueue(qjob(subject="T-001-01", idempotency_key="T-001-01:dev:H1"))
+        queue.enqueue(qjob(subject="T-001-02", idempotency_key="T-001-02:dev:H1"))
+        join = queue.enqueue(qjob(subject="FEAT-001", role="pm", idempotency_key="FEAT-001:pm:tasks-done:ab"))
+        assert queue.jobs() == []  # nothing visible until the stage returns
+    assert a.idempotency_key == "T-001-01:dev:from:GP" and join.idempotency_key == "FEAT-001:pm:tasks-done:ab"
+    assert len(queue.jobs()) == 3
+    with queue.staged(parent):  # the same gate_plan job re-run after a crash: a new handoff id, same jobs
+        queue.enqueue(qjob(subject="T-001-01", idempotency_key="T-001-01:dev:H2"))
+    assert len(queue.jobs()) == 3
+
+    try:
+        with queue.staged(qjob(id="X", subject="FEAT-002")):
+            queue.enqueue(qjob(subject="T-002-01"))
+            raise RuntimeError("stage crashed")
+    except RuntimeError:
+        pass
+    assert len(queue.jobs()) == 3  # a crashed stage enqueues nothing
+    assert queue.enqueue(qjob(id="Y", subject="FEAT-003")).id == "Y"  # staging is over
+
+
+def test_unknown_after_dependency_waits(queue: SqliteQueue, clock: FakeClock) -> None:
+    queue.enqueue(qjob(id="J1", subject="T-001-01", payload={"files": ["a"], "after": ["T-001-09"]}))
+    assert queue.lease("w", ["stage"], 60) is None
+    assert "T-001-09" in (queue.hold_reason(queue.get("J1")) or "")  # type: ignore[arg-type]
+    queue.repo.record_merge("demo", "FEAT-001", "T-001-09", "x", clock.now())
+    assert queue.lease("w", ["stage"], 60) is not None

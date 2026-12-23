@@ -87,3 +87,13 @@ def doctor() -> None:
         typer.echo(f"[{'ok' if ok else 'FAIL'}] {name}{': ' + detail if detail else ''}")
     if not all(ok for _, ok, _ in checks):
         raise typer.Exit(1)
+
+
+@app.command()
+def reap() -> None:
+    """Kill sandbox containers left behind by dead worker processes on this host."""
+    from factory.sandbox.docker import DockerSandbox
+    from factory.system import SubprocessProc
+
+    killed = DockerSandbox(SubprocessProc(), _section()).reap_orphans()
+    typer.echo(f"killed {len(killed)} orphaned sandbox containers")

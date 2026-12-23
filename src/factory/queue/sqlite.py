@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import random
-from collections.abc import Callable, Mapping
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ log = logging.getLogger(__name__)
 
 PAUSED = "paused"
 SCAN = 200  # candidates per page while looking for an admissible job
+JOIN_MARK = ":tasks-done:"  # in the key of the orchestrator's pm join on a feature
 TaskMeta = Callable[[str, str], Mapping[str, Any]]  # (project, task) -> task card ({} unknown)
 JOB_DEAD = "job.dead"  # data: error, attempts (out of attempts: reaped lease or failed retry)
 
@@ -69,10 +72,38 @@ class SqliteQueue:
         self.rng = rng or random.Random()
         self.events = events
         self.task_meta: TaskMeta | None = None  # set by the plugin's register (ContextProvider.task_meta)
+        self._staging = threading.local()  # per worker thread: jobs enqueued by the running stage
 
     # -- JobQueue port
     def enqueue(self, job: Job) -> Job:
         job = self._with_decls(job)
+        if not job.id:
+            job = job.model_copy(update={"id": new_id("J", self.clock.now())})
+        parent: Job | None = getattr(self._staging, "parent", None)
+        if parent is not None:  # inside `staged`: buffered, written at the end in one transaction
+            key = job.idempotency_key or ""
+            if JOIN_MARK not in key:  # the join keeps its key: two qa stages may both trigger it
+                job = job.model_copy(update={"idempotency_key": f"{job.subject}:{job.role}:from:{parent.id}"})
+            self._staging.buffer.append(job)
+            return job
+        return self._insert(job)
+
+    @contextmanager
+    def staged(self, parent: Job) -> Iterator[None]:
+        """Run a stage with its enqueues staged: on success they are written in ONE transaction (a fan-out
+        batch appears at once, holds included), keyed by (subject, role, parent job) — a re-run of the same
+        parent job after a crash enqueues nothing new. On an exception nothing is enqueued (it retries)."""
+        self._staging.parent, self._staging.buffer = parent, []
+        try:
+            yield
+            buffered: list[Job] = self._staging.buffer
+        finally:
+            self._staging.parent, self._staging.buffer = None, []
+        with self.repo.db.tx():
+            for job in buffered:
+                self._insert(job)
+
+    def _insert(self, job: Job) -> Job:
         for _ in range(3):
             if not job.id:
                 job = job.model_copy(update={"id": new_id("J", self.clock.now())})
@@ -223,7 +254,12 @@ class SqliteQueue:
     def hold_reason(self, job: Job) -> str | None:
         """Why a queued job may not be leased yet, or None. Join: a pm stage on a feature waits until every
         task of the feature that has a job is merged. Fan-out: a dev task waits for earlier batches."""
-        if job.kind != "stage" or not self.cfg.worktrees:
+        if job.kind != "stage":
+            return None
+        running = self.repo.leased_on(job.project, job.subject)
+        if running is not None:  # one agent per subject (one worktree); also stops a re-run fan-out's twins
+            return f"waits for {running} running on {job.subject}"
+        if not self.cfg.worktrees:
             return None
         if job.role == "pm" and FEATURE_RE.match(job.subject):
             tasks = {j.subject for j in self._task_jobs(job.project, job.subject, role=None)}
@@ -233,6 +269,9 @@ class SqliteQueue:
             return None
         feature = feature_of(job.subject)
         assert feature is not None
+        fanning = self.repo.leased_on(job.project, feature)
+        if fanning is not None:  # the feature stage (e.g. the fan-out) is still running
+            return f"waits for {fanning} running on {feature}"
         decls = self._task_decls(job.project, feature)
         try:
             missing = waiting_for(job.subject, decls.values(), self.repo.merged_tasks(job.project, feature))

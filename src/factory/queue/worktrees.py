@@ -46,6 +46,7 @@ class WorktreeManager:
             feature = feature_of(subject)
             assert feature is not None
             feat = self.ensure(project, feature)
+            self.abort_interrupted(feat)  # never commit a half-done merge
             self.git.commit_all(feat, commit_message(feature, "before forking " + subject))
             base = branch_of(feature)
         else:
@@ -88,6 +89,34 @@ class WorktreeManager:
                 yield
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
+
+    def abort_interrupted(self, wt: Path) -> bool:
+        """Abort a merge left half-done in a feature worktree (a worker died mid-verify). Safe: the merge is
+        the factory's own and the feature was committed before it. Call under the feature lock."""
+        if not self.in_merge(wt):
+            return False
+        log.warning("aborting an interrupted merge in %s", wt)
+        self.git.merge_abort(wt)
+        return True
+
+    def untracked(self, wt: Path) -> list[str]:
+        """Untracked, not ignored files (repo-relative)."""
+        out = self._git(wt, "ls-files", "--others", "--exclude-standard", "-z")
+        return [p for p in out.split("\0") if p]
+
+    @staticmethod
+    def remove_files(wt: Path, rel: list[str]) -> None:
+        """Delete files (left by verify) and the directories they leave empty, never outside `wt`."""
+        root = wt.resolve()
+        for r in rel:
+            p = (wt / r).resolve()
+            if not p.is_relative_to(root) or p == root:
+                continue
+            p.unlink(missing_ok=True)
+            for parent in p.parents:
+                if parent == root or not parent.is_relative_to(root) or any(parent.iterdir()):
+                    break
+                parent.rmdir()
 
     def in_merge(self, wt: Path) -> bool:
         r = self.proc.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=wt, timeout_s=60)

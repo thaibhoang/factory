@@ -12,6 +12,7 @@ import fnmatch
 import logging
 import os
 import re
+import socket
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -26,6 +27,7 @@ log = logging.getLogger(__name__)
 SECRET_RE = re.compile(r"TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)
 _VOLUME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 NOBODY = "65534:65534"
+LABEL = "factory.sandbox"  # every sandbox container; `<LABEL>.owner` = host:pid of the process that ran it
 # host paths never mounted (nor any ancestor of them: "/" or "/var" would expose /var/run/docker.sock)
 DENY_MOUNTS: tuple[str, ...] = (
     "/run", "/var/run", "/var/lib/docker", "/proc", "/sys", "/dev", "/etc", "/boot", "/root"
@@ -163,6 +165,7 @@ class DockerSandbox:
         c = self.cfg
         user = self.owner(spec.cwd) if c.user == "auto" else c.user
         out = [c.binary, "run", "--rm", "--init", "--pull", "never", "--name", name,
+               "--label", f"{LABEL}=1", "--label", f"{LABEL}.owner={socket.gethostname()}:{os.getpid()}",
                "--network", "none" if spec.network == "none" else "bridge",
                "--cpus", str(c.cpus), "--memory", c.memory, "--pids-limit", str(c.pids_limit),
                "--user", user, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -194,3 +197,35 @@ class DockerSandbox:
             k = self.proc.run([self.cfg.binary, "kill", name], cwd=spec.cwd, timeout_s=30)
             log.warning("sandbox %s timed out after %ss; docker kill → %s", name, spec.timeout_s, k.exit_code)
         return r
+
+    def reap_orphans(self) -> list[str]:
+        """Kill sandbox containers whose owner process (on this host) is gone, e.g. after a SIGKILLed worker.
+        Returns the killed container ids."""
+        r = self.proc.run(
+            [self.cfg.binary, "ps", "--filter", f"label={LABEL}", "--format",
+             f'{{{{.ID}}}} {{{{.Label "{LABEL}.owner"}}}}'],
+            cwd=Path.cwd(), timeout_s=30,
+        )  # fmt: skip
+        if r.exit_code != 0:
+            return []
+        host, killed = socket.gethostname(), []
+        for line in r.stdout.splitlines():
+            cid, _, owner = line.strip().partition(" ")
+            h, _, pid = owner.rpartition(":")
+            if not cid or h != host or not pid.isdigit() or _alive(int(pid)):
+                continue
+            if self.proc.run([self.cfg.binary, "kill", cid], cwd=Path.cwd(), timeout_s=30).exit_code == 0:
+                killed.append(cid)
+        if killed:
+            log.warning("killed %d orphaned sandbox containers", len(killed))
+        return killed
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True

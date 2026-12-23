@@ -179,3 +179,17 @@ def test_root_owned_worktree_runs_as_nobody(tmp_path: Path) -> None:
         assert pairs(argv, "--user") == [NOBODY]
     explicit = DockerSandbox(FakeProc(), SandboxConfig(kind="docker", user="0:0"))
     assert pairs(explicit.argv(spec(tmp_path, image="go"), "n"), "--user") == ["0:0"]
+
+
+def test_containers_are_labelled_and_orphans_reaped(tmp_path: Path) -> None:
+    import os
+    import socket
+
+    argv = sbx().argv(spec(tmp_path, image="go"), "n")
+    me = f"{socket.gethostname()}:{os.getpid()}"
+    assert pairs(argv, "--label") == ["factory.sandbox=1", f"factory.sandbox.owner={me}"]
+    dead = f"{socket.gethostname()}:999999999"
+    ps = f"c1 {me}\nc2 {dead}\nc3 otherhost:1\n"
+    proc = FakeProc().on(["docker", "ps"], stdout=ps)
+    assert sbx(proc).reap_orphans() == ["c2"]
+    assert [c["argv"] for c in proc.calls[1:]] == [["docker", "kill", "c2"]]

@@ -105,6 +105,8 @@ def test_queue_holds_later_batches_until_merged(tmp_path: Path) -> None:
     q.repo.record_merge("demo", "FEAT-001", "T-001-01", "abc", clock.now())
     assert q.lease("w", ["stage"], 60) is None  # T-001-03 (batch 0) is not merged yet
     q.repo.record_merge("demo", "FEAT-001", "T-001-03", "def", clock.now())
+    assert q.lease("w", ["stage"], 60) is None  # one job per subject: JZ still runs on T-001-02
+    q.complete("JZ")
     nxt = q.lease("w", ["stage"], 60)
     assert nxt is not None and nxt.subject == "T-001-02"
 

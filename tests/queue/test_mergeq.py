@@ -10,7 +10,7 @@ import pytest
 
 from factory import events as ev
 from factory.config import FactoryConfig
-from factory.models import ProjectRef, StageResult
+from factory.models import ExecResult, ProjectRef, StageResult
 from factory.queue.mergeq import MergeQueue
 from factory.queue.sqlite import SqliteQueue
 from factory.queue.worker import MERGE_FAILED, TASK_MERGED, DurableWorker
@@ -234,7 +234,29 @@ def test_merge_argv_and_abort_through_ports(tmp_path: Path) -> None:
     from tests.fakes import FakeGit, FakeProc
 
     project = ProjectRef(name="demo", repo_path=tmp_path / "repo")
-    fgit, fproc = FakeGit(), FakeProc()
+    merging: list[bool] = [False]
+
+    class Git(FakeGit):
+        def merge_abort(self, cwd: Path) -> None:
+            super().merge_abort(cwd)
+            merging[0] = False
+
+    def merge(argv: list[str]) -> ExecResult:
+        merging[0] = True
+        return ExecResult(cmd=argv, exit_code=0)
+
+    def merge_head(argv: list[str]) -> ExecResult:
+        return ExecResult(cmd=argv, exit_code=0 if merging[0] else 1)
+
+    def commit(argv: list[str]) -> ExecResult:
+        merging[0] = False
+        return ExecResult(cmd=argv, exit_code=0)
+
+    fgit, fproc = Git(), FakeProc()
+    fproc.on(["git", "merge", "--no-ff"], merge).on(
+        ["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], merge_head
+    )
+    fproc.on(["git", "commit"], commit)
     m = MergeQueue(fgit, fproc, LocalSandbox(fproc), WorktreeManager(fgit, fproc, tmp_path / "wt"))
     assert m.merge_task(project, "T-001-01").ok
     feat = tmp_path / "wt" / "demo" / "FEAT-001"
@@ -242,7 +264,68 @@ def test_merge_argv_and_abort_through_ports(tmp_path: Path) -> None:
     argv = ["git", "merge", "--no-ff", "--no-commit", "-m", "Merge T-001-01 into FEAT-001", "ctx/T-001-01"]
     assert merge == [{"argv": argv, "cwd": feat, "env": None, "timeout_s": 120, "stdin": None}]
     assert fgit.aborts == []
-    fproc.on(["git", "merge", "--no-ff"], exit_code=1, stderr="CONFLICT (content)")
+
+    def conflict(argv: list[str]) -> ExecResult:
+        merging[0] = True
+        return ExecResult(cmd=argv, exit_code=1, stderr="CONFLICT (content)")
+
+    fproc.on(["git", "merge", "--no-ff"], conflict)
     out = m.merge_task(project, "T-001-01")
     assert not out.ok and out.reason == "conflict" and fgit.aborts == [feat]  # Git.merge_abort, never reset
     assert not [c for c in fproc.calls if "reset" in c["argv"] or "clean" in c["argv"]]
+
+
+def test_crash_after_merge_commit_reverifies_without_reverting(
+    repo: ProjectRef, mgr: WorktreeManager
+) -> None:
+    """Merge commit present, no verify record (crash before record_merge): verify that commit again."""
+    task = mgr.ensure(repo, "T-001-01")
+    (task / "b.txt").write_text("b\n")
+    git(task, "add", "-A")
+    git(task, "commit", "-qm", "task")
+    feat = mgr.path(repo, "FEAT-001")
+    base = git(feat, "rev-parse", "HEAD")
+    git(feat, "merge", "--no-ff", "-m", "Merge T-001-01 into FEAT-001", "ctx/T-001-01")  # then: SIGKILL
+    merged = git(feat, "rev-parse", "HEAD")
+    seen: list[str] = []
+
+    def red(project: ProjectRef, wt: Path, b: str) -> tuple[bool, str]:
+        seen.append(b)
+        return False, "FAIL"
+
+    out = mq(mgr, verifier=red).merge_task(repo, "T-001-01")
+    assert not out.ok and out.reason == "verify" and seen == [base]  # base = the merge's first parent
+    assert git(feat, "rev-parse", "HEAD") == merged  # never reverted silently: a human decides
+    ok = mq(mgr, verifier=lambda p, w, b: (True, "ok")).merge_task(repo, "T-001-01")
+    assert ok.ok and ok.sha == merged
+
+
+def test_verify_artifacts_do_not_reach_the_feature_branch(repo: ProjectRef, mgr: WorktreeManager) -> None:
+    task = mgr.ensure(repo, "T-001-01")
+    (task / "b.txt").write_text("b\n")
+
+    def build(project: ProjectRef, wt: Path, b: str) -> tuple[bool, str]:
+        (wt / "out").mkdir()
+        (wt / "out" / "report.xml").write_text("<x/>")
+        return True, "ok"
+
+    assert mq(mgr, verifier=build).merge_task(repo, "T-001-01").ok
+    feat = mgr.path(repo, "FEAT-001")
+    assert not (feat / "out").exists() and git(feat, "status", "--porcelain") == ""
+
+
+def test_merged_task_cleanup_failure_is_not_a_merge_failure(
+    tmp_path: Path, repo: ProjectRef, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, orch, q = _worker_env(tmp_path, repo)
+
+    def stuck(self: WorktreeManager, project: ProjectRef, subject: str) -> None:
+        raise RuntimeError("worktree locked")
+
+    monkeypatch.setattr(WorktreeManager, "remove", stuck)
+    q.enqueue(qjob(id="JQ", subject="T-001-01", role="qa"))
+    w = orch.s.worker
+    assert isinstance(w, DurableWorker) and w.work(orch, once=True) == 1
+    assert (
+        TASK_MERGED in orch.kinds() and MERGE_FAILED not in orch.kinds() and ev.ESCALATED not in orch.kinds()
+    )
