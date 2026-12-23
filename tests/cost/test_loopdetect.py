@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from factory.cost.config import LoopConfig
-from factory.cost.loopdetect import Loop, LoopDetector, failure_lines, failure_signature
+from factory.cost.loopdetect import Loop, LoopDetector, failure_lines
 from factory.runners.fake import FakeTurn
 from tests.cost.helpers import build, kinds
 from tests.helpers import stage_job
@@ -63,15 +63,52 @@ def test_identical_edit_repeated_is_a_loop() -> None:
     assert loop is not None and loop.rule == "same_call" and "Edit" in loop.evidence
 
 
-def test_same_failure_signature_kills_with_volatile_parts_masked() -> None:
-    fail = "FAIL example.com/otp 0.0{}s\n--- FAIL: TestX (0.00s) handler_test.go:12: want 1 got 2"
-    events = []
-    for i in range(3):
-        events += [asst(edit(i)), result(fail.format(i), error=True)]
+def go_fail(msg: str, path: str = "/w/a") -> str:
+    took = f"0.0{len(msg) % 9}s"  # timings differ between runs
+    return f"--- FAIL: TestParse ({took})\n    parse_test.go:12: {msg}\nFAIL\nFAIL\t{path}/parse\t0.004s\n"
+
+
+GOT = "got [a b], want [a b c]"
+
+
+@pytest.mark.parametrize(
+    ("outputs", "edit_between", "killed"),
+    [
+        ([go_fail(GOT)] * 3, False, True),  # stuck: same failure, nothing changed
+        ([go_fail(GOT)] * 3, True, False),  # a hard test being worked on: each run follows an edit
+        ([go_fail(GOT), go_fail(GOT, "/tmp/x/y"), go_fail(GOT.replace("b c", "b"))], False, False),
+        (
+            [go_fail("got 3, want 2"), go_fail("got 7, want 2"), go_fail("got 9, want 2")],
+            False,
+            True,
+        ),  # masked
+        ([go_fail(GOT, "/w/a"), go_fail(GOT, "/other/root/a"), go_fail(GOT, "/w/a")], False, True),  # dirs
+        (["FAILED t/test_a.py::test_x - assert 1 == 2"] * 3, False, True),
+        (
+            ["FAILED t/test_a.py::test_x - assert 1 == 2"] * 2 + ["FAILED t/test_a.py::test_x - KeyError"],
+            False,
+            False,
+        ),
+        (["./a.go:12:3: undefined: x"] * 2 + ["./a.go:40:7: undefined: x"], False, True),
+        (["./a.go:12:3: undefined: x"] * 3, True, False),
+    ],
+)
+def test_same_failure_means_stuck(outputs: list[str], edit_between: bool, killed: bool) -> None:
+    events: list[dict[str, Any]] = []
+    for i, out in enumerate(outputs):
+        if edit_between:
+            events.append(asst(edit(i)))
+        events += [asst(("Bash", {"command": f"go test ./... -count={i}"})), result(out, error=True)]
     loop = feed(events)
-    assert loop is not None and loop.rule == "same_failure" and "TestX" in loop.evidence
-    a = failure_signature("./a.go:12:3: undefined: x at 0x1f")
-    assert a is not None and a == failure_signature("./a.go:40:7: undefined: x at 0xab")
+    assert (loop is not None and loop.rule == "same_failure") is killed, loop
+
+
+def test_failure_lines_keep_names_and_messages() -> None:
+    lines = failure_lines(go_fail("got 3, want 2"))
+    assert lines == ["TestParse", "got #, want #", "parse"]
+    assert failure_lines("FAILED tests/test_a.py::test_x - assert 1 == 2") == [
+        "test_a.py::test_x assert # == #"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -93,7 +130,7 @@ def test_recognised_failures(out: str) -> None:
     "out", ["Exit code 1", "<tool_use_error>File does not exist.</tool_use_error>", "permission denied", ""]
 )
 def test_generic_errors_never_count(out: str) -> None:
-    assert failure_signature(out) is None and feed([result(out, True)] * 5) is None
+    assert failure_lines(out) == [] and feed([result(out, True)] * 5) is None
 
 
 def test_different_failures_or_successes_do_not_kill() -> None:

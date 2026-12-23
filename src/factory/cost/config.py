@@ -39,7 +39,7 @@ class BudgetConfig(_Strict):
 class LoopConfig(_Strict):
     enabled: bool = True
     same_call: int = 4  # identical tool call (name + input) with no new edit in between
-    same_failure: int = 3  # identical failing tool output signature
+    same_failure: int = 3  # identical recognised failure (tests + message) with no edit in between
     no_edit_turns: int = 15  # turns without Edit/Write after the first edit
     turn_cap: dict[str, int] = Field(default_factory=dict)  # per role; default: the plan's max_turns
 

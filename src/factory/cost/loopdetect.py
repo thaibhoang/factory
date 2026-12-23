@@ -12,19 +12,24 @@ from typing import Any
 from factory.cost.config import LoopConfig
 
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+_PATH = re.compile(r"\S*/(\S+)")  # keep the last path element: dirs differ, the file/test name does not
 _VOLATILE = re.compile(r"0x[0-9a-f]+|\d+(\.\d+)?")
 _SPACE = re.compile(r"\s+")
 VOLATILE_INPUT = frozenset({"description", "timeout"})  # differ between identical calls
-# Recognised test/build failure lines; each pattern's groups form the normalized failure.
+# Recognised test/build failure lines: failing test names plus their failure message. Each pattern's groups
+# form one normalized line. `[ \t]`, never `\s`, so no pattern crosses a newline.
 FAILURE_PATTERNS = tuple(
     re.compile(p, re.M)
     for p in (
-        r"^\s*--- FAIL: (\S+)",  # go test
-        r"^FAIL\s+(\S+)",  # go package / jest suite
-        r"^(?:FAILED|ERROR) (\S+::\S+)",  # pytest
+        r"^[ \t]*--- FAIL: (\S+)",  # go test name
+        r"^[ \t]+\S+_test\.go:\d+: (.+)$",  # go test failure message (indented under --- FAIL)
+        r"^[ \t]*(panic: .+)$",  # go panic
+        r"^FAIL[ \t]+(\S+)",  # go package / jest suite
+        r"^(?:FAILED|ERROR) (\S+::\S+)(?: - (.+))?$",  # pytest name - message
+        r"^E[ \t]+(.+)$",  # pytest assertion detail
         r"^test (\S+) \.\.\. FAILED",  # cargo test
-        r"^\s*● (.+?)\s*$",  # jest / vitest test title
-        r"^(\S+\.[A-Za-z]+):\d+:\d+: (.+)$",  # go build, gcc/clang, rustc-like file:line:col: message
+        r"^[ \t]*● (.+?)[ \t]*$",  # jest / vitest test title
+        r"^(\S+\.[A-Za-z]+):\d+:\d+: (.+)$",  # go build, gcc/clang: file:line:col: message
         r"^(\S+\.tsx?)\(\d+,\d+\): (error TS\d+: .+)$",  # tsc
         r"^(error\[E\d+\]: .+)$",  # rustc
     )
@@ -56,22 +61,21 @@ def _text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
+def _norm(s: str) -> str:
+    return _SPACE.sub(" ", _VOLATILE.sub("#", _PATH.sub(r"\1", s))).strip()
+
+
 def failure_lines(content: Any) -> list[str]:
-    """The recognised test/build failures in a tool output (failing test names, compiler `file:line:col`
-    errors), numbers masked, sorted. Empty for a generic error ("Exit code 1", "File does not exist.")."""
+    """The recognised test/build failures in a tool output (failing test names and their messages, compiler
+    errors) with directories, numbers and addresses masked, sorted. Empty for a generic error ("Exit code 1",
+    "File does not exist."), which therefore never counts."""
     text = _text(content)
-    found = {
-        _SPACE.sub(" ", _VOLATILE.sub("#", " ".join(g for g in m.groups() if g))).strip()
-        for pat in FAILURE_PATTERNS
-        for m in pat.finditer(text)
-    }
-    return sorted(found)
+    matches = (m for pat in FAILURE_PATTERNS for m in pat.finditer(text))
+    return sorted({_norm(" ".join(g for g in m.groups() if g)) for m in matches})
 
 
-def failure_signature(content: Any) -> str | None:
-    """Hash of `failure_lines`; None when nothing is recognised (such an error never counts)."""
-    lines = failure_lines(content)
-    return _hash("\n".join(lines)) if lines else None
+def failure_signature(lines: list[str]) -> str:
+    return _hash("\n".join(lines))
 
 
 @dataclass
@@ -116,6 +120,7 @@ class LoopDetector:
             key = call_key(name, b.get("input"))
             if name in EDIT_TOOLS:
                 self.edited, self.since_edit = True, 0
+                self.failures.clear()  # same_failure means stuck: failing again after a change is work
                 if key not in self.edits_seen:  # a new change: earlier repeats were not a loop
                     self.edits_seen.add(key)
                     self.calls.clear()
@@ -132,7 +137,7 @@ class LoopDetector:
                 lines = failure_lines(b.get("content"))
                 if not lines:
                     continue
-                sig = _hash("\n".join(lines))
+                sig = failure_signature(lines)
                 self.failures[sig] += 1
                 if self.failures[sig] >= self.cfg.same_failure:
                     head = lines[0][:120]

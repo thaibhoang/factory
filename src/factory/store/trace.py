@@ -179,7 +179,8 @@ class TraceRepo:
         return {k: row[k] for k in ("p50", "p90", "p99")}
 
     def events(self, since: str = "", run_id: str | None = None) -> Iterator[dict[str, Any]]:
-        """Events in log order (export, run timeline), data decoded."""
+        """Events in log order (export, run timeline), data decoded. Iterates a cursor outside Database's
+        lock: for single-threaded callers (the CLI), not for a store shared with a running worker thread."""
         sql, params = "SELECT * FROM events WHERE ts >= ?", [since]
         if run_id is not None:
             sql += " AND run_id = ?"
