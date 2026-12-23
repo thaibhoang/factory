@@ -11,8 +11,16 @@ assert_patterns: ['\b[tb]\.(Error|Errorf|Fatal|Fatalf|Fail|FailNow)\(', '\b(asse
 suppress_patterns: ['//\s*nolint\b', '//\s*lint:(ignore|file-ignore)\b']
 config_globs: ['.golangci.yml', '.golangci.yaml', '.golangci.toml', 'go.work', 'go.work.sum', 'vendor/**']
 lockfiles: [go.mod, go.sum]
-runner_tamper: ['\bos\.Exit\((?!\s*m\.Run\(\)\s*\))', '\bsyscall\.(Exit|Kill)\(', '\bruntime\.Goexit\(']
-runner_tamper_exempt: '(?m)^package\s+main\b'
+# Static tamper detector: data, each rule with positive/negative tests (tests/verify/test_round4.py).
+tamper:
+  - {name: exit, pattern: '\b(os\.Exit\((?!\s*m\.Run\(\)\s*\))|syscall\.(Exit|Kill)\(|runtime\.Goexit\()',
+     exempt: '(?m)^package\s+main\b', msg: 'code that ends the test process'}
+  - {name: testmain, pattern: '^func\s+TestMain\s*\(', files: test, protected_pkg: true,
+     msg: 'TestMain added in a package with protected tests'}
+  - {name: unsafe, whole: true, protected_pkg: true,
+     pattern: '(?s)"unsafe".*"(reflect|testing)"|"(reflect|testing)".*"unsafe"',
+     msg: 'imports unsafe with reflect/testing in a package with protected tests'}
+  - {name: linkname, pattern: '^\s*//go:linkname\b', raw: true, msg: '//go:linkname reaches into other packages'}
 test_requires:
   - {when: '\bfunc\s+TestMain\s*\(', require: '\.Run\(\)', msg: 'TestMain must call m.Run()'}
 # Modules come from a factory-owned cache, verified against go.sum; go.work and vendor/ are not used.

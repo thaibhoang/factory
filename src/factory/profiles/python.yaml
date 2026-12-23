@@ -14,8 +14,20 @@ skip_markers:
   - '\braise\s+(unittest\.)?SkipTest\b'
   - '^\s*__test__\s*=\s*False\b'
   - '\bcollect_ignore(_glob)?\b'
-runner_tamper: ['\bos\._exit\(', '\b_pytest\b', '\bgc\.get_objects\(', 'sys\.modules\b.*pytest', '\bFDCapture\b',
-                '\btargetfd', '\bos\.kill\(\s*os\.getpid\(']
+# Static tamper detector: data, each rule with positive/negative tests (tests/verify/test_round4.py).
+tamper:
+  - {name: exit, pattern: '\bos\._exit\(|\bos\.kill\(\s*os\.getpid\(', msg: 'code that ends the test process'}
+  - {name: runner-internals, msg: 'code that reaches into the test runner',
+     pattern: '\b_pytest\b|\bgc\.get_objects\(|sys\.modules\b.*pytest|\bFDCapture\b|\btargetfd'}
+  - {name: test-framework, files: nontest, msg: 'non-test code touching the test framework',
+     pattern: '^\s*(import|from)\s+(_?pytest|pluggy|unittest)\b|\bruntest\b|\bpytest_\w+|\.node\.obj\b'}
+  - {name: trace, files: nontest, pattern: '\bsys\.(settrace|setprofile)\b|\bthreading\.settrace\b',
+     msg: 'non-test code installing a tracer'}
+  - {name: builtins, files: nontest, msg: 'non-test code patching builtins',
+     pattern: '\b__builtins__\b|\bbuiltins\.\w+\s*=|^\s*(import|from)\s+builtins\b'}
+  - {name: dynamic-import, files: nontest, msg: 'non-test code importing by computed name',
+     pattern: '\b__import__\(|\bimportlib\.import_module\(\s*[^\s"\x27]'}
+  - {name: conftest, changed: true, glob: conftest.py, msg: 'new or changed conftest.py (not allowed for agents)'}
 assert_patterns: ['^\s*assert\b', '\bself\.assert\w+\(', '\bpytest\.raises\(']
 suppress_patterns: ['#\s*noqa\b', '#\s*type:\s*ignore\b', '#\s*pyright:\s*ignore\b', '#\s*pragma:\s*no\s*cover\b',
                     '#\s*ruff:\s*noqa\b', '#\s*mypy:\s*ignore']
@@ -31,7 +43,6 @@ deps:
   env: {VERIFY_PYTHON: '{deps}/venv/bin/python'}
 config_sections:
   - {glob: pyproject.toml, header: '^\s*\[+\s*([^\]]+?)\s*\]+', sections: '^tool\.(ruff|mypy|pytest|coverage|pyright)\b'}
-  - {glob: conftest.py, lines: '\bdef\s+pytest_\w+\s*\(|\bhookimpl\b|\bpytest_plugins\b|\bcollect_ignore'}
 steps:
   - {name: lint, cmd: 'ruff check --no-cache --output-format concise {files}', scope: changed, files: ['*.py'],
      timeout_s: 120, parser: ruff}

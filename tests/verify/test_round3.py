@@ -61,7 +61,7 @@ def test_go_init_in_source_file_forges_pass(repo: Repo, tmp_path: Path) -> None:
     )
     g = run(repo, GO, tmp_path, base, protected=["calc/calc_acceptance_test.go"])
     assert not g.outcome.passed
-    assert "anticheat:runner" in [f.ref for f in g.anticheat]
+    assert "anticheat:tamper-exit" in [f.ref for f in g.anticheat]
     assert g.proven is False  # the canary never ran
 
 
@@ -138,7 +138,7 @@ def test_runner_tamper_rule(repo: Repo) -> None:
     )
     assert repo.ac(GO) == []  # main packages may exit; TestMain may exit with m.Run()
     repo.write("calc/calc.go", 'package calc\n\nimport "os"\n\nfunc init() { os.Exit(0) }\n')
-    assert [f.ref for f in repo.ac(GO)] == ["anticheat:runner"]
+    assert [f.ref for f in repo.ac(GO)] == ["anticheat:tamper-exit"]
 
 
 # F3.2 the pin never moves: every check covers the whole delta -------------------------------------------

@@ -258,7 +258,7 @@ def test_ignored_dirs_still_track_dangerous_files(repo: Repo) -> None:
     py_repo(repo).write(".gitignore", "build/\n").commit("ignore")
     repo.write("build/x.py", "").pin()
     repo.write("build/conftest.py", "def pytest_collection_modifyitems(items):\n    items.clear()\n")
-    assert [f.ref for f in repo.ac(PY)] == ["anticheat:config"]
+    assert [f.ref for f in repo.ac(PY)] == ["anticheat:tamper-conftest"]
 
 
 # F2.10 NUL bytes do not hide suppressions

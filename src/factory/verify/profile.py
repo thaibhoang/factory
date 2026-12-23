@@ -70,6 +70,28 @@ class Deps(BaseModel):
     timeout_s: float = 1800
 
 
+class TamperRule(BaseModel):
+    """A changed file (vs the pin; protected files compared with their pristine copies are exempt) that
+    matches more often than at the pin → major `anticheat:tamper-<name>`.
+    `pattern`: regex per line, comments blanked (`raw`: on the raw text); `whole`: regex over the whole text
+    (true now, false at the pin). `changed`: any change to a matching file counts (no pattern).
+    `files`: test / nontest / any (profile test globs); `glob`: only these paths; `exempt`: skip files whose
+    text matches; `protected_pkg`: only files in a directory that holds protected test files."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    msg: str
+    pattern: str | None = None
+    raw: bool = False
+    whole: bool = False
+    changed: bool = False
+    files: Literal["any", "test", "nontest"] = "any"
+    glob: str | None = None
+    exempt: str | None = None
+    protected_pkg: bool = False
+
+
 class TestRequire(BaseModel):
     """A changed test file containing `when` must also contain `require` (comments blanked)."""
 
@@ -113,11 +135,9 @@ class Profile(BaseModel):
     config_sections: tuple[SectionRule, ...] = ()
     lockfiles: tuple[str, ...] = ()  # dependency pins: changes are config (major unless allowed)
     test_requires: tuple[TestRequire, ...] = ()
-    # Code that can end the test process or reach into the runner (os._exit, `_pytest`, process.exit…):
-    # more matches in a changed source/test file (comments blanked) → major. Files whose text matches
-    # `runner_tamper_exempt` (Go `package main`) are skipped.
-    runner_tamper: tuple[str, ...] = ()
-    runner_tamper_exempt: str | None = None
+    # Static tamper detector (see TamperRule): code that can end the test process or reach into the test
+    # runner. A cheap layer against in-process tampering; gate_code reviewing the diff is the backstop.
+    tamper: tuple[TamperRule, ...] = ()
     env: dict[str, str] = Field(default_factory=dict)  # every check; `{cache}` = factory cache dir
     deps: Deps | None = None
 

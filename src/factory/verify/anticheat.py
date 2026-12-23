@@ -182,7 +182,6 @@ class _Rules:
     raw_skip: Patterns
     asserts: Patterns
     suppress: Patterns
-    tamper: Patterns
 
     @classmethod
     def of(cls, p: Profile) -> _Rules:
@@ -195,7 +194,6 @@ class _Rules:
             comp(p.raw_skip_markers),
             comp(p.assert_patterns),
             comp(p.suppress_patterns),
-            comp(p.runner_tamper),
         )
 
 
@@ -218,6 +216,10 @@ def check(
     guarded: set[str] = set()
     if pristine is not None:
         out, guarded = _pristine_rule(cs, protected, pristine)
+        prot_tests = [p for p in pristine if profile.is_test(p)]
+    else:
+        prot_tests = [p for p in cs.base.files if match_any(p, protected) and profile.is_test(p)]
+    protected_dirs = {_dir(p) for p in prot_tests}
     for f in file_diffs(cs, profile):
         if f.link and not f.link.startswith("@"):
             out.append(_finding("symlink", "blocker", f, 1, f.link + " (remove it)"))
@@ -239,18 +241,8 @@ def check(
             continue
         if any(profile.is_test(p) for p in f.paths):
             out += _test_rules(f, rules)
-        if (
-            f.new is not None
-            and rules.tamper
-            and not (profile.runner_tamper_exempt and re.search(profile.runner_tamper_exempt, f.head))
-        ):
-            code_b, code_h = blank_comments(f.base, profile), blank_comments(f.head, profile)
-            head_t = _hits(code_h, rules.tamper)
-            if len(head_t) > len(_hits(code_b, rules.tamper)):
-                n = _first_new([(k, f.head.splitlines()[k - 1]) for k, _ in head_t], f.base)
-                text = f.head.splitlines()[n - 1].strip()[:80]
-                msg = f"`{text}` can end the test process or reach into the test runner (remove it)"
-                out.append(_finding("runner", "major", f, n, msg))
+        if f.new is not None:
+            out += _tamper_rules(f, profile, protected_dirs)
         if f.new is not None and rules.suppress:
             head = _hits(f.head, rules.suppress)
             if len(head) > len(_hits(f.base, rules.suppress)):
@@ -265,6 +257,44 @@ def check(
         ):
             msg = "verify/CI/lint config changed (revert it; not allowed for this job)"
             out.append(_finding("config", "major", f, f.first_line(), msg))
+    return out
+
+
+def _dir(path: str) -> str:
+    return path.rsplit("/", 1)[0] if "/" in path else ""
+
+
+def _tamper_rules(f: FileDiff, profile: Profile, protected_dirs: set[str]) -> list[Finding]:
+    out: list[Finding] = []
+    path = f.new or f.path
+    is_test = profile.is_test(path)
+    code_b = code_h = ""
+    for r in profile.tamper:
+        if (r.files == "test" and not is_test) or (r.files == "nontest" and is_test):
+            continue
+        if (r.glob and not match(path, r.glob)) or (r.protected_pkg and _dir(path) not in protected_dirs):
+            continue
+        if r.exempt and re.search(r.exempt, f.head):
+            continue
+        line = 0
+        if r.changed:
+            line = f.first_line() if f.added or f.removed or not f.old else 0
+        elif r.pattern:
+            if not code_h:
+                code_b, code_h = blank_comments(f.base, profile), blank_comments(f.head, profile)
+            base, head = (f.base, f.head) if r.raw else (code_b, code_h)
+            if r.whole:
+                if re.search(r.pattern, head) and not re.search(r.pattern, base):
+                    line = 1
+            else:
+                pat = re.compile(r.pattern)
+                hits = _hits(head, [pat])
+                if len(hits) > len(_hits(base, [pat])):
+                    line = _first_new([(k, f.head.splitlines()[k - 1]) for k, _ in hits], f.base)
+        if line:
+            text = f.head.splitlines()[line - 1].strip()[:60] if f.head.splitlines() else ""
+            msg = f"{r.msg} (`{text}`)" if text and not r.whole else r.msg
+            out.append(_finding(f"tamper-{r.name}", "major", f, line, msg))
     return out
 
 

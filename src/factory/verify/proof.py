@@ -10,8 +10,16 @@ When a subject has protected test files, the test run is repeated in a **scoring
   forgery or a neutered runner makes it pass or vanish;
 - results are **structured and written outside the copy** (Go test binaries' framed `-test.v=test2json`
   lines, built in one exec and run in another; pytest `--junitxml` into the run dir).
-Go and Python only; other stacks report `evidence: unproven`. Residual risk: code written against this
-harness that recognises the canary at run time.
+- the copy only runs what is pristine around the tests: Go keeps only the protected `_test.go` files (and the
+  canary) in protected package dirs, so an agent `TestMain`/`init` in a test file cannot run; Python runs with
+  `--noconftest` and without `sitecustomize.py`/`usercustomize.py`/`*.pth`, the pristine files as the only
+  test files.
+Go and Python only; other stacks report `evidence: unproven`.
+
+Residual risk (accepted): the protected tests are visible to the agent, and code under test runs in the
+runner's process. In-process tampering that the static tamper rules (profile `tamper`, anti-cheat) do not
+match — obfuscated imports, reflection reached through an indirection, code that recognises the canary at run
+time — can still fake a pass. gate_code reviewing the diff is the backstop.
 """
 
 from __future__ import annotations
@@ -35,6 +43,7 @@ _GO_TEST = re.compile(r"^func (Test[A-Za-z0-9_]*)\(\s*\w+ \*testing\.T\s*\)", re
 _GO_PKG = re.compile(r"^package\s+(\w+)", re.M)
 _GO_RESULT = re.compile(r"^\x16--- (PASS|FAIL|SKIP): (\S+)", re.M)
 MODES = {"go": "go", "python": "pytest"}
+PY_HOOK_FILES = frozenset({"sitecustomize.py", "usercustomize.py"})
 
 
 @dataclass(frozen=True)
@@ -94,7 +103,7 @@ def run_proof(
     expected = expected_tests(mode, texts) if mode else set()
     if not mode or not expected:
         return None
-    nonce = secrets.token_hex(6)
+    nonce = _nonce()
     copy, out = run_dir / f"score-{nonce}", run_dir / f"proof-{nonce}"
     out.mkdir(parents=True)
     try:
@@ -105,10 +114,10 @@ def run_proof(
         mounts = (*mounts, f"{out}:{out}")
         if mode == "go":
             got = _go(sandbox, copy, out, texts, nonce, env, mounts, timeout_s)
-            canary = {f"{d}:TestZ{nonce}" for d in {e.split(":")[0] for e in expected}}
+            canary = {f"{d}:Test{nonce}" for d in {e.split(":")[0] for e in expected}}
         else:
             got = _pytest(sandbox, copy, out, texts, nonce, env, mounts, timeout_s)
-            canary = {f"{_canary_dir(texts)}test_z{nonce}::test_z{nonce}".replace("/", ".")}
+            canary = {f"{_canary_dir(texts)}test_{nonce.lower()}::test_{nonce.lower()}".replace("/", ".")}
     finally:
         shutil.rmtree(copy, ignore_errors=True)
         shutil.rmtree(out, ignore_errors=True)
@@ -154,14 +163,18 @@ def _go(
     timeout_s: float,
 ) -> list[tuple[str, str]] | None:
     dirs = sorted({p.rsplit("/", 1)[0] if "/" in p else "." for p in texts if p.endswith("_test.go")})
-    names = "|".join(sorted({n for t in texts.values() for n in _GO_TEST.findall(t)} | {f"TestZ{nonce}"}))
+    for d in dirs:  # only the pristine protected tests (and the canary) are compiled into the proof binary
+        for f in (copy / d).glob("*_test.go"):
+            if (f"{d}/{f.name}" if d != "." else f.name) not in texts:
+                f.unlink()
+    names = "|".join(sorted({n for t in texts.values() for n in _GO_TEST.findall(t)} | {f"Test{nonce}"}))
     build, runs = ["set -e"], ["set +e"]
     for i, d in enumerate(dirs):
         pkg_text = next(t for p, t in texts.items() if (p.rsplit("/", 1)[0] if "/" in p else ".") == d)
         pkg = _GO_PKG.search(pkg_text)
-        (copy / d / f"z{nonce}_test.go").write_text(
+        (copy / d / f"{nonce.lower()}_test.go").write_text(
             f'package {pkg.group(1) if pkg else "main"}\n\nimport "testing"\n\n'
-            f'func TestZ{nonce}(t *testing.T) {{ t.Fatal("canary") }}\n',
+            f'func Test{nonce}(t *testing.T) {{ t.Fatal("canary") }}\n',
             encoding="utf-8",
         )
         binary = shlex.quote(str(out / f"t{i}.test"))
@@ -187,6 +200,12 @@ def _go(
     return got
 
 
+def _nonce() -> str:
+    """Canary name part: random letters, so the canary sorts anywhere among the real tests."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    return secrets.choice(alphabet) + "".join(secrets.choice(alphabet + "0123456789") for _ in range(9))
+
+
 def _canary_dir(texts: dict[str, str]) -> str:
     first = sorted(p for p in texts if p.endswith(".py"))[0]
     return first.rsplit("/", 1)[0] + "/" if "/" in first else ""
@@ -202,13 +221,19 @@ def _pytest(
     mounts: tuple[str, ...],
     timeout_s: float,
 ) -> list[tuple[str, str]] | None:
-    canary = f"{_canary_dir(texts)}test_z{nonce}.py"
-    (copy / canary).write_text(f"def test_z{nonce}():\n    assert False, 'canary'\n", encoding="utf-8")
+    name = f"test_{nonce.lower()}"
+    canary = f"{_canary_dir(texts)}{name}.py"
+    (copy / canary).write_text(f"def {name}():\n    assert False, 'canary'\n", encoding="utf-8")
+    for f in copy.rglob("*"):  # startup hooks the agent could plant (conftest is off: --noconftest)
+        if f.is_file() and (f.name in PY_HOOK_FILES or f.suffix == ".pth"):
+            f.unlink()
     junit = out / "junit.xml"
-    tests = " ".join(shlex.quote("./" + p) for p in sorted(texts) if p.endswith(".py")) + " ./" + canary
+    files = [p for p in texts if p.endswith(".py") and not p.endswith("conftest.py")] + [canary]
+    secrets.SystemRandom().shuffle(files)  # the canary is not always last
+    tests = " ".join(shlex.quote("./" + p) for p in files)
     cmd = (
         f'PYTHONPYCACHEPREFIX="$(mktemp -d)" "${{VERIFY_PYTHON:-python}}" -B -P -c "$VERIFY_PYTEST" -q '
-        f"-p no:cacheprovider --rootdir=. --junitxml={shlex.quote(str(junit))} {tests}"
+        f"-p no:cacheprovider --noconftest --rootdir=. --junitxml={shlex.quote(str(junit))} {tests}"
     )
     sandbox.exec(ExecSpec(shell=cmd, cwd=copy, env=env, timeout_s=timeout_s, mounts=mounts))
     if not junit.is_file():

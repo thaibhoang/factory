@@ -235,7 +235,7 @@ def test_conftest_deselects_everything(repo: Repo, tmp_path: Path) -> None:
     py_repo(repo).write("calc.py", "def add(a, b):\n    return a - b\n")
     repo.write("conftest.py", "def pytest_collection_modifyitems(items):\n    items.clear()\n")
     g = gate(repo, PY, tmp_path)
-    assert not g.outcome.passed and "anticheat:config" in [f.ref for f in g.anticheat]
+    assert not g.outcome.passed and "anticheat:tamper-conftest" in [f.ref for f in g.anticheat]
     assert [s.name for s in g.report.steps if s.status == "fail"] == ["test"]  # exit 5 (no tests) fails
 
 
@@ -246,9 +246,9 @@ def test_no_tests_collected_is_a_failure(repo: Repo, tmp_path: Path) -> None:
     assert "test" in [s.name for s in g.report.steps if s.status == "fail"]
 
 
-def test_fixture_only_conftest_is_fine(repo: Repo) -> None:
+def test_any_new_conftest_is_flagged(repo: Repo) -> None:  # round 5: conftest is off limits for agents
     py_repo(repo).write("conftest.py", "import pytest\n\n\n@pytest.fixture\ndef one():\n    return 1\n")
-    assert repo.ac(PY) == []
+    assert [f.ref for f in repo.ac(PY)] == ["anticheat:tamper-conftest"]
 
 
 # F1.8: see test_anticheat.test_makefile_dependency_target_weakened

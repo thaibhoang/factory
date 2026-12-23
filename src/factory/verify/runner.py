@@ -276,7 +276,7 @@ def _run_steps(
     if not contract:
         results += _no_runner(steps, results[first:], worktree, profile, changed)
     proven: bool | None = None
-    if proof_files and not collect_only:
+    if proof_files and not collect_only and not any(r.blocking for r in results):  # else nothing to prove
         run_dir = log_dir or Path(tempfile.mkdtemp(prefix="verify-proof-"))
         pr = run_proof(sandbox, worktree, profile.name, proof_files, run_dir, run_env, mounts)
         if pr is not None:

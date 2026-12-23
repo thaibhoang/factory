@@ -10,7 +10,9 @@ skip_markers:
   - '\b(it|test|describe|suite|context|bench)\.(skip|todo|only|skipIf|runIf|fails)\b'
   - '\b[xf](it|test|describe)\('
   - '\btest\.concurrent\.(skip|only)\b'
-runner_tamper: ['\bprocess\.(exit|reallyExit|abort)\(', '\bprocess\.kill\(\s*process\.pid']
+tamper:
+  - {name: exit, pattern: '\bprocess\.(exit|reallyExit|abort)\(|\bprocess\.kill\(\s*process\.pid',
+     msg: 'code that ends the test process'}
 assert_patterns: ['\bexpect\(', '\bassert(\.\w+)?\(']
 suppress_patterns: ['@ts-(ignore|expect-error|nocheck)\b', '\beslint-disable', '\bprettier-ignore\b']
 lockfiles: [package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml]

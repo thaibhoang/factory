@@ -8,6 +8,11 @@ every check covers the whole delta since the pin. Protected files are judged aga
 only QA's passing runs (for the payload-protected acceptance tests QA writes) and a human
 (`factory verify accept-protected`) change those. Dependencies are rebuilt from lockfiles into
 factory-owned dirs; protected tests are proven in a scoring copy (`proof.py`).
+
+Residual risk: code under test runs inside the test runner's process and the protected tests are visible
+to the agent. The proof (pristine tests, canary, scoring copy without agent conftest/TestMain) and the static
+tamper rules (profile `tamper`) stop the known forms, not every possible in-process tampering. gate_code
+reviewing the diff is the backstop; a pass shows `evidence: proven|unproven` in the outcome summary.
 """
 
 from __future__ import annotations
