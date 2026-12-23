@@ -1,0 +1,10 @@
+id: go-median-fix
+stack: go
+start_role: dev
+subject: T-102-01
+spec: |
+  `go test ./...` fails: TestMedianEven in median_test.go shows that Median in package stats returns the
+  wrong value for inputs of even length. Fix the bug in median.go. Do not change median_test.go.
+  Median must not reorder the caller's slice, and Median of an empty slice returns an error.
+budget_usd: 1.0
+tags: [go, bugfix]
