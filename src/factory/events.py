@@ -1,0 +1,23 @@
+"""Event kind constants (ARCHITECTURE §3). Blocks add their own constants in their packages."""
+
+RUN_PLANNED = "run.planned"
+RUN_DENIED = "run.denied"
+RUN_STARTED = "run.started"
+RUN_FINISHED = "run.finished"
+RUN_KILLED = "run.killed"
+RUN_RETRY = "run.retry"  # handoff fix-up retry
+VERIFY_FINISHED = "verify.finished"
+AFTER_AGENT_FAILED = "after_agent.failed"  # data: summaries, findings [{id, sev, ref, at, msg, source}]
+HANDOFF_ACCEPTED = "handoff.accepted"  # data: handoff_id, status, to, findings [...], closed, resolves
+HANDOFF_INVALID = "handoff.invalid"
+ROUTE_DECIDED = "route.decided"
+ESCALATED = "escalated"  # data: cause (orchestrator.ESCALATION_CAUSES), reason
+TASK_DONE = "task.done"
+FEATURE_DONE = "feature.done"  # every task of the feature is done (the pm join is enqueued)
+HOOK_ERROR = "hook.error"
+JOB_ENQUEUED = "job.enqueued"
+JOB_LEASED = "job.leased"
+JOB_DONE = "job.done"
+JOB_FAILED = "job.failed"
+BUDGET_EXCEEDED = "budget.exceeded"
+LOOP_DETECTED = "loop.detected"

@@ -1,0 +1,147 @@
+"""CtxkitContext against a real (tiny) ctxkit project. Skipped when ctxkit is not installed."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ctxkit = pytest.importorskip("ctxkit")
+
+from factory.contexts.ctxkit import CtxkitContext  # noqa: E402
+from factory.contexts.null import NullContext  # noqa: E402
+from factory.handoff import synthetic_handoff  # noqa: E402
+from factory.models import AgentRequest, AgentResult, Finding, GateOutcome, Handoff, ProjectRef  # noqa: E402
+from factory.orchestrator import Orchestrator  # noqa: E402
+from factory.store import Store  # noqa: E402
+from tests.fakes import FakeClock, make_config, make_services  # noqa: E402
+from tests.helpers import stage_job  # noqa: E402
+
+CTXKIT = str(Path(sys.executable).parent / "ctxkit")
+
+
+def _run(cwd: Path, *args: str, stdin: str = "") -> None:
+    subprocess.run(args, cwd=cwd, input=stdin, text=True, check=True, capture_output=True)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    r = tmp_path / "repo"
+    r.mkdir()
+    _run(r, "git", "init", "-q", "-b", "main")
+    _run(r, CTXKIT, "init", "--no-hooks")
+    spec = (
+        "## Context\nOwners log in.\n## Acceptance criteria\n- **AC1**: Given a phone, when OTP, then SMS.\n"
+    )
+    _run(r, CTXKIT, "write", "create", "feature", "--role", "ba", "--meta", '{"title": "Login"}', stdin=spec)
+    _run(
+        r,
+        CTXKIT,
+        "write",
+        "create",
+        "task:FEAT-001",
+        "--role",
+        "pm",
+        "--meta",
+        '{"title": "POST /otp", "acs": ["FEAT-001.AC1"]}',
+    )
+    return r
+
+
+def test_ctxkit_context_delegates(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CTX_ROLE", raising=False)
+    store = Store.open(tmp_path / "f.db")
+    ctx = CtxkitContext(NullContext(store.context, FakeClock()))
+    proj = ProjectRef(name="demo", repo_path=repo)
+
+    pk = ctx.pack(proj, repo, "dev", "T-001-01", {"base": "ctx/FEAT-001"})
+    assert pk.text and pk.tokens > 0 and pk.push is True
+    assert pk.env == {"CTX_ROLE": "dev", "CTX_SUBJECT": "T-001-01", "CTX_BASE": "ctx/FEAT-001"}
+    assert ctx.tasks(proj, repo, "FEAT-001") == {"T-001-01": "todo"}
+
+    h = Handoff.model_validate(
+        {
+            "subject": "T-001-01",
+            "from": "dev",
+            "to": "gate_code",
+            "status": "ready_for_review",
+            "did": ["added handler"],
+            "verify": {"cmd": "go test ./...", "result": "pass"},
+        }
+    )
+    assert ctx.validate(proj, repo, h.model_copy(update={"to_role": "qa"}))
+    assert ctx.validate(proj, repo, h) == []
+    stored = ctx.submit_handoff(proj, repo, h)
+    assert stored.id and ctx.route(proj, repo, stored) == "gate_code"
+    latest = ctx.latest_handoff(proj, repo, "T-001-01")
+    assert latest is not None and latest.id == stored.id and latest.status == "ready_for_review"
+    assert ctx.tasks(proj, repo, "FEAT-001") == {"T-001-01": "review"}
+
+    fail = GateOutcome(
+        passed=False, findings=[Finding(id="V-build", sev="major", msg="build", source="verify")]
+    )
+    sys_h = ctx.submit_handoff(proj, repo, synthetic_handoff("T-001-01", "dev", [fail]))
+    assert ctx.route(proj, repo, sys_h) == "dev"
+    assert [f.id for f in ctx.findings(proj, repo, "T-001-01")] == ["T-001-01.V-build"]
+
+
+def test_verify_feedback_reaches_ctxkit_pack(repo: Path, tmp_path: Path) -> None:
+    """R5: verify findings live in the factory store; they come back as always-pushed `notes`."""
+    store = Store.open(tmp_path / "f.db")
+    ctx = CtxkitContext(NullContext(store.context, FakeClock()))
+    proj = ProjectRef(name="demo", repo_path=repo)
+    fail = GateOutcome(
+        passed=False,
+        summary="go build: undefined Handle",
+        findings=[
+            Finding(id="V-build", sev="major", msg="internal/otp/h.go:3 undefined: Handle", source="verify")
+        ],
+    )
+    ctx.submit_handoff(proj, repo, synthetic_handoff("T-001-01", "dev", [fail]))
+    pk = ctx.pack(proj, repo, "dev", "T-001-01", {})
+    assert "T-001-01.V-build" in pk.notes and "undefined: Handle" in pk.notes
+    assert pk.allowed_tools == ("mcp__ctxkit",)
+
+
+T = "T-001-01"
+
+
+class StoringRunner:
+    """Plays a dev agent that calls ctx_handoff (stores the note in ctxkit) and prints no handoff block."""
+
+    def run(self, req: AgentRequest, on_stream: Any = None) -> AgentResult:
+        note = {
+            "subject": T,
+            "from": "dev",
+            "to": "gate_code",
+            "status": "ready_for_review",
+            "did": ["fixed the build"],
+            "verify": {"cmd": "go test ./...", "result": "pass"},
+        }
+        res = ctxkit.Project.open(req.cwd).handoff(note)
+        assert res.ok, res.errors
+        return AgentResult(status="ok", final_text="handoff stored via ctx_handoff", subtype="success")
+
+
+def test_R9_agent_stored_handoff_closes_verify_findings(repo: Path, tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    store = Store.open(cfg.db_path)
+    clock = FakeClock()
+    ctx = CtxkitContext(NullContext(store.context, clock))
+    o = Orchestrator(
+        cfg, make_services(tmp_path, cfg, store=store, clock=clock, context=ctx, runner=StoringRunner())
+    )
+    o.s.hooks.add_after_agent(lambda c, r, h: GateOutcome(passed=True))  # this run's build is green
+    proj = cfg.project("demo")
+
+    fail = GateOutcome(passed=False, findings=[Finding(id="V-build", sev="major", msg="undefined: Handle")])
+    ctx.submit_handoff(proj, repo, synthetic_handoff(T, "dev", [fail]))  # previous dev run failed verify
+
+    res = o.run_stage(stage_job(T, "dev"))  # this run passes after_agent (no hooks) and stores via ctxkit
+    assert res.next_role == "gate_code", res
+    notes = ctx.pack(proj, repo, "gate_code", T, {}).notes
+    assert notes == "", notes  # gate_code is told 'Factory checks failed — fix these first'

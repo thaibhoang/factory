@@ -1,0 +1,51 @@
+# factory configuration. Copy to factory.yaml (`factory init`) and edit.
+# Values not given here come from src/factory/defaults.yaml.
+
+# Where the database (factory.db), transcripts and logs live. Relative to this file.
+state_dir: ./state
+
+# Plugin modules to load, in order. Each block adds its own entry and its config section below.
+# e.g. [factory.verify, factory.cost, factory.trace, factory.sandbox, factory.queue, factory.evals, factory.learning]
+plugins: []
+
+# Agent runner. kind: claude_code (real `claude -p`) | fake (scripted, for golden runs)
+runner:
+  kind: claude_code
+  binary: claude            # path or name on PATH
+  permission_mode: dontAsk  # `claude --permission-mode`; dontAsk denies tools not in allowed_tools
+  extra_args: []            # appended to every claude invocation (e.g. [--strict-mcp-config])
+  restrict_tools: true      # --tools: define only the allowed built-in tools (fewer prompt tokens)
+  exclude_dynamic_prompt: true  # --exclude-dynamic-system-prompt-sections (prompt cache shared across worktrees)
+  # script: golden/script.yaml   # fake runner only: YAML list of {role, subject?, text, status?, cost_usd?}
+
+# Context provider. kind: null (native packs/handoffs in the factory DB) | ctxkit (needs ctxkit installed)
+context:
+  kind: "null"
+  pack_budget_tokens: 6000  # null context: token budget for the pack (est. chars/4)
+
+# Worker loop provider. simple = core loop; the queue block adds a durable one.
+worker:
+  kind: simple
+
+# Loop cap: a role runs at most this many stages on a subject without progress (approved/done/spec_ready/
+# plan_ready on it or its tasks, or a human resume); the next one goes to a human instead of running.
+max_visits_without_progress: 4
+
+# Projects the factory works on (repo_path may be relative to this file). stack = verify profile name.
+projects:
+  demo:
+    repo_path: /srv/repos/demo
+    base_branch: main
+    stack: go
+
+# Per-role overrides of defaults.yaml (merged per key). Keys: model, effort, max_turns, timeout_s,
+# max_cost_usd, allowed_tools. Roles: ba, pm, tech, dev, gate_spec, gate_plan, gate_code, qa.
+roles:
+  dev:
+    model: sonnet
+    effort: medium
+    max_turns: 60
+    timeout_s: 3600
+    allowed_tools: [Read, Edit, Write, Bash, Grep, Glob]
+
+# Block sections (verify:, cost:, trace:, sandbox:, queue:, evals:, learning:) are added by their groups.

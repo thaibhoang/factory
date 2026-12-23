@@ -1,0 +1,18 @@
+# Built-in defaults, merged under factory.yaml (roles are merged per key).
+state_dir: ./state
+plugins: []
+runner: {kind: claude_code, binary: claude, extra_args: [], permission_mode: dontAsk, restrict_tools: true,
+         exclude_dynamic_prompt: true}
+worker: {kind: simple}
+max_visits_without_progress: 4
+context: {kind: "null", pack_budget_tokens: 6000}
+projects: {}
+roles:
+  ba:        {model: opus,   effort: high,   max_turns: 40, timeout_s: 1800, allowed_tools: [Read, Grep, Glob, Write, Edit]}
+  tech:      {model: opus,   effort: high,   max_turns: 40, timeout_s: 1800, allowed_tools: [Read, Grep, Glob, Write, Edit]}
+  pm:        {model: sonnet, effort: medium, max_turns: 30, timeout_s: 1200, allowed_tools: [Read, Grep, Glob, Write, Edit]}
+  gate_spec: {model: sonnet, effort: medium, max_turns: 20, timeout_s: 900,  allowed_tools: [Read, Grep, Glob]}
+  gate_plan: {model: sonnet, effort: medium, max_turns: 20, timeout_s: 900,  allowed_tools: [Read, Grep, Glob]}
+  gate_code: {model: sonnet, effort: medium, max_turns: 30, timeout_s: 1200, allowed_tools: [Read, Grep, Glob, "Bash(git diff *)", "Bash(git log *)"]}
+  dev:       {model: sonnet, effort: medium, max_turns: 60, timeout_s: 3600, allowed_tools: [Read, Edit, Write, Bash, Grep, Glob]}
+  qa:        {model: sonnet, effort: low,    max_turns: 40, timeout_s: 1800, allowed_tools: [Read, Edit, Write, Bash, Grep, Glob]}

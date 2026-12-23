@@ -22,7 +22,8 @@ change and say so in the commit message.
 ## 2. Stack and conventions
 
 - Python ≥ 3.12, `uv`, src layout `src/factory/`. Runtime deps: `typer`, `pydantic>=2`, `pyyaml`. Nothing else
-  without a reason in the commit message. Dev deps: `pytest`, `pytest-timeout`, `ruff`, `mypy`.
+  without a reason in the commit message. Dev deps: `pytest`, `pytest-timeout`, `ruff`, `mypy`, `types-PyYAML`.
+  Console script `factory = factory.cli:main` (mounts plugin CLIs, then runs the typer `app`).
 - `scripts/check.sh` = `ruff check src tests` + `mypy src` + `pytest -q -m "not live and not docker"`.
   Must be green before every handover. Integration tests: `-m docker` (needs Docker), `-m live` (real `claude`).
 - Ruff: line length 110, rules `E,F,W,I,B,UP,SIM,RUF`. mypy: `disallow_untyped_defs = true` for `src/`.
@@ -43,15 +44,16 @@ Subjects: feature `FEAT-012`, task `T-012-03` (same IDs as ctxkit).
 |---|---|
 | `ProjectRef` | `name`, `repo_path`, `base_branch`, `stack` (verify profile name) |
 | `RunPlan` | `run_id`, `project`, `role`, `subject`, `worktree`, `model`, `effort`, `max_turns`, `timeout_s`, `max_cost_usd`, `allowed_tools`, `env`, `attempt`, `labels: dict` |
-| `AgentRequest` | everything the runner needs: `prompt`, `system_append`, `cwd`, `model`, `effort`, `max_turns`, `timeout_s`, `max_cost_usd`, `allowed_tools`, `env`, `transcript_path` |
+| `AgentRequest` | everything the runner needs: `prompt`, `system_append`, `cwd`, `model`, `effort`, `max_turns`, `timeout_s`, `max_cost_usd`, `allowed_tools`, `env`, `transcript_path`; plus `role`, `subject` (labels only, not passed to claude) |
 | `Usage` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `num_turns` |
-| `AgentResult` | `status` (`ok`, `error`, `timeout`, `killed`, `budget`), `exit_code`, `final_text`, `usage`, `session_id`, `transcript_path`, `kill_reason` |
-| `Finding` | `id` (`T-012-03.F4`), `subject`, `sev` (`blocker, major, minor, nit`), `ref`, `at`, `msg`, `state` (`open, claimed, closed`), `rounds`, `source` (`gate`, `qa`, `verify`, `anticheat`) |
+| `AgentResult` | `status` (`ok`, `error`, `timeout`, `killed`, `budget`), `exit_code`, `final_text`, `usage`, `session_id`, `transcript_path`, `kill_reason`, `model` (real id from `system/init`), `usage_estimated` (no `result` event: tokens summed from assistant messages, `cost_usd=0` → price from tokens), `subtype` |
+| `Finding` | `id` (`T-012-03.F4`), `subject`, `sev` (`blocker, major, minor, nit`), `ref`, `at`, `msg`, `state` (`open, claimed, closed`), `rounds`, `source` (`gate`, `qa`, `verify`, `anticheat`), `opened_by` (role) |
 | `Handoff` | ctxkit schema: `subject, from_role, to_role, status, did, refs, changed, verify, findings, closed, resolves, open, next`, plus `id`, `created` |
 | `ExecResult` | `cmd`, `exit_code`, `stdout`, `stderr`, `duration_s`, `timed_out` |
 | `GateOutcome` | `passed: bool`, `findings: list[Finding]`, `summary: str` (≤ 300 tokens, already trimmed), `details_path` |
 | `Event` | `id`, `ts`, `kind`, `project`, `subject?`, `role?`, `run_id?`, `job_id?`, `data: dict` |
-| `Job` | `id`, `kind` (`stage`, …), `project`, `subject`, `role?`, `payload: dict`, `state` (`queued, leased, done, failed, dead, cancelled`), `attempts`, `max_attempts`, `not_before`, `priority`, `idempotency_key`, `lease_owner?`, `lease_until?` |
+| `Job` | `id`, `kind` (`stage`, …), `project`, `subject`, `role?`, `payload: dict`, `state` (`queued, leased, done, failed, dead, cancelled`), `attempts` (incremented by `lease`), `max_attempts`, `not_before`, `priority`, `idempotency_key`, `lease_owner?`, `lease_until?`, `last_error?` |
+| `StageResult` | `run_id`, `handoff_id`, `next_role`, `status` (`routed, escalated, denied, verify_failed`), `enqueued: list[job id]` |
 
 Pydantic v2 models, frozen where practical. Event kinds are strings with constants in `factory.events`
 (`run.started`, `run.finished`, `run.denied`, `run.killed`, `verify.finished`, `handoff.accepted`,
@@ -67,11 +69,15 @@ class Git(Protocol):        # worktree add/remove, diff (base vs working tree in
                             # rev_parse, commit_all, merge_no_ff, current_branch — thin, Proc-based
 class AgentRunner(Protocol):
     def run(self, req: AgentRequest, on_stream: Callable[[dict], StreamAction] | None = None) -> AgentResult: ...
-class ContextProvider(Protocol):
-    def pack(self, project: ProjectRef, worktree: Path, role: str, subject: str) -> Pack: ...
-    def submit_handoff(self, worktree: Path, h: Handoff) -> Handoff: ...      # assigns id, validates
-    def route(self, worktree: Path, h: Handoff) -> str: ...                   # next role or "human"
-    def findings(self, worktree: Path, subject: str) -> list[Finding]: ...
+class ContextProvider(Protocol):   # `project` scopes the store: subject IDs repeat across projects
+    def pack(self, project, worktree, role, subject, payload: Mapping) -> Pack: ...
+    def latest_handoff(self, project, worktree, subject) -> Handoff | None: ...  # agent may store it (ctxkit)
+    def validate(self, project, worktree, h: Handoff) -> list[str]: ...
+    def submit_handoff(self, project, worktree, h: Handoff) -> Handoff: ...  # id + stored finding ids; HandoffError
+    def route(self, project, worktree, h: Handoff) -> str: ...               # next role or "human"
+    def findings(self, project, worktree, subject) -> list[Finding]: ...
+    def checks_passed(self, project, worktree, subject, role) -> None: ...   # close verify findings sent to role
+    def tasks(self, project, worktree, feature) -> dict[str, str]: ...       # task -> todo|doing|review|qa|done|blocked
 class Sandbox(Protocol):
     def exec(self, spec: ExecSpec) -> ExecResult: ...   # ExecSpec: argv|shell, cwd(worktree), env, timeout_s,
                                                         # network: "none"|"default", image?, mounts?
@@ -84,7 +90,13 @@ class EventSink(Protocol):  def emit(self, e: Event) -> None: ...
 ```
 
 `StreamAction` = `Continue` | `Kill(reason)`. `Pack` = `text`, `tokens`, `hash`, `overflow`, `push` (bool: the
-text must be put in the prompt; ctxkit's SessionStart hook pushes it itself → `push=False`).
+text must be put in the prompt; ctxkit's SessionStart hook pushes it itself → `push=False`), `env` (extra agent
+env, e.g. `CTX_ROLE`), `notes` (always put in the prompt, even with `push=False`: factory feedback such as open
+verify findings), `allowed_tools` (merged into the run's `--allowedTools`, e.g. `mcp__ctxkit`).
+`Worker`: `work(orch, *, once, max_jobs) -> int` — the lease/run loop; it **owns `job.payload["worktree"]`**
+(per-task worktrees, merge before the join) and calls `orch.run_stage(job)`. `Git` methods: `worktree_add(repo, path, branch, base)`, `worktree_remove(repo, path)`,
+`diff(cwd, base)`, `changed_files(cwd, base)`, `rev_parse(cwd, ref)`, `commit_all(cwd, msg) -> sha | None`,
+`merge_no_ff(cwd, branch, msg)`, `current_branch(cwd)`.
 
 Core implementations: `SystemClock`, `SubprocessProc`, `GitCli`, `ClaudeCodeRunner`, `FakeRunner` (scripted,
 also used by golden tests), `NullContext` (native handoff/routing/findings, §6), `CtxkitContext` (lazy import
@@ -92,10 +104,15 @@ of `ctxkit`; tests skip when absent), `LocalSandbox` (Proc in the worktree, no i
 `StoreEventSink`.
 
 ### 4.1 `ClaudeCodeRunner`
-`claude -p <prompt> --output-format stream-json --verbose --model M --max-turns N [--effort E]
-[--max-budget-usd X] --allowedTools … [--append-system-prompt-file F] --permission-mode default
---no-session-persistence` (+ `runner.extra_args`). Flags verified against `claude --help` (saved in
-`/home/claude/factory-work/claude-help.txt`). Reads stdout line by line (JSON per line), appends each line to
+`claude -p --output-format stream-json --verbose --model M --max-turns N [--effort E] [--max-budget-usd X]
+[--allowedTools a,b] [--append-system-prompt-file F] --permission-mode P --no-session-persistence`
+(+ `runner.extra_args`); the prompt goes on **stdin** (no argv size limit, not visible in `ps`). `P` =
+`runner.permission_mode`, default `dontAsk` (`default` is not a valid choice in this CLI; `dontAsk` denies
+anything outside `--allowedTools`). Token savers (on by default): `runner.restrict_tools` adds `--tools <built-in
+names of allowed_tools>` so unused tool schemas are not sent; `runner.exclude_dynamic_prompt` adds
+`--exclude-dynamic-system-prompt-sections` (cwd differs per worktree → shared cache). Flags verified against
+`claude --help` (`/home/claude/factory-work/claude-help.txt`) and accepted by the real CLI (reached auth).
+Reads stdout line by line (JSON per line), appends each line to
 `transcript_path`, calls `on_stream(event)`; on `Kill` → SIGTERM, then SIGKILL after 5 s → `status=killed`.
 Final `{"type":"result"}` event gives usage, `total_cost_usd`, `num_turns`, `result` text, `session_id`.
 Wall-clock timeout → `status=timeout`. Unknown event fields are ignored. Process spawning goes through a small
@@ -109,10 +126,15 @@ A block is a package exposing `PLUGIN: Plugin`:
 @dataclass(frozen=True)
 class Plugin:
     name: str                                     # "verify", "cost", "trace", "sandbox", "queue", "evals", "learning"
-    register: Callable[[HookRegistry, Services, FactoryConfig], None]
+    register: Callable[[HookRegistry, Services, FactoryConfig], None] | None = None  # phase 2: hooks
     config_model: type[BaseModel] | None = None   # validates config section `<name>:`
     cli: typer.Typer | None = None                # mounted as `factory <name> …`
+    provide: Callable[[HookRegistry, FactoryConfig], None] | None = None  # phase 1: providers
 ```
+
+Registration API: `reg.add_plan_run(fn)`, `reg.add_on_stream(fn)`, `reg.add_after_agent(fn)`,
+`reg.add_on_event(fn)`, `reg.provide(kind, name, fn)` with `fn(cfg, deps: Deps) -> impl` (`Deps` = clock,
+proc, git, store, events, hooks). `StageCtx` = `job, project, plan, worktree, services, cfg`.
 
 Config `plugins: [factory.verify, factory.cost, …]` lists modules to load, in order. Hook points (ordered by
 registration; exceptions in observers are logged and swallowed, in deciders they fail the stage closed):
@@ -124,12 +146,16 @@ registration; exceptions in observers are logged and swallowed, in deciders they
 | `after_agent` | `(StageCtx, AgentResult, Handoff \| None) -> GateOutcome \| None` | all run; any `passed=False` → stage fails deterministic gate | verify |
 | `on_event` | `(Event) -> None` | observers | trace, learning |
 
-Providers: `registry.provide(kind, name, factory_fn)` for `sandbox`, `queue`, `context`, `runner`; config picks
-by name (`sandbox.kind: docker`). Core provides `local` sandbox, `memory` queue, `null`/`ctxkit` context,
+Providers: `registry.provide(kind, name, factory_fn)` for `sandbox`, `queue`, `context`, `runner`, `worker`;
+config picks by name (`runner.kind`, `context.kind`, `worker.kind`, or the `kind` key of the plugin section
+`sandbox:` / `queue:`). Core provides `simple` worker; `factory worker` runs `services.worker`. Core provides `local` sandbox, `memory` queue, `null`/`ctxkit` context,
 `claude_code`/`fake` runner.
 
-`Services` (frozen dataclass, built by `factory.services.build_services(cfg)`): `clock, proc, git, runner,
-context, sandbox, queue, events, store, hooks`. Tests build it with fakes via `tests/fakes.make_services()`.
+`Services` (frozen dataclass, built by `factory.services.build_services(cfg, **overrides)`): `clock, proc, git,
+runner, context, sandbox, queue, events, store, hooks, worker`. Build order: core providers → every plugin's `provide`
+→ providers resolved → `Services` → every plugin's `register`. Tests build it with fakes via
+`tests/fakes.make_services()`. `store` = `factory.store.Store` (`.db` = `Database` with `tx()`/`query()`, core
+repos `.runs`, `.events`, `.context`); blocks put their repos in their own `store/<block>.py` over `store.db`.
 
 ## 6. Stage pipeline (`factory/orchestrator.py`, core)
 
@@ -143,24 +169,63 @@ context, sandbox, queue, events, store, hooks`. Tests build it with fakes via `t
 5. `runner.run(req, on_stream=hooks.on_stream)`. Persist run row + usage; emit `run.started/run.finished`.
 6. Handoff: ask the context provider (ctxkit stores it when the agent calls `ctx_handoff`), else parse the last
    fenced ```` ```handoff ```` (or ```` ```ctx-handoff ````) YAML block of `final_text`. Missing/invalid →
-   one retry of the same stage with a short "submit a valid handoff" instruction, then `human`.
+   one fix-up run (role prompt + errors + tail of the previous reply, `max_turns ≤ 5`; `plan_run` runs again
+   for it), then `human`. Only runs that replied are retried (`ok`, or `error_max_turns`); killed/timeout/
+   budget/API errors go to `human`. A `plan_run` hook may change `plan.worktree`; from then on it is used for
+   pack, agent, `after_agent` and the next job's payload.
 7. `hooks.after_agent`. If any outcome failed and the role is an author role (`dev`, `qa`, `ba`, `pm`, `tech`):
    replace the agent's handoff by a **synthetic handoff** `from: system → to: <same role>`,
    `status: verify_failed`, findings = outcome findings (source `verify`/`anticheat`), so the LLM gate is
-   never called on code that does not build/test. Counts as a round for escalation.
+   never called on code that does not build/test. Counts as a round for escalation: verify findings need a
+   **stable `id`** (else one is derived from `source|ref|msg`); a repeat of an open id gets `rounds += 1`. They
+   are stored with `opened_by = "system:<role>"` and close only when a run of **that role** gets at least one
+   `after_agent` outcome and all pass: the orchestrator calls `context.checks_passed(…, role)` (also when the
+   agent stored its handoff itself). A run no check looked at (e.g. pm) closes nothing. Open verify findings
+   always travel in `Pack.notes`, with every provider. System handoffs are stored natively even under
+   ctxkit (not a ctxkit role); `Pack.notes` brings them back to the agent. Failed outcomes always emit
+   `after_agent.failed`. An author handoff asking for help (`blocked`, `needs_human`, `open`) is kept; the
+   synthetic handoff is submitted just before it, so the failing findings and their rounds are recorded. On a non-author run (gates) a failed outcome escalates to `human`.
 8. `context.submit_handoff`, `context.route` → next role; `human` → event `escalated`. Otherwise enqueue the next
-   `stage` job (idempotency key `"{subject}:{next_role}:{handoff_id}"`). Fan-out (gate_plan `approved` on a
-   feature) enqueues one `dev` job per ready task; ordering/parallelism policy belongs to the queue block.
+   `stage` job (idempotency key `"{subject}:{next_role}:{handoff_id}"`, payload carries `worktree`, `base`,
+   `handoff_id`). Fan-out (gate_plan `approved` on a feature) enqueues one `dev` job per `todo`/`blocked`
+   task (feature without tasks → dev on the feature); ordering/parallelism belongs to the queue block. Join: qa
+   `done` on a task emits `task.done`; when every task of the feature is done, one `pm` job on the feature is enqueued (key
+   `"{feature}:pm:tasks-done:<hash of the task ids>"`, so a later task wave joins again). NullContext learns a feature's tasks from task IDs in pm/tech `refs`.
 9. Return `StageResult(run_id, handoff_id, next_role, status)`.
 
+`handoff.accepted` data carries `status`, `to`, `findings [{id, sev, ref, at, msg, source}]`, `closed`,
+`resolves`, all with the **stored, qualified ids** (`submit_handoff` returns them; ctxkit's own numbering
+included). The event log is the source of truth for trace/learning, also under ctxkit.
+
 Escalation (native `NullContext` and ctxkit alike): a blocker/major finding with `rounds ≥ 2` → `human`.
+NullContext replay = ctxkit's, plus: a gate re-listing a not-closed id adds a round (never resets) and keeps
+the worst severity; a new finding never reuses an existing id; an approval closes the open findings its own
+role opened (`opened_by`).
+
+Loop cap (orchestrator, any context, one rule for every cycle; `factory/progress.py`):
+`max_visits_without_progress` (default 4). Each subject has a monotonic high-water mark `(milestone,
+done_tasks)`. Task milestones: dev `ready_for_review` < gate_code `approved` < qa `done`. Feature milestones:
+spec approved (gate_spec `approved` / ba `spec_ready`) < tech `plan_ready` < plan approved (gate_plan `approved`
+/ pm `ready_for_dev`) < the same three code milestones when a feature is built without tasks. `done_tasks` is the
+number of distinct tasks of the feature that reached qa `done`. **Progress** means the mark strictly rises.
+Re-reaching a milestone is not progress: a gate approving again inside a qa_failed lap does not count.
+A role's `route.decided` stages on the subject are counted since the last progress; the stage that made the
+progress does not count. An `escalated` event on the subject also resets the count (a human resume gets a fresh
+budget), but it does not reset the mark. When the count is ≥ the cap, the stage escalates (`cause: max_visits`)
+**before** running. After a verify escalation, resume at the author role: only a passing run of that role closes
+its verify findings.
+
+Every `escalated` event has `data.cause` ∈ `needs_human | max_visits | rounds | denied | overflow |
+no_handoff | after_agent | submit`, plus a free-text `reason`. `feature.done` (data `tasks`) is emitted on the
+feature when its last task is done and the pm join is enqueued.
 Routing table = ctxkit `handoff_to` defaults (ba: spec_ready→pm, needs_review→gate_spec; pm: ready_for_plan→
 tech, ready_for_dev→dev, needs_review→gate_plan; tech: plan_ready→pm, needs_review→gate_plan; dev:
 ready_for_review→gate_code, blocked→pm; gate_spec: approved→pm, changes_requested→ba; gate_plan: approved→dev,
 changes_requested→$reviewed.from; gate_code: approved→qa, changes_requested→dev; qa: done→pm, qa_failed→dev;
 system: verify_failed→<same role>; any: needs_human→human).
 
-Worker loop (`factory worker`, core minimal; queue block replaces internals): lease → `run_stage` → complete/fail.
+Worker loop (`factory worker`, `factory.worker.run_next/work`; queue block replaces internals): lease →
+`run_stage` → complete; a crashing stage → `fail(retry=True)` + `job.failed`.
 
 ## 7. Configuration (`factory/config.py`, core)
 
@@ -169,8 +234,11 @@ Worker loop (`factory worker`, core minimal; queue block replaces internals): le
 ```yaml
 state_dir: ./state                # db, transcripts, logs
 plugins: [factory.verify, factory.cost, factory.trace, factory.sandbox, factory.queue, factory.evals, factory.learning]
-runner: {kind: claude_code, binary: claude, extra_args: []}
-context: {kind: null}             # null | ctxkit
+runner: {kind: claude_code, binary: claude, extra_args: [], permission_mode: dontAsk,
+         restrict_tools: true, exclude_dynamic_prompt: true}  # fake: + script: F
+context: {kind: "null", pack_budget_tokens: 6000}  # "null" | ctxkit (unquoted null is accepted too)
+worker: {kind: simple}            # worker provider (queue block adds a durable one)
+max_visits_without_progress: 4    # stages per (subject, role) without progress; the next goes to a human
 projects:
   demo: {repo_path: /srv/repos/demo, base_branch: main, stack: go}
 roles:
