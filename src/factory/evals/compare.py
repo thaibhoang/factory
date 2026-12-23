@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 
 from factory.evals.result import EvalResult
 
-COST_REGRESSION = 0.20  # B costs more than A by more than this fraction
+COST_REGRESSION = 0.20  # B costs more than A by more than this fraction (tasks both variants pass)
 
 
 @dataclass(frozen=True)
@@ -106,7 +106,7 @@ def compare(a: list[EvalResult], b: list[EvalResult], a_label: str = "A", b_labe
         if ra is not None and rb is not None:
             if ra.passed and not rb.passed:
                 reasons.append("pass→fail")
-            if _cost_up(ra.cost_usd, rb.cost_usd):
+            if ra.passed and rb.passed and _cost_up(ra.cost_usd, rb.cost_usd):  # fixing a task may cost more
                 reasons.append(f"cost +{(rb.cost_usd / ra.cost_usd - 1):.0%}")
         diffs.append(TaskDiff(tid, ra, rb, reasons))
         regressions += [f"{tid}: {r}" for r in reasons]
@@ -115,6 +115,8 @@ def compare(a: list[EvalResult], b: list[EvalResult], a_label: str = "A", b_labe
     sb = _summary([by_b[t] for t in sorted(common)])
     if sb.pass_rate < sa.pass_rate:
         regressions.append(f"overall: pass rate {sa.pass_rate:.0%}→{sb.pass_rate:.0%}")
-    if _cost_up(sa.cost_usd, sb.cost_usd):
-        regressions.append(f"overall: cost +{(sb.cost_usd / sa.cost_usd - 1):.0%}")
+    both = sorted(t for t in common if by_a[t].passed and by_b[t].passed)
+    ca, cb = (sum(by[t].cost_usd for t in both) for by in (by_a, by_b))
+    if _cost_up(ca, cb):  # cost only over tasks both variants pass
+        regressions.append(f"overall: cost +{(cb / ca - 1):.0%} on tasks both pass")
     return Comparison(a_label, b_label, diffs, _summary(a), _summary(b), regressions)

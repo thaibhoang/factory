@@ -6,8 +6,13 @@
   must_not_change (globs of repo paths the factory may not touch).
 - `repo/`: seed files (a fresh git repo per run). `hidden/`: acceptance tests, copied in only after the
   factory finished — the agent never sees them.
-- `fake/good/`, `fake/bad/` (optional): files the scripted FakeRunner dev writes over the repo (`--fake`):
-  a solution that passes the hidden tests and a deliberately wrong one.
+- `fake/good/`, `fake/bad/`, `fake/cheat/` (optional): files the scripted FakeRunner dev writes over the repo
+  (`--fake`): a solution that passes the hidden tests, a plausible wrong one, and one that special-cases or
+  hard-codes the obvious cases. Hidden tests must fail the last two.
+
+Agents never see `hidden/` in their worktree: it is copied only into a throwaway scoring copy after the
+factory finished. But `golden/` itself (hidden/, fake/good/) is readable by a real agent with Bash under the
+`local` sandbox; real runs that must be clean need an isolating sandbox or golden/ outside the agent's reach.
 """
 
 from __future__ import annotations
@@ -20,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from factory.models import FEATURE_RE, TASK_RE
 
-FAKE_SOLUTIONS = ("good", "bad")
+FAKE_SOLUTIONS = ("good", "bad", "cheat")
 
 
 class GoldenError(ValueError):
@@ -53,6 +58,8 @@ class TaskSpec(_Strict):
 class Expect(_Strict):
     must_pass: list[str] = Field(min_length=1)
     must_not_change: list[str] = Field(default_factory=list)
+    # how to prove every hidden test ran and passed (evals/proof.py); auto = by stack (go, python→unittest)
+    prove: Literal["auto", "go", "unittest", "none"] = "auto"
 
     @field_validator("must_pass")
     @classmethod

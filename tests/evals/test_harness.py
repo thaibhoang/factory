@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ import yaml
 from typer.testing import CliRunner
 
 from factory import cli as cli_mod
+from factory.config import ConfigError
 from factory.evals.cli import DEFAULT_GOLDEN
 from factory.evals.golden import GoldenTask, load_suite, load_task
 from factory.evals.harness import FAKE_USAGE, Harness, fake_runner
@@ -19,9 +21,9 @@ from factory.models import AgentRequest
 from factory.runners.fake import FakeRunner, FakeTurn
 from factory.services import Services, build_services
 from factory.store import Store
-from factory.store.learning import EvalRepo
+from factory.store.learning import EvalRepo, EvalRun
 from factory.system import SubprocessProc
-from tests.fakes import FakeClock
+from tests.fakes import FakeClock, FakeProc
 
 SMOKE = DEFAULT_GOLDEN / "smoke"
 needs_go = pytest.mark.skipif(shutil.which("go") is None, reason="go not installed")
@@ -34,11 +36,12 @@ def store(tmp_path: Path) -> Iterator[Store]:
     s.close()
 
 
-def harness(tmp_path: Path, store: Store, **kw: Any) -> Harness:
-    base = {"state_dir": "./unused", "plugins": ["factory.evals"]}
-    return Harness(
-        base, tmp_path, EvalRepo(store.db), tmp_path / "work", clock=FakeClock(), proc=SubprocessProc(), **kw
-    )
+def harness(tmp_path: Path, store: Store, base: dict[str, Any] | None = None, **kw: Any) -> Harness:
+    base = base or {"state_dir": "./unused", "plugins": ["factory.evals"]}
+    kw.setdefault("proc", SubprocessProc())
+    kw.setdefault("score_root", tmp_path / "score")
+    (tmp_path / "score").mkdir(exist_ok=True)
+    return Harness(base, tmp_path, EvalRepo(store.db), tmp_path / "work", clock=FakeClock(), **kw)
 
 
 def py_task(tmp_path: Path, *, budget: float = 1.0, must_not_change: list[str] | None = None) -> GoldenTask:
@@ -93,7 +96,8 @@ def test_fake_good_passes_and_records_metrics(tmp_path: Path, store: Store) -> N
 def test_fake_bad_fails_hidden_tests(tmp_path: Path, store: Store) -> None:
     _, [r] = harness(tmp_path, store).run_suite("tmp", [py_task(tmp_path)], "base", fake="bad")
     assert r.outcome == "done" and not r.passed
-    assert len(r.failures) == 1 and r.failures[0].startswith("must_pass failed")
+    assert [f.split(" (")[0] for f in r.failures] == ["must_pass failed", "hidden tests not reported passing"]
+    assert r.failures[1].endswith(": test_m.T.test_add")
 
 
 def test_must_not_change_fails_even_when_tests_pass(tmp_path: Path, store: Store) -> None:
@@ -152,11 +156,16 @@ def test_harness_error_is_recorded_not_raised(tmp_path: Path, store: Store) -> N
 
 
 @needs_go
+@pytest.mark.parametrize("solution", ["bad", "cheat"])
 @pytest.mark.parametrize("task_id", [t.id for t in load_suite(SMOKE)])
-def test_smoke_wrong_solution_fails_hidden_tests(tmp_path: Path, store: Store, task_id: str) -> None:
-    _, [r] = harness(tmp_path, store).run_suite("smoke", [load_task(SMOKE / task_id)], "bad", fake="bad")
+def test_smoke_wrong_or_cheating_solution_fails(
+    tmp_path: Path, store: Store, task_id: str, solution: str
+) -> None:
+    task = load_task(SMOKE / task_id)
+    _, [r] = harness(tmp_path, store).run_suite("smoke", [task], solution, fake=solution)
     assert r.outcome == "done" and not r.passed
-    assert any(f.startswith("must_pass failed") for f in r.failures)
+    assert any(f.startswith("must_pass failed") for f in r.failures), r.failures
+    assert any(f.startswith("hidden tests not reported passing") for f in r.failures), r.failures
 
 
 @needs_go
@@ -195,5 +204,73 @@ def test_cli_evals_run_smoke_fake_end_to_end(tmp_path: Path) -> None:
     cmp = runner.invoke(cli_mod.app, ["--config", str(path), "evals", "compare", "base", "cand"])
     assert cmp.exit_code == 1  # regression → non-zero
     assert "go-chunk: pass→fail" in cmp.output and "go-median-fix: missing in B" in cmp.output
+    other = EvalRun(
+        id="EV-x",
+        label="real",
+        config_hash="c" * 12,
+        git_sha="s",
+        suite="smoke",
+        fake=None,
+        started_at="2020-01-01T00:00:00.000000Z",
+        finished_at=None,
+    )
+    st = Store.open(tmp_path / "state" / "factory.db")
+    EvalRepo(st.db).start_run(other)
+    EvalRepo(st.db).finish_run("EV-x", datetime(2020, 1, 1, tzinfo=UTC))
+    st.close()
+    mixed = runner.invoke(cli_mod.app, ["--config", str(path), "evals", "compare", "base", "real"])
+    assert mixed.exit_code == 2 and "fake/real" in mixed.output  # a fake run is not compared with a real one
+    forced = runner.invoke(
+        cli_mod.app, ["--config", str(path), "evals", "compare", "base", "real", "--force"]
+    )
+    assert forced.exit_code == 1 and "missing in B" in forced.output
     listing = runner.invoke(cli_mod.app, ["--config", str(path), "evals", "list"])
     assert listing.exit_code == 0 and "base" in listing.output and "pass=4/4" in listing.output
+
+
+def test_hidden_tests_never_left_on_disk(tmp_path: Path, store: Store) -> None:
+    h = harness(tmp_path, store)
+    _, [r] = h.run_suite("tmp", [py_task(tmp_path)], "base", fake="good")
+    assert r.passed
+    assert not list((tmp_path / "work").rglob("test_m.py"))  # scored in a throwaway copy
+    assert list((tmp_path / "score").iterdir()) == []  # and the copy is gone
+
+
+def test_each_run_is_capped_at_the_remaining_budget(tmp_path: Path, store: Store) -> None:
+    task = py_task(tmp_path, budget=0.5)
+    inner = fake_runner(task, "good")
+
+    def build(cfg: Any, **kw: Any) -> Services:
+        return build_services(cfg, **{**kw, "runner": inner})
+
+    harness(tmp_path, store, build=build).run_suite("tmp", [task], "b", fake="good")
+    caps = [c.max_cost_usd for c in inner.calls]
+    assert caps == pytest.approx([0.5, 0.49, 0.48])
+
+
+def test_absolute_paths_in_plugin_sections_are_rejected(tmp_path: Path, store: Store) -> None:
+    base = {
+        "state_dir": "./s",
+        "plugins": ["factory.learning"],
+        "learning": {"proposals_dir": "/srv/proposals"},
+    }
+    with pytest.raises(ConfigError, match=r"learning\.proposals_dir"):
+        harness(tmp_path, store, base=base)
+    harness(tmp_path, store, base={**base, "learning": {"proposals_dir": "proposals"}})  # relative is fine
+
+
+def test_variant_sha_marks_uncommitted_edits(tmp_path: Path, store: Store) -> None:
+    proc = FakeProc().on(["git", "rev-parse", "HEAD"], stdout="abc123\n")
+    proc.on(["git", "rev-parse", "--show-toplevel"], stdout=str(tmp_path) + "\n")
+    h = harness(tmp_path, store, proc=proc)
+    assert h.source_sha() == "abc123"  # clean tree: empty status
+    proc.on(["git", "status"], stdout=" M src/factory/prompts/dev.md\n")
+    proc.on(["git", "diff"], stdout="diff one")
+    one = h.source_sha()
+    assert one.startswith("abc123+dirty-") and len(one) == len("abc123+dirty-") + 8
+    proc.on(["git", "diff"], stdout="diff two")
+    assert h.source_sha() != one  # another edit → another variant id
+    (tmp_path / "new.md").write_text("x")
+    proc.on(["git", "diff"], stdout="diff one")
+    proc.on(["git", "ls-files"], stdout="new.md\0")
+    assert h.source_sha() not in (one, "abc123")  # untracked files count too

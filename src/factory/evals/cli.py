@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import Annotated, Any
 
 import typer
 import yaml
@@ -14,19 +14,11 @@ from factory.evals.compare import compare
 from factory.evals.golden import FAKE_SOLUTIONS, GoldenError, load_suite
 from factory.plugins import PluginError
 from factory.store import Store
-
-if TYPE_CHECKING:
-    from factory.store.learning import EvalRepo
+from factory.store.learning import EvalRepo
 
 cli = typer.Typer(help="Golden-task evals: run a suite on a variant, compare variants.", no_args_is_help=True)
 
 DEFAULT_GOLDEN = Path(__file__).resolve().parents[3] / "golden"
-
-
-def _evals(store: Store) -> EvalRepo:
-    from factory.store.learning import EvalRepo  # lazy: factory.store.learning imports this package
-
-    return EvalRepo(store.db)
 
 
 def _main_config_path(ctx: typer.Context) -> Path:
@@ -103,7 +95,7 @@ def run_cmd(
         h = Harness(
             _raw(variant_path),
             variant_path.resolve().parent,
-            _evals(store),
+            EvalRepo(store.db),
             cfg.state_dir / "evals",
             clock=SystemClock(),
             proc=SubprocessProc(),
@@ -130,12 +122,13 @@ def compare_cmd(
     a: Annotated[str, typer.Argument(help="Baseline variant label (latest finished run).")],
     b: Annotated[str, typer.Argument(help="Candidate variant label (latest finished run).")],
     as_json: Annotated[bool, typer.Option("--json", help="JSON instead of markdown.")] = False,
+    force: Annotated[bool, typer.Option(help="Compare even if suite or fake mode differ.")] = False,
 ) -> None:
-    """Compare the latest runs of two variants. Exit 1 when B regresses."""
+    """Compare the latest runs of two variants. Exit 1 when B regresses, 2 when the runs don't match."""
     cfg = _load(_main_config_path(ctx))
     store = Store.open(cfg.db_path)
     try:
-        repo = _evals(store)
+        repo = EvalRepo(store.db)
         runs = {label: repo.latest_run(label) for label in (a, b)}
         missing = [label for label, r in runs.items() if r is None]
         if missing:
@@ -143,6 +136,14 @@ def compare_cmd(
             raise typer.Exit(2)
         ra, rb = runs[a], runs[b]
         assert ra is not None and rb is not None
+        for label, r in ((a, ra), (b, rb)):
+            typer.echo(
+                f"{label}: run {r.id} suite={r.suite} fake={r.fake or 'no'} {r.config_hash[:8]}+{r.git_sha}",
+                err=as_json,
+            )
+        if (ra.suite != rb.suite or (ra.fake is None) != (rb.fake is None)) and not force:
+            typer.echo("runs differ in suite or fake/real mode (use --force to compare anyway)", err=True)
+            raise typer.Exit(2)
         cmp = compare(repo.results(ra.id), repo.results(rb.id), a, b)
     finally:
         store.close()
@@ -157,7 +158,7 @@ def list_cmd(ctx: typer.Context) -> None:
     cfg = _load(_main_config_path(ctx))
     store = Store.open(cfg.db_path)
     try:
-        repo = _evals(store)
+        repo = EvalRepo(store.db)
         for r in repo.runs():
             res = repo.results(r.id)
             cost = sum(x.cost_usd for x in res)

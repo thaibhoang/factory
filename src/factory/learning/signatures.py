@@ -34,7 +34,7 @@ LANGS = {
 
 _STRIP = [
     re.compile(r"`[^`]*`"),  # code spans: identifiers differ per occurrence
-    re.compile(r"\"[^\"]*\"|'[^']*'"),  # quoted literals
+    re.compile(r"\"[^\"]*\"|(?<!\w)'[^']*'(?!\w)"),  # quoted literals (not apostrophes inside words)
     re.compile(r"\b(?:feat-\d+|t-\d+-\d+)(?:\.[a-z]+\d*)?\b"),  # subject / finding ids
     re.compile(r"\b[a-z]?\d[\w.-]*"),  # numbers, versions, ids like f4, v2
     re.compile(r"\S+[/\\]\S+"),  # paths
@@ -163,16 +163,19 @@ NO_STEM = frozenset(
 
 
 def _stem(w: str) -> str:
+    """Crude suffix stripping; a final -e goes too, so close/closed/closes all give `clos`."""
     if w in NO_STEM:
         return w
     for suffix in ("ing", "ed", "es", "s"):
         if len(w) > len(suffix) + 3 and w.endswith(suffix):
-            return w[: -len(suffix)]
-    return w
+            w = w[: -len(suffix)]
+            break
+    return w[:-1] if len(w) > 4 and w.endswith("e") else w
 
 
 def keywords(msg: str) -> tuple[str, ...]:
-    text = msg.lower()
+    text = msg.lower().replace("\u2019", "'")
+    text = re.sub(r"(\w)n't\b", r"\1 not", text)  # isn't → is not, before quotes are stripped
     for rx in _STRIP:
         text = rx.sub(" ", text)
     for rx, repl in _PHRASES:
@@ -183,6 +186,10 @@ def keywords(msg: str) -> tuple[str, ...]:
             continue
         w = SYNONYMS.get(tok) or SYNONYMS.get(_stem(tok)) or _stem(tok)
         out.add(w)
+    if not out:  # only code spans/quotes/paths: fall back to their identifiers, so such findings don't merge
+        for tok in _TOKEN.findall(re.sub(r"\d+", " ", _STRIP[2].sub(" ", msg.lower()))):
+            if tok not in STOPWORDS and len(tok) >= 3:
+                out.add(tok)
     return tuple(sorted(out))
 
 

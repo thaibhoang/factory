@@ -2,8 +2,12 @@
 
 Per task: seed repo → fresh git repo under `<work_dir>/<run_id>/<task>/repo` → `Services` built from the
 variant config (own state dir, so the task's runs/events never mix with others) → start `stage` job →
-drive `services.worker` one job at a time until done/human/budget → copy `hidden/` in → `must_pass` through
-the Sandbox port → `EvalResult` recorded in the eval store, tagged with the run's variant.
+drive `services.worker` one job at a time until done/human/budget (each run capped at the budget left) →
+take the tree the start subject's runs worked in (recorded by a runner wrapper; a plan_run hook or a durable
+worker may move them off the seed checkout) → must_not_change + entry-point checks against the seed commit →
+copy that tree into a throwaway scoring dir outside every worktree, add `hidden/`, run `must_pass` and the
+proof run (evals/proof.py) through the Sandbox port, delete the copy → `EvalResult` in the eval store,
+tagged with the variant (label + config hash + source SHA, `+dirty-<hash>` for uncommitted edits).
 """
 
 from __future__ import annotations
@@ -12,22 +16,26 @@ import fnmatch
 import hashlib
 import json
 import logging
+import re
 import shutil
+import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from factory import events as ev
-from factory.config import config_from_dict
+from factory.config import ConfigError, config_from_dict
+from factory.evals import proof
 from factory.evals.golden import GoldenTask
 from factory.evals.result import EvalResult, Outcome
+from factory.hooks import StageCtx
 from factory.ids import new_id
-from factory.models import AgentRequest, ExecSpec, Job, Usage
+from factory.models import AgentRequest, AgentResult, ExecSpec, Job, RunPlan, Usage
 from factory.orchestrator import Orchestrator
-from factory.ports import Clock, Proc
+from factory.ports import AgentRunner, Clock, Proc, StreamCallback
 from factory.runners.fake import FakeRunner, FakeTurn
 from factory.services import Services, build_services
 from factory.store.learning import EvalRepo, EvalRun, ts_text
@@ -107,6 +115,7 @@ class Harness:
         max_steps: int = 60,
         hidden_timeout_s: float = 600,
         build: Callable[..., Services] = build_services,
+        score_root: Path | None = None,
     ) -> None:
         self.base = base
         self.base_dir = base_dir
@@ -117,11 +126,40 @@ class Harness:
         self.max_steps = max_steps
         self.hidden_timeout_s = hidden_timeout_s
         self.build = build
+        self.score_root = score_root  # where scoring copies go (default: the system temp dir)
+        check_isolated(base)
 
     def variant(self, label: str) -> Variant:
-        r = self.proc.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, timeout_s=30)
-        sha = r.stdout.strip() if r.exit_code == 0 and r.stdout.strip() else "unknown"
-        return Variant(label=label, config_hash=config_hash(self.base), git_sha=sha)
+        return Variant(label=label, config_hash=config_hash(self.base), git_sha=self.source_sha())
+
+    def source_sha(self) -> str:
+        """HEAD of the factory sources, plus `+dirty-<hash>` of uncommitted edits (untracked files too)."""
+        src = Path(__file__).resolve().parents[1]  # src/factory: code, prompts, defaults
+
+        def git(*args: str) -> str | None:
+            r = self.proc.run(["git", *args], cwd=src, timeout_s=30)
+            return r.stdout if r.exit_code == 0 else None
+
+        head = (git("rev-parse", "HEAD") or "").strip()
+        if not head:
+            return "unknown"
+        status = git("status", "--porcelain", "--untracked-files=all", "--", ".")
+        if not status or not status.strip():
+            return head
+        top = Path((git("rev-parse", "--show-toplevel") or str(src)).strip())
+        h = hashlib.sha256((git("diff", "HEAD", "--binary", "--", ".") or "").encode())
+        for rel in sorted(
+            p
+            for p in (
+                git("ls-files", "--others", "--exclude-standard", "-z", "--full-name", "--", ".") or ""
+            ).split("\0")
+            if p
+        ):
+            h.update(rel.encode() + b"\0")
+            f = top / rel
+            if f.is_file():
+                h.update(f.read_bytes())
+        return f"{head}+dirty-{h.hexdigest()[:8]}"
 
     def run_suite(
         self, suite: str, tasks: list[GoldenTask], label: str, *, fake: str | None = None
@@ -177,23 +215,54 @@ class Harness:
         s = self.build(
             cfg, clock=self.clock, proc=self.proc, runner=fake_runner(task, fake) if fake else None
         )
+        cwds = _CwdRecorder(s.runner)
+        s = replace(s, runner=cwds)
+        s.hooks.add_plan_run(_budget_cap(s, task.spec.budget_usd))
         try:
             outcome = self._drive(Orchestrator(cfg, s), s, task)
-            changed = s.git.changed_files(repo, base_sha)
+            # score the tree the start subject's stages ran in (a plan_run hook or worker may move them)
+            tree = cwds.last(task.spec.subject) or repo
+            changed = s.git.changed_files(tree, base_sha)
             failures = [
                 f"changed forbidden file {p}" for p in changed if _matches(p, task.expect.must_not_change)
             ]
+            failures += [f"added a test entry point {p}" for p in proof.entry_points(tree, changed)]
             if outcome != "done":
                 failures.insert(0, f"factory outcome {outcome}")
-            shutil.copytree(task.hidden_dir, repo, dirs_exist_ok=True)
-            for cmd in task.expect.must_pass:
-                res = s.sandbox.exec(ExecSpec(shell=cmd, cwd=repo, timeout_s=self.hidden_timeout_s))
-                if res.exit_code != 0:
-                    tail = (res.stdout + res.stderr).strip()[-TAIL:]
-                    failures.append(f"must_pass failed (exit {res.exit_code}): {cmd}\n{tail}")
+            failures += self._score(s, task, tree)
             return self._measure(s, task, outcome, failures)
         finally:
             s.store.close()
+
+    def _score(self, s: Services, task: GoldenTask, tree: Path) -> list[str]:
+        """Run the hidden tests in a throwaway copy of `tree` outside every worktree; delete it after."""
+        failures = []
+        mode = task.expect.prove if task.expect.prove != "auto" else proof.default_mode(task.spec.stack)
+        names = proof.hidden_tests(task.hidden_dir, mode) if mode != "none" else []
+        if mode != "none" and not names:
+            failures.append(f"no hidden tests found for prove mode {mode}")
+        score = Path(tempfile.mkdtemp(prefix="factory-eval-score-", dir=self.score_root))
+        try:
+            dst = score / "repo"
+            shutil.copytree(tree, dst, ignore=shutil.ignore_patterns(".git"), symlinks=True)
+            shutil.copytree(task.hidden_dir, dst, dirs_exist_ok=True)
+            for cmd in task.expect.must_pass:
+                res = s.sandbox.exec(ExecSpec(shell=cmd, cwd=dst, timeout_s=self.hidden_timeout_s))
+                if res.exit_code != 0:
+                    tail = (res.stdout + res.stderr).strip()[-TAIL:]
+                    failures.append(f"must_pass failed (exit {res.exit_code}): {cmd}\n{tail}")
+            if names:
+                cmd = proof.command(mode, names)
+                res = s.sandbox.exec(ExecSpec(shell=cmd, cwd=dst, timeout_s=self.hidden_timeout_s))
+                lost = proof.missing(mode, names, res)
+                if lost:
+                    failures.append(
+                        f"hidden tests not reported passing ({len(lost)}/{len(names)}): "
+                        + ", ".join(lost[:10])
+                    )
+        finally:
+            shutil.rmtree(score, ignore_errors=True)
+        return failures
 
     def _git(self, repo: Path, *args: str) -> str:
         r = self.proc.run(["git", *GIT_ID, *args], cwd=repo, timeout_s=60)
@@ -255,6 +324,51 @@ class Harness:
             verify_fails=kinds.count(ev.AFTER_AGENT_FAILED),
             failures=failures,
         )
+
+
+class _CwdRecorder:
+    """Runner wrapper: remembers where each subject's runs worked (the tree to score)."""
+
+    def __init__(self, inner: AgentRunner) -> None:
+        self.inner = inner
+        self.cwd: dict[str, Path] = {}
+
+    def run(self, req: AgentRequest, on_stream: StreamCallback | None = None) -> AgentResult:
+        self.cwd[req.subject] = Path(req.cwd)
+        return self.inner.run(req, on_stream)
+
+    def last(self, subject: str) -> Path | None:
+        return self.cwd.get(subject)
+
+
+def _budget_cap(s: Services, budget: float) -> Callable[[RunPlan, StageCtx], RunPlan]:
+    """plan_run hook (registered last): no run may spend more than what is left of the task budget."""
+
+    def cap(plan: RunPlan, ctx: StageCtx) -> RunPlan:
+        left = max(budget - _cost(s), 0.0)
+        cur = plan.max_cost_usd
+        return plan.model_copy(update={"max_cost_usd": left if cur is None else min(cur, left)})
+
+    return cap
+
+
+PATH_KEY = re.compile(r"(^|_)(dir|path|file|db|root)$")
+
+
+def check_isolated(base: dict[str, Any]) -> None:
+    """Eval runs isolate state per task; an absolute path in a plugin section would escape that."""
+    from factory.config import CORE_KEYS
+
+    def walk(where: str, v: object) -> None:
+        if isinstance(v, dict):
+            for k, x in v.items():
+                walk(f"{where}.{k}", x)
+                if PATH_KEY.search(str(k)) and isinstance(x, str) and Path(x).is_absolute():
+                    raise ConfigError(f"eval runs isolate state: make {where}.{k} relative (is {x})")
+
+    for key, sec in base.items():
+        if key not in CORE_KEYS:
+            walk(key, sec)
 
 
 def _cost(s: Services) -> float:

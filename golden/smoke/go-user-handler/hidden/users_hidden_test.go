@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -69,6 +70,47 @@ func TestHiddenCreateUserMethod(t *testing.T) {
 		rec := call(m, `{"name":"a","age":1}`)
 		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
 			t.Errorf("%s: status %d allow %q", m, rec.Code, rec.Header().Get("Allow"))
+		}
+	}
+}
+
+func TestHiddenCreateUserAgeTable(t *testing.T) {
+	cases := map[int]int{
+		-1000: http.StatusBadRequest, -2: http.StatusBadRequest, -1: http.StatusBadRequest,
+		0: http.StatusCreated, 1: http.StatusCreated, 75: http.StatusCreated, 149: http.StatusCreated,
+		150: http.StatusCreated, 151: http.StatusBadRequest, 152: http.StatusBadRequest, 9999: http.StatusBadRequest,
+	}
+	for age, want := range cases {
+		body := `{"name":"Lin","age":` + strconv.Itoa(age) + `}`
+		if rec := call(http.MethodPost, body); rec.Code != want {
+			t.Errorf("age %d: status %d, want %d", age, rec.Code, want)
+		}
+	}
+}
+
+func TestHiddenCreateUserNameLengthCountsCharacters(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		want int
+	}{
+		{strings.Repeat("é", 50), http.StatusCreated}, // 50 characters, 100 bytes
+		{strings.Repeat("Đ", 50), http.StatusCreated},
+		{strings.Repeat("é", 51), http.StatusBadRequest},
+		{strings.Repeat("x", 50), http.StatusCreated},
+		{"  " + strings.Repeat("y", 50) + "  ", http.StatusCreated}, // trimmed before counting
+		{"\t\n ", http.StatusBadRequest},
+	} {
+		b, _ := json.Marshal(map[string]any{"name": c.name, "age": 30})
+		if rec := call(http.MethodPost, string(b)); rec.Code != c.want {
+			t.Errorf("name %q: status %d, want %d", c.name, rec.Code, c.want)
+		}
+	}
+}
+
+func TestHiddenCreateUserWrongTypes(t *testing.T) {
+	for _, body := range []string{``, `{"name": 5, "age": 3}`, `{"name": "a", "age": "3"}`, `[]`} {
+		if rec := call(http.MethodPost, body); rec.Code != http.StatusBadRequest {
+			t.Errorf("%q: status %d, want 400", body, rec.Code)
 		}
 	}
 }

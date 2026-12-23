@@ -34,6 +34,9 @@ def f(msg: str, at: str = "", sev: str = "major") -> dict[str, str]:
             f("Missing tests for the error path", "x_test.go:5"),
             f("tests missing for error paths", "y/z_test.go"),
         ),
+        (f("file is not closed", "a.go"), f("file isn't closed", "b.go")),
+        (f("close the file", "a.go"), f("closes the file", "b.go")),
+        (f("the handler doesn't validate input", "a.go"), f("handler does not validate inputs", "b.go")),
     ],
 )
 def test_same_issue_same_signature(one: dict[str, str], two: dict[str, str]) -> None:
@@ -63,7 +66,9 @@ def test_signature_is_deterministic_and_readable() -> None:
 
 def test_keywords_drop_noise() -> None:
     assert keywords("") == ()
-    assert keywords("T-012-03.F4 FEAT-001 line 12 v2 0x1f `code()` 'lit' a/b/c.go") == ()
+    assert keywords("T-012-03.F4 FEAT-001 line 12 v2 0x1f") == ()
+    # only code spans/quotes: their identifiers are the fallback keywords (such findings must not all merge)
+    assert keywords("T-012-03.F4 `code()` 'lit' in FEAT-001") == ("code", "lit")
     assert keywords("The handler should validate the input") == ("handler", "input", "validate")
 
 

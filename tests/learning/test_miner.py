@@ -168,7 +168,7 @@ def test_ignores_other_events_and_bad_findings(store: Store, clock: FakeClock, t
     [
         (["error", "open", "uncheck"], ["gate"], "lint_rule"),
         (["handler", "naming"], ["gate"], "lint_rule"),
-        (["body", "handler", "header", "write"], ["gate"], "conv_rule"),
+        (["body", "handler", "header", "writ"], ["gate"], "conv_rule"),
         (["miss", "test"], ["qa"], "prompt_note"),
         (["miss", "test"], ["verify"], "lint_rule"),
         (["age", "validate"], ["gate"], "conv_rule"),

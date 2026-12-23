@@ -24,14 +24,15 @@ def r(task: str, passed: bool = True, cost: float = 1.0, rounds: int = 3) -> Eva
         (r("t", passed=False), r("t"), []),  # fail→pass is an improvement
         (r("t", passed=False), r("t", passed=False), []),
         (r("t", cost=1.0), r("t", cost=1.2), []),  # exactly +20% is tolerated
-        (r("t", cost=1.0), r("t", cost=1.21), ["t: cost +21%", "overall: cost +21%"]),
+        (r("t", cost=1.0), r("t", cost=1.21), ["t: cost +21%", "overall: cost +21% on tasks both pass"]),
         (r("t", cost=1.0), r("t", cost=0.5), []),
         (r("t", cost=0.0), r("t", cost=5.0), []),  # no baseline cost (fake runs): no ratio
         (
             r("t", cost=1.0),
             r("t", passed=False, cost=2.0),
-            ["t: pass→fail", "t: cost +100%", "overall: pass rate 100%→0%", "overall: cost +100%"],
+            ["t: pass→fail", "overall: pass rate 100%→0%"],  # cost is compared only where both pass
         ),
+        (r("t", passed=False, cost=0.1), r("t", cost=0.5), []),  # fixing a task may cost more
     ],
 )
 def test_single_task_regressions(a: EvalResult, b: EvalResult, want: list[str]) -> None:
@@ -50,7 +51,9 @@ def test_overall_cost_regression_without_task_regression() -> None:
     assert compare(a, [r("a", cost=1.19), r("b", cost=1.19)]).regressions == []
     # a task with no baseline cost has no ratio, but it still counts in the overall cost
     a = [r("a", cost=0.0), r("b", cost=1.0)]
-    assert compare(a, [r("a", cost=0.5), r("b", cost=1.1)]).regressions == ["overall: cost +60%"]
+    assert compare(a, [r("a", cost=0.5), r("b", cost=1.1)]).regressions == [
+        "overall: cost +60% on tasks both pass"
+    ]
 
 
 def test_summary_and_outputs() -> None:

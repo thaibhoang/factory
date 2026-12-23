@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from factory.evals import proof
 from factory.evals.cli import DEFAULT_GOLDEN
 from factory.evals.golden import FAKE_SOLUTIONS, GoldenError, load_suite, load_task
 
@@ -20,6 +21,10 @@ def test_smoke_suite_is_valid() -> None:
     assert stacks == ["go", "go", "go", "python"]
     for t in tasks:
         assert t.spec_text().strip()
+        mode = proof.default_mode(t.spec.stack)
+        assert mode != "none" and len(proof.hidden_tests(t.hidden_dir, mode)) >= 3, (
+            t.id
+        )  # provable hidden tests
         for sol in FAKE_SOLUTIONS:
             assert any(p.is_file() for p in t.fake_dir(sol).rglob("*")), (t.id, sol)
         # hidden tests are not in the seed repo: the agent never sees them

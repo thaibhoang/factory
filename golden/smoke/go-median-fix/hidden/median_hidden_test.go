@@ -1,6 +1,10 @@
 package stats
 
-import "testing"
+import (
+	"math/rand"
+	"sort"
+	"testing"
+)
 
 func TestHiddenMedianCases(t *testing.T) {
 	cases := []struct {
@@ -33,5 +37,33 @@ func TestHiddenMedianKeepsInput(t *testing.T) {
 	}
 	if xs[0] != 3 || xs[1] != 1 || xs[2] != 2 || xs[3] != 4 {
 		t.Fatalf("Median reordered its input: %v", xs)
+	}
+}
+
+// Property: against a reference on random inputs of odd and even length.
+func TestHiddenMedianProperty(t *testing.T) {
+	r := rand.New(rand.NewSource(11))
+	for iter := 0; iter < 300; iter++ {
+		n := 1 + r.Intn(30)
+		xs := make([]float64, n)
+		for i := range xs {
+			xs[i] = float64(r.Intn(200) - 100)
+		}
+		s := append([]float64(nil), xs...)
+		sort.Float64s(s)
+		want := s[n/2]
+		if n%2 == 0 {
+			want = (s[n/2-1] + s[n/2]) / 2
+		}
+		in := append([]float64(nil), xs...)
+		got, err := Median(in)
+		if err != nil || got != want {
+			t.Fatalf("Median(%v) = %v, %v; want %v", xs, got, err, want)
+		}
+		for i := range in {
+			if in[i] != xs[i] {
+				t.Fatalf("Median reordered its input %v", xs)
+			}
+		}
 	}
 }
