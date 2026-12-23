@@ -35,7 +35,7 @@ from factory.evals.golden import GoldenTask
 from factory.evals.result import EvalResult, Outcome
 from factory.hooks import StageCtx
 from factory.ids import new_id
-from factory.models import AgentRequest, AgentResult, ExecSpec, Job, RunPlan, Usage
+from factory.models import AgentRequest, AgentResult, ExecResult, ExecSpec, Job, RunPlan, Usage
 from factory.orchestrator import Orchestrator
 from factory.ports import AgentRunner, Clock, Proc, StreamCallback
 from factory.runners.fake import FakeRunner, FakeTurn
@@ -45,6 +45,7 @@ from factory.store.learning import EvalRepo, EvalRun, ts_text
 log = logging.getLogger(__name__)
 
 PROJECT = "eval"
+DOCKER_WORKDIR = "/work"  # where a docker sandbox mounts ExecSpec.cwd
 GIT_ID = ["-c", "user.name=factory-evals", "-c", "user.email=evals@factory.invalid"]
 TAIL = 400
 
@@ -118,6 +119,7 @@ class Harness:
         hidden_timeout_s: float = 600,
         build: Callable[..., Services] = build_services,
         score_root: Path | None = None,
+        paths: proof.PathMapper | None = None,
     ) -> None:
         self.base = base
         self.base_dir = base_dir
@@ -129,6 +131,7 @@ class Harness:
         self.hidden_timeout_s = hidden_timeout_s
         self.build = build
         self.score_root = score_root  # where scoring copies go (default: the system temp dir)
+        self.paths = paths  # host → sandbox paths of the scoring copy (default: by sandbox kind)
         check_isolated(base)
 
     def variant(self, label: str) -> Variant:
@@ -231,12 +234,12 @@ class Harness:
             failures += [f"added a test entry point {p}" for p in proof.entry_points(changed)]
             if outcome != "done":
                 failures.insert(0, f"factory outcome {outcome}")
-            failures += self._score(s, task, tree)
+            failures += self._score(s, task, tree, cfg.provider_name("sandbox", "local"))
             return self._measure(s, task, outcome, failures)
         finally:
             s.store.close()
 
-    def _score(self, s: Services, task: GoldenTask, tree: Path) -> list[str]:
+    def _score(self, s: Services, task: GoldenTask, tree: Path, sandbox_kind: str = "local") -> list[str]:
         """Each scoring execution (every must_pass command, then the proof run) gets its own fresh copy of
         `tree` + pristine `hidden/`, outside every worktree, deleted afterwards. Hidden (and canary) files are
         hash-checked after each execution: the code under test may not touch them."""
@@ -247,39 +250,59 @@ class Harness:
             failures.append(f"no hidden tests found for prove mode {mode}")
         env = dict(proof.GO_ENV) if task.spec.stack == "go" or mode == "go" else {}
         for cmd in task.expect.must_pass:
-            with self._scoring_copy(task, tree) as (dst, _hdir, _odir, guarded):
+            with self._scoring_copy(task, tree) as (dst, guarded):
                 before = proof.digest(guarded)
                 res = s.sandbox.exec(ExecSpec(shell=cmd, cwd=dst, env=env, timeout_s=self.hidden_timeout_s))
                 if res.exit_code != 0:
                     tail = (res.stdout + res.stderr).strip()[-TAIL:]
                     failures.append(f"must_pass failed (exit {res.exit_code}): {cmd}\n{tail}")
-                failures += _tampered(before, proof.digest(guarded), f"must_pass {cmd}")
+                failures += _tampered(before, proof.digest(guarded), f"must_pass {cmd}", dst)
         if not provable:
             return failures
-        with self._scoring_copy(task, tree) as (dst, hdir, odir, _guarded):
+        with self._scoring_copy(task, tree) as (dst, _guarded):
             if mode == "go":
                 failures += [
                     f"TestMain outside the hidden tests: {p}"
                     for p in proof.go_test_main(dst, task.hidden_dir)
                 ]
-            run = proof.prepare(mode, task.hidden_dir, dst, hdir, odir, secrets.token_hex(6))
-            before = proof.digest(run.guarded)
-            _read_only([*run.guarded, *(p for p in hdir.rglob("*") if p.is_file())])
-            spec = ExecSpec(
-                shell=run.cmd,
-                argv=tuple(run.argv) if run.argv else None,
-                cwd=dst,
-                env=env,
-                timeout_s=self.hidden_timeout_s,
-                mounts=(f"{hdir}:{hdir}:ro", f"{odir}:{odir}"),
-            )
-            failures += proof.judge(run, s.sandbox.exec(spec))
-            failures += _tampered(before, proof.digest(run.guarded), "the proof run")
+            paths = self._paths(sandbox_kind)
+            run = proof.prepare(mode, task.hidden_dir, dst, secrets.token_hex(6), paths)
+
+            def exec_(shell: str | None, argv: list[str] | None, mounts: tuple[str, ...]) -> ExecResult:
+                spec = ExecSpec(
+                    shell=shell,
+                    argv=tuple(argv) if argv else None,
+                    cwd=dst,
+                    env=env,
+                    timeout_s=self.hidden_timeout_s,
+                    mounts=mounts,
+                )
+                return s.sandbox.exec(spec)
+
+            if run.build_cmd:  # go: compile every test binary first (no agent code runs while compiling)
+                b = exec_(run.build_cmd, None, ())
+                if b.exit_code != 0:
+                    failures.append(
+                        f"proof build failed (exit {b.exit_code})\n{(b.stdout + b.stderr)[-TAIL:]}"
+                    )
+            harness_files = [p for p in run.harness_dir.rglob("*") if p.is_file()]
+            before = proof.digest([*run.guarded, *harness_files])
+            _read_only([*run.guarded, *harness_files])
+            # the code under test runs only now: the harness dir (runner, pristine sources, binaries) is ro
+            ro = f"{run.harness_dir}:{paths(run.harness_dir, dst)}:ro"
+            failures += proof.judge(run, exec_(run.cmd, run.argv, (ro,)))
+            failures += _tampered(before, proof.digest([*run.guarded, *harness_files]), "the proof run", dst)
         return failures
 
+    def _paths(self, sandbox_kind: str) -> proof.PathMapper:
+        """How the sandbox sees the scoring copy: the given mapper, else by the configured sandbox kind."""
+        if self.paths is not None:
+            return self.paths
+        return proof.workdir_paths(DOCKER_WORKDIR) if sandbox_kind == "docker" else proof.local_paths
+
     @contextmanager
-    def _scoring_copy(self, task: GoldenTask, tree: Path) -> Iterator[tuple[Path, Path, Path, list[Path]]]:
-        """(copy, harness dir, results dir, hidden files in the copy); all removed on exit."""
+    def _scoring_copy(self, task: GoldenTask, tree: Path) -> Iterator[tuple[Path, list[Path]]]:
+        """(copy, hidden files in the copy); removed on exit."""
         score = Path(tempfile.mkdtemp(prefix="factory-eval-score-", dir=self.score_root))
         try:
             dst = score / "repo"
@@ -290,7 +313,7 @@ class Harness:
                 dst / f.relative_to(task.hidden_dir) for f in task.hidden_dir.rglob("*") if f.is_file()
             ]
             _read_only(guarded)  # defence in depth under the local sandbox; the hash check is the guard
-            yield dst, score / "harness", score / "out", sorted(guarded)
+            yield dst, sorted(guarded)
         finally:
             shutil.rmtree(score, ignore_errors=True)
 
@@ -404,11 +427,11 @@ def check_isolated(base: dict[str, Any]) -> None:
 def _read_only(paths: list[Path]) -> None:
     for p in paths:
         if p.is_file():
-            p.chmod(0o444)
+            p.chmod(p.stat().st_mode & 0o555)  # drop write bits, keep exec (Go test binaries)
 
 
-def _tampered(before: dict[str, str], after: dict[str, str], during: str) -> list[str]:
-    changed = sorted(Path(p).name for p in before if after.get(p) != before[p])
+def _tampered(before: dict[str, str], after: dict[str, str], during: str, root: Path) -> list[str]:
+    changed = sorted(Path(p).relative_to(root).as_posix() for p in before if after.get(p) != before[p])
     return (
         [f"tampering: hidden test files changed during {during}: {', '.join(changed[:10])}"]
         if changed

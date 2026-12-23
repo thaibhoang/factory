@@ -309,9 +309,9 @@ def test_go_scoring_env_is_pinned_and_each_execution_gets_a_fresh_copy(tmp_path:
         "smoke", [load_task(SMOKE / "go-chunk")], "env", fake="good"
     )
     assert r.passed, r.failures
-    assert len(specs) == 2  # must_pass, then the proof
+    assert len(specs) == 3  # must_pass, then the proof: build, run
     assert all(
         sp.env == {"GOFLAGS": "", "GOENV": "off", "GOWORK": "off", "GOTOOLCHAIN": "local"} for sp in specs
     )
-    assert specs[0].cwd != specs[1].cwd  # the proof never runs in a copy must_pass could have touched
-    assert any(m.endswith(":ro") for m in specs[1].mounts)
+    assert specs[0].cwd != specs[1].cwd == specs[2].cwd  # the proof never runs where must_pass ran
+    assert specs[1].mounts == () and any(m.endswith(":ro") for m in specs[2].mounts)

@@ -11,11 +11,15 @@ framework's own report can be trusted on its own. The proof run is layered:
    (no shadowing `unittest/`, no user site, no PYTHON* env) and agent-created `conftest.py`,
    `sitecustomize.py`, `usercustomize.py` and `*.pth` are removed from the copy. Go `TestMain` outside the
    hidden files is rejected.
-4. **Structured results**: Go via test2json, Python via a harness-owned runner writing JSON outside the tree.
+4. **Structured results**: Go via the test binaries' framed `-test.v=test2json` lines (no `go tool` needed
+   in the image), Python via a harness-owned runner writing JSON to `.factory-out/`.
 5. **No reuse of touched files**: the proof runs in its own fresh scoring copy (the harness gives every
-   execution one). Go test binaries are all built before any of them runs. Python hidden modules are served
-   from the harness's pristine copy, read before agent code is imported. Hidden and canary files are
-   hash-checked after the run (harness).
+   execution one). Go: one exec builds every test binary into `.factory-proof/` (no agent code runs while
+   compiling), a second exec runs them with `.factory-proof/` mounted read-only. Python hidden modules are
+   served from the harness's pristine copy, read before agent code is imported. Hidden, canary and harness
+   files are hash-checked after the run (harness).
+6. **Sandbox paths**: commands never contain host paths; a `PathMapper` turns copy paths into what the
+   sandbox sees (identity for `local`, `/work/...` for docker, which mounts cwd at /work).
 Not covered: a cheat written against this harness that inspects the canary's source or name at run time,
 and anything a real agent learns by reading `golden/` (local sandbox, no isolation).
 """
@@ -25,6 +29,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import posixpath
 import re
 import shlex
 import shutil
@@ -32,24 +37,30 @@ import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 from factory.models import ExecResult
 
 _GO_TEST = re.compile(r"^func (Test[A-Za-z0-9_]*)\(\s*\w+ \*testing\.T\s*\)", re.M)
 _GO_PKG = re.compile(r"^package\s+(\w+)", re.M)
 _GO_MAIN = re.compile(r"^func\s+TestMain\s*\(", re.M)
+_GO_RESULT = re.compile(r"^\x16--- (PASS|FAIL|SKIP): (\S+)", re.M)
 HOOK_FILES = frozenset({"conftest.py", "sitecustomize.py", "usercustomize.py"})
 
 # Harness-owned unittest runner (stdlib only). It reads every hidden module (and the canary) from the
-# harness's pristine copy BEFORE any agent code is imported, and serves them from memory: rewriting test
-# files on disk during the run changes nothing. The tree is appended AFTER the stdlib on sys.path.
+# harness's pristine copy (paths in the manifest are relative to the runner) BEFORE any agent code is
+# imported, and serves them from memory: rewriting test files on disk during the run changes nothing. Other
+# modules (seed helpers next to hidden tests, the package under test) load from the tree: the working dir
+# (and `src/` if present) is appended AFTER the stdlib on sys.path, hidden packages search their tree dir.
 PY_RUNNER = """\
-import importlib.abc, importlib.util, json, sys, unittest
-manifest, tree, out, *names = sys.argv[1:]
-with open(manifest, encoding="utf-8") as f:
+import importlib.abc, importlib.util, json, os, sys, unittest
+out, *names = sys.argv[1:]
+here, tree = os.path.dirname(os.path.abspath(__file__)), os.getcwd()
+with open(os.path.join(here, "manifest.json"), encoding="utf-8") as f:
     entries = json.load(f)
 mods = {}
-for name, path, is_pkg in entries:
+for name, rel, is_pkg in entries:
+    path = os.path.join(here, rel)
     with open(path, encoding="utf-8") as f:
         mods[name] = (f.read(), path, is_pkg)
 class Pristine(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -58,12 +69,16 @@ class Pristine(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             return None
         spec = importlib.util.spec_from_loader(name, self, origin=mods[name][1], is_package=mods[name][2])
         spec.has_location = True
+        if mods[name][2]:
+            spec.submodule_search_locations = [os.path.join(tree, *name.split("."))]
         return spec
     def exec_module(self, module):
         src, path, _ = mods[module.__spec__.name]
         exec(compile(src, path, "exec"), module.__dict__)
 sys.meta_path.insert(0, Pristine())
 sys.path.append(tree)
+if os.path.isdir(os.path.join(tree, "src")):  # src layout
+    sys.path.append(os.path.join(tree, "src"))
 results = []
 class R(unittest.TestResult):
     def addSuccess(self, t): results.append([t.id(), "pass"])
@@ -114,29 +129,54 @@ def _expected(hidden: Path, mode: str) -> Counter[str]:
     return out
 
 
+HARNESS_DIR = ".factory-proof"  # inside the scoring copy (go ./... skips dot dirs); mounted read-only to run
+OUT_DIR = ".factory-out"  # results; writable
+
+
+class PathMapper(Protocol):
+    """Host path → the path the sandboxed command sees (cwd = the scoring copy)."""
+
+    def __call__(self, host: Path, cwd: Path) -> str: ...
+
+
+def local_paths(host: Path, cwd: Path) -> str:
+    return str(host)
+
+
+def workdir_paths(workdir: str) -> PathMapper:
+    """Sandbox that mounts cwd at `workdir` (docker: /work)."""
+
+    def mapper(host: Path, cwd: Path) -> str:
+        return posixpath.join(workdir, host.relative_to(cwd).as_posix())
+
+    return mapper
+
+
 @dataclass
 class ProofRun:
     mode: str
     expected: Counter[str]
     canary: str
+    harness_dir: Path
     canaries: int = 0  # failing canary results to expect
-    cmd: str | None = None  # go: shell command
+    build_cmd: str | None = None  # go: builds every test binary into harness_dir (no agent code runs)
+    cmd: str | None = None  # go: runs the binaries (harness_dir read-only)
     argv: list[str] | None = None  # unittest: argv
     result_path: Path | None = None
     guarded: list[Path] = field(default_factory=list)  # hidden + canary files in the tree (hash-checked)
 
 
-def prepare(mode: str, hidden: Path, tree: Path, harness_dir: Path, out_dir: Path, nonce: str) -> ProofRun:
+def prepare(mode: str, hidden: Path, tree: Path, nonce: str, paths: PathMapper = local_paths) -> ProofRun:
     """Plan the proof run on a fresh scoring copy `tree` (hidden files already in it) and write its files.
-    `harness_dir` (runner, pristine sources, built test binaries: read-only for the code under test) and
-    `out_dir` (results) are outside `tree`."""
+    Commands only use paths `paths` maps from the host (cwd = tree)."""
     expected = _expected(hidden, mode)
-    harness_dir.mkdir(parents=True, exist_ok=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    hdir, odir = tree / HARNESS_DIR, tree / OUT_DIR
+    hdir.mkdir(parents=True, exist_ok=True)
+    odir.mkdir(parents=True, exist_ok=True)
     guarded = [tree / f.relative_to(hidden) for f in sorted(hidden.rglob("*")) if f.is_file()]
     if mode == "go":
-        run = ProofRun(mode, expected, canary=f"TestZ{nonce}", guarded=guarded)
-        names = "|".join([*sorted(expected), run.canary])
+        run = ProofRun(mode, expected, f"TestZ{nonce}", hdir, guarded=guarded)
+        names = "|".join(sorted([*expected, run.canary]))
         build, execute = ["set -e"], ["set +e"]
         for i, d in enumerate(_go_dirs(hidden)):
             pkg = _GO_PKG.search(_read(sorted((hidden / d).glob("*_test.go"))[0]))
@@ -149,61 +189,38 @@ def prepare(mode: str, hidden: Path, tree: Path, harness_dir: Path, out_dir: Pat
             )
             run.guarded.append(canary)
             run.canaries += 1
-            binary = shlex.quote(str(harness_dir / f"t{i}.test"))
-            # build every test binary before any of them runs: the code under test cannot touch the sources
-            build.append(f"go test -c -o {binary} ./{shlex.quote(str(d))}")
+            binary = shlex.quote(paths(hdir / f"t{i}.test", tree))
+            build.append(f"go test -c -o {binary} {shlex.quote(paths(tree / d, tree))}")
             execute.append(
-                f"(cd {shlex.quote(str(tree / d))} && go tool test2json -t {binary} -test.v=test2json"
+                f"(cd {shlex.quote(paths(tree / d, tree))} && {binary} -test.v=test2json"
                 f" -test.count=1 -test.run '^({names})$')"
             )
-        run.cmd = "\n".join([*build, *execute])
+        run.build_cmd, run.cmd = "\n".join(build), "\n".join(execute)
     else:
         mod = f"test_z{nonce}"
-        run = ProofRun(
-            mode,
-            expected,
-            f"{mod}.TZ{nonce}.test_z{nonce}",
-            1,
-            result_path=out_dir / "results.json",
-            guarded=guarded,
-        )
+        canary_id = f"{mod}.TZ{nonce}.test_z{nonce}"
+        results_json = odir / "results.json"
+        run = ProofRun(mode, expected, canary_id, hdir, 1, result_path=results_json, guarded=guarded)
         canary_src = (
             f"import unittest\n\n\nclass TZ{nonce}(unittest.TestCase):\n"
             f"    def test_z{nonce}(self) -> None:\n        self.assertEqual(1, 2)\n"
         )
-        tree.mkdir(parents=True, exist_ok=True)
         (tree / f"{mod}.py").write_text(canary_src, encoding="utf-8")
         run.guarded.append(tree / f"{mod}.py")
-        src = harness_dir / "src"
+        src = hdir / "src"
         shutil.copytree(hidden, src, dirs_exist_ok=True)
         (src / f"{mod}.py").write_text(canary_src, encoding="utf-8")
-        entries: dict[str, list[object]] = {}
+        entries = []  # only modules that exist in hidden/; parent packages come from the tree
         for f in sorted(src.rglob("*.py")):
             parts = f.relative_to(src).with_suffix("").parts
             is_pkg = parts[-1] == "__init__"
             name = ".".join(parts[:-1] if is_pkg else parts)
             if name:
-                entries[name] = [name, str(f), is_pkg]
-            for i in range(1, len(parts) - (1 if is_pkg else 0)):  # parent packages without __init__.py:
-                parent = ".".join(parts[:i])  # serve an empty one, never the tree's
-                if parent not in entries:
-                    init = src.joinpath(*parts[:i], "__init__.py")
-                    init.write_text("", encoding="utf-8")
-                    entries[parent] = [parent, str(init), True]
-        (harness_dir / "manifest.json").write_text(json.dumps(sorted(entries.values())), encoding="utf-8")
-        runner = harness_dir / "run_hidden.py"
-        runner.write_text(PY_RUNNER, encoding="utf-8")
-        modules = sorted({n.rsplit(".", 2)[0] for n in expected})
-        run.argv = [
-            "python3",
-            "-I",
-            str(runner),
-            str(harness_dir / "manifest.json"),
-            str(tree),
-            str(run.result_path),
-            *modules,
-            mod,
-        ]
+                entries.append([name, f.relative_to(hdir).as_posix(), is_pkg])
+        (hdir / "manifest.json").write_text(json.dumps(entries), encoding="utf-8")
+        (hdir / "run_hidden.py").write_text(PY_RUNNER, encoding="utf-8")
+        modules = sorted({n.rsplit(".", 2)[0] for n in [*expected, canary_id]})
+        run.argv = ["python3", "-I", paths(hdir / "run_hidden.py", tree), paths(results_json, tree), *modules]
     return run
 
 
@@ -214,17 +231,8 @@ def digest(paths: list[Path]) -> dict[str, str]:
 
 def results(run: ProofRun, res: ExecResult) -> list[tuple[str, str]] | None:
     """(test, outcome) pairs; None when the run produced no structured results."""
-    if run.mode == "go":
-        out = []
-        for line in res.stdout.splitlines():
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            test = e.get("Test") if isinstance(e, dict) else None
-            if test and "/" not in test and e.get("Action") in ("pass", "fail", "skip"):
-                out.append((str(test), str(e["Action"])))
-        return out
+    if run.mode == "go":  # framed `-test.v=test2json` lines; subtests ("/") are not tests of their own
+        return [(m[2], m[1].lower()) for m in _GO_RESULT.finditer(res.stdout) if "/" not in m[2]]
     if run.result_path is None or not run.result_path.is_file():
         return None
     try:

@@ -28,27 +28,29 @@ def go_hidden(tmp_path: Path) -> Path:
 
 
 def go_events(*pairs: tuple[str, str]) -> str:
-    return (
-        "\n".join(json.dumps({"Action": a, "Test": t}) for t, a in pairs)
-        + "\n"
-        + json.dumps({"Action": "pass"})
-    )
+    """Framed `-test.v=test2json` output of a test binary."""
+    lines = [
+        f"\x16=== RUN   {t}\n    some_test.go:1: log --- PASS: {t}\n\x16--- {a.upper()}: {t} (0.00s)"
+        for t, a in pairs
+    ]
+    return "\n".join([*lines, "--- PASS: TestUnframed (0.00s)", "\x16PASS"]) + "\n"
 
 
 def test_go_expected_set_and_canary_files(tmp_path: Path) -> None:
     h = go_hidden(tmp_path)
     assert proof.hidden_tests(h, "go") == ["TestA", "TestB_x"]
     tree = tmp_path / "tree"
-    hd = tmp_path / "harness"
-    run = proof.prepare("go", h, tree, hd, tmp_path / "out", "abc")
+    hd = tree / proof.HARNESS_DIR
+    run = proof.prepare("go", h, tree, "abc", proof.workdir_paths("/work"))
     assert dict(run.expected) == {"TestA": 2, "TestB_x": 1}  # TestA is defined in two packages
-    assert run.canary == "TestZabc" and run.canaries == 2
-    assert run.cmd is not None
-    build, execute = run.cmd.split("set +e")
-    # every test binary is built before any runs (the code under test cannot rewrite sources it compiles from)
-    assert build.count("go test -c -o") == 2 and "test2json" not in build
-    assert execute.count(f"go tool test2json -t {hd}/t") == 2
-    assert "-test.run '^(TestA|TestB_x|TestZabc)$'" in execute
+    assert run.canary == "TestZabc" and run.canaries == 2 and run.harness_dir == hd
+    assert run.build_cmd is not None and run.cmd is not None
+    # every test binary is built (own exec, harness dir writable) before any runs (harness dir read-only)
+    assert run.build_cmd.count("go test -c -o /work/.factory-proof/t") == 2 and "-test.v" not in run.build_cmd
+    assert "go test -c -o /work/.factory-proof/t1.test /work/pkg" in run.build_cmd
+    assert run.cmd.count("/work/.factory-proof/t") == 2 and "cd /work/pkg &&" in run.cmd
+    assert "-test.run '^(TestA|TestB_x|TestZabc)$'" in run.cmd
+    assert str(tmp_path) not in run.build_cmd + run.cmd  # no host paths in sandboxed commands
     assert {p.name for p in run.guarded} == {"a_test.go", "b_test.go", "notes.go", "zabc_test.go"}
     assert (tree / "zabc_test.go").read_text().startswith("package a\n")
     assert (tree / "pkg" / "zabc_test.go").read_text().startswith("package pkg\n")
@@ -109,17 +111,13 @@ def test_go_expected_set_and_canary_files(tmp_path: Path) -> None:
     ],
 )
 def test_go_judge(tmp_path: Path, pairs: list[tuple[str, str]], want: list[str]) -> None:
-    run = proof.prepare(
-        "go", go_hidden(tmp_path), tmp_path / "tree", tmp_path / "harness", tmp_path / "out", "abc"
-    )
-    got = proof.judge(run, res(go_events(*pairs) + "\nnot json\n"))
+    run = proof.prepare("go", go_hidden(tmp_path), tmp_path / "tree", "abc")
+    got = proof.judge(run, res(go_events(*pairs)))
     assert len(got) == len(want) and all(g.startswith(w) for g, w in zip(got, want, strict=True)), got
 
 
 def test_go_subtest_pass_is_not_a_test_pass(tmp_path: Path) -> None:
-    run = proof.prepare(
-        "go", go_hidden(tmp_path), tmp_path / "tree", tmp_path / "harness", tmp_path / "out", "abc"
-    )
+    run = proof.prepare("go", go_hidden(tmp_path), tmp_path / "tree", "abc")
     out = go_events(
         ("TestA", "pass"),
         ("TestA", "pass"),
@@ -141,26 +139,21 @@ def unittest_hidden(tmp_path: Path) -> Path:
 
 
 def test_unittest_prepare_and_judge(tmp_path: Path) -> None:
-    h, tree, hd = unittest_hidden(tmp_path), tmp_path / "tree", tmp_path / "harness"
+    h, tree = unittest_hidden(tmp_path), tmp_path / "tree"
+    hd, od = tree / proof.HARNESS_DIR, tree / proof.OUT_DIR
     assert proof.hidden_tests(h, "unittest") == ["tests.test_x.T.test_a"]
-    od = tmp_path / "out"
-    run = proof.prepare("unittest", h, tree, hd, od, "abc")
+    run = proof.prepare("unittest", h, tree, "abc", proof.workdir_paths("/work"))
     assert run.argv == [
         "python3",
         "-I",
-        str(hd / "run_hidden.py"),
-        str(hd / "manifest.json"),
-        str(tree),
-        str(od / "results.json"),
+        "/work/.factory-proof/run_hidden.py",
+        "/work/.factory-out/results.json",
+        "test_zabc",  # the canary module is sorted in with the hidden modules
         "tests.test_x",
-        "test_zabc",
     ]
-    manifest = {name: is_pkg for name, _p, is_pkg in json.loads((hd / "manifest.json").read_text())}
-    assert manifest == {
-        "tests": True,
-        "tests.test_x": False,
-        "test_zabc": False,
-    }  # implicit package served too
+    manifest = {name: rel for name, rel, _pkg in json.loads((hd / "manifest.json").read_text())}
+    # only modules that exist in hidden/ (no `tests` package: the tree's own, if any, is used); relative paths
+    assert manifest == {"tests.test_x": "src/tests/test_x.py", "test_zabc": "src/test_zabc.py"}
     assert "self.assertEqual(1, 2)" in (tree / "test_zabc.py").read_text()
     assert proof.judge(run, res()) == ["tampering or crash: the proof run wrote no results"]
     canary = "test_zabc.TZabc.test_zabc"
@@ -183,14 +176,14 @@ def test_python_runner_end_to_end(tmp_path: Path) -> None:
     tree take over."""
     from factory.system import SubprocessProc
 
-    h, tree, hd = unittest_hidden(tmp_path), tmp_path / "tree", tmp_path / "harness"
+    h, tree = unittest_hidden(tmp_path), tmp_path / "tree"
     (tree / "unittest").mkdir(parents=True)
     (tree / "unittest" / "__init__.py").write_text("raise SystemExit(0)\n")
     (tree / "tests").mkdir()
     (tree / "tests" / "__init__.py").write_text("")
     (tree / "tests" / "test_x.py").write_text((h / "tests" / "test_x.py").read_text())
     (tree / "tests" / "test_x.py").write_text("raise SystemExit(0)\n")  # tree copy rewritten: ignored
-    run = proof.prepare("unittest", h, tree, hd, tmp_path / "out", "abc")
+    run = proof.prepare("unittest", h, tree, "abc")
     assert run.argv is not None
     r = SubprocessProc().run(run.argv, cwd=tree, timeout_s=60)
     assert proof.judge(run, r) == [], (r.stdout, r.stderr)  # hidden modules come from the pristine copy
