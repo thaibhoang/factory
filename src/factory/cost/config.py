@@ -25,12 +25,15 @@ class Price(_Strict):
 
 
 class BudgetConfig(_Strict):
+    """USD limits; `null` disables a level. Shipped values (on by default) are in `cost/defaults.yaml`."""
+
     per_run_usd: float | None = None  # caps each run's --max-budget-usd
     per_task_usd: float | None = None
     per_feature_usd: float | None = None  # feature + its tasks
     per_project_day_usd: float | None = None
     global_day_usd: float | None = None
-    warn_ratio: float = 0.8  # `budget.warning` once spend reaches this share of a limit
+    warn_ratio: float = 0.8  # `budget.warning` once spend reaches this share of a limit (once per day)
+    min_run_usd: float = 0.05  # deny instead of starting a run with less than this left
 
 
 class LoopConfig(_Strict):
@@ -47,7 +50,7 @@ class RouteWhen(_Strict):
     finding_rounds_gte: int | None = None  # any open finding on the subject with rounds ≥ N
     verify_fails_gte: int | None = None  # consecutive verify_failed handoffs on the subject
     prev_status: list[str] | None = None  # status of the previous run of this role on the subject
-    labels: list[str] | None = None  # every label is truthy
+    labels: list[str] | None = None  # every label is truthy in RunPlan.labels
 
     @field_validator("role", "prev_status", "labels", mode="before")
     @classmethod
@@ -88,6 +91,7 @@ class CostConfig(_Strict):
         data = dict(data or {})
         d = _defaults()
         data["pricing"] = {**d["pricing"], **(data.get("pricing") or {})}
+        data["budget"] = {**d["budget"], **(data.get("budget") or {})}  # a level set to null stays off
         if data.get("routing") is None:
             data["routing"] = d["routing"]
         return data

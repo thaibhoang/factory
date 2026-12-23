@@ -53,13 +53,14 @@ roles:
 # cost (plugin factory.cost): budgets, model routing, loop detector. Uncomment with the plugin in `plugins:`.
 # cost:
 #   tz: UTC                      # day boundary of the daily budgets and of `day` in reports
-#   budget:                      # USD; omit a level for no limit. Warning event at warn_ratio of a limit.
-#     per_run_usd: 5             # caps each run's --max-budget-usd
-#     per_task_usd: 20
-#     per_feature_usd: 100       # feature + its tasks (stops endless follow-up tasks)
-#     per_project_day_usd: 200
+#   budget:                      # USD; ON by default with these values (cost/defaults.yaml); null disables
+#     per_run_usd: 10            # caps each run's --max-budget-usd
+#     per_task_usd: null         # off by default
+#     per_feature_usd: 60        # feature + its tasks (stops endless follow-up tasks)
+#     per_project_day_usd: 150
 #     global_day_usd: 300
-#     warn_ratio: 0.8
+#     warn_ratio: 0.8            # budget.warning once per level/day at this share of a limit
+#     min_run_usd: 0.05          # deny rather than start a run with less than this left
 #   max_turns: {dev: 60}         # per-role turn cap (default: roles.<role>.max_turns)
 #   drift_ratio: 0.05            # reported vs computed cost mismatch → cost.drift event
 #   pricing:                     # USD per MTok, merged over src/factory/cost/defaults.yaml
@@ -69,7 +70,7 @@ roles:
 #       set: {model: opus}
 #     - when: {role: dev, verify_fails_gte: 2}
 #       set: {model: opus, effort: high}
-#     - when: {role: qa, labels: [trivial]}
+#     - when: {role: qa, labels: [trivial]}   # RunPlan.labels (core does not fill it from the job yet)
 #       set: {model: haiku}
 #   loop: {enabled: true, same_call: 4, same_failure: 3, no_edit_turns: 15, turn_cap: {}}
 

@@ -67,10 +67,20 @@ class CostRepo:
             " COALESCE(SUM(CASE WHEN project=:p AND feature=:f THEN cost_usd END), 0) AS feature,"
             " COALESCE(SUM(CASE WHEN project=:p AND day=:d THEN cost_usd END), 0) AS project_day,"
             " COALESCE(SUM(CASE WHEN day=:d THEN cost_usd END), 0) AS global_day"
-            " FROM run_costs WHERE day=:d OR (project=:p AND (subject=:s OR feature=:f))",
+            " FROM run_costs WHERE day=:d OR (project=:p AND subject=:s) OR (project=:p AND feature=:f)",
             {"p": project, "s": subject, "f": feature, "d": day},
         )[0]
         return Spent(r["task"], r["feature"], r["project_day"], r["global_day"])
+
+    def warned(self, level: str, key: str, day: str) -> bool:
+        """A `budget.warning` was already emitted today for this level and key."""
+        return bool(
+            self.db.query(
+                "SELECT 1 FROM events WHERE kind='budget.warning' AND json_extract(data, '$.level')=?"
+                " AND json_extract(data, '$.key')=? AND json_extract(data, '$.day')=? LIMIT 1",
+                (level, key, day),
+            )
+        )
 
     def verify_fail_streak(self, project: str, subject: str, limit: int = 20) -> int:
         """Accepted handoffs on `subject` that are `verify_failed`, counted back from the latest one."""

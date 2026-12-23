@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from factory.cost.config import CostConfig
 from factory.models import feature_of
 from factory.services import Services
 from factory.store.cost import CostRepo, RunCost
@@ -49,7 +50,8 @@ def test_spent_level_denies_and_escalates(
         spend(s, f"R-{i}", subject, usd, project)
     res = orch.run_stage(stage_job(denied, "pm" if denied.startswith("FEAT") else "dev"))
     assert res.status == "denied" and res.next_role == "human" and runner.calls == []
-    assert kinds(s, "budget.exceeded") == [{"level": level, "spent": 1.0, "limit": 1.0}]
+    (exceeded,) = kinds(s, "budget.exceeded")
+    assert (exceeded["level"], exceeded["spent"], exceeded["limit"]) == (level, 1.0, 1.0)
     assert [e["cause"] for e in kinds(s, "escalated")] == ["denied"]
     if allowed:  # another task / feature is not affected by this level
         role, to, status = ("pm", "tech", "ready_for_plan") if allowed.startswith("FEAT") else ("dev", *READY)
@@ -63,7 +65,9 @@ def test_warning_at_80_percent(tmp_path: Path) -> None:
     spend(s, "R-a", "T-001-01", 0.8)
     spend(s, "R-b", "T-001-02", 0.79)
     orch.run_stage(stage_job("T-001-01", "dev"))
-    assert kinds(s, "budget.warning") == [{"level": "task", "spent": 0.8, "limit": 1.0}]
+    assert kinds(s, "budget.warning") == [
+        {"level": "task", "key": "demo/T-001-01", "day": "2026-01-01", "spent": 0.8, "limit": 1.0}
+    ]
     assert runner.calls[0].max_cost_usd == pytest.approx(0.2)
     orch.run_stage(stage_job("T-001-02", "dev"))
     assert len(kinds(s, "budget.warning")) == 1
@@ -117,3 +121,33 @@ def test_turn_cap_per_role(tmp_path: Path) -> None:
     runner2.add("dev", turn("T-001-02", "dev", *READY))
     orch2.run_stage(stage_job("T-001-02", "dev", max_turns=100))
     assert runner2.calls[0].max_turns == 60  # roles.dev.max_turns
+
+
+def test_warning_once_per_level_key_and_day(tmp_path: Path) -> None:
+    orch, s, runner = build(tmp_path, cost={"budget": {"per_feature_usd": 1.0}})
+    spend(s, "R-a", "T-001-01", 0.85)
+    for i in (2, 3):
+        runner.add("dev", turn(f"T-001-0{i}", "dev", *READY))
+        orch.run_stage(stage_job(f"T-001-0{i}", "dev"))
+    assert [w["key"] for w in kinds(s, "budget.warning")] == ["demo/FEAT-001"]
+    s.clock.advance(86400)  # type: ignore[attr-defined]
+    runner.add("dev", turn("T-001-04", "dev", *READY))
+    orch.run_stage(stage_job("T-001-04", "dev"))
+    assert [w["day"] for w in kinds(s, "budget.warning")] == ["2026-01-01", "2026-01-02"]
+
+
+def test_remaining_below_min_run_is_denied(tmp_path: Path) -> None:
+    orch, s, runner = build(tmp_path, cost={"budget": {"per_task_usd": 1.0, "min_run_usd": 0.05}})
+    spend(s, "R-a", "T-001-01", 0.96)
+    assert orch.run_stage(stage_job("T-001-01", "dev")).status == "denied" and runner.calls == []
+
+
+def test_budgets_are_on_by_default_and_null_disables(tmp_path: Path) -> None:
+    b = CostConfig().budget
+    assert None not in (b.per_run_usd, b.per_feature_usd, b.per_project_day_usd, b.global_day_usd)
+    off = CostConfig.model_validate({"budget": {"per_feature_usd": None, "per_run_usd": 2}}).budget
+    assert off.per_feature_usd is None and off.per_run_usd == 2 and off.global_day_usd == b.global_day_usd
+    orch, s, _ = build(tmp_path)  # no budget section at all
+    spend(s, "R-a", "T-001-01", b.per_feature_usd or 0)
+    res = orch.run_stage(stage_job("T-001-02", "dev"))
+    assert res.status == "denied" and kinds(s, "budget.exceeded")[0]["level"] == "feature"

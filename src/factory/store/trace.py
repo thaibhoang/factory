@@ -100,10 +100,10 @@ class TraceRepo:
             for r in q(
                 "SELECT role, COUNT(*) AS n,"
                 " SUM(json_extract(data, '$.status') IN ('approved', 'done')) AS ok FROM ("
-                " SELECT role, data,"
+                " SELECT role, data, ts,"
                 " ROW_NUMBER() OVER (PARTITION BY project, subject, role ORDER BY seq) AS rn"
-                f" FROM events WHERE kind = 'handoff.accepted' AND role IN {_in(GATES)} AND ts >= :since)"
-                " WHERE rn = 1 GROUP BY role ORDER BY role",
+                f" FROM events WHERE kind = 'handoff.accepted' AND role IN {_in(GATES)})"
+                " WHERE rn = 1 AND ts >= :since GROUP BY role ORDER BY role",  # first ever, then the window
                 p,
             )
         }
@@ -184,7 +184,7 @@ class TraceRepo:
         if run_id is not None:
             sql += " AND run_id = ?"
             params.append(run_id)
-        for r in self.db.query(sql + " ORDER BY seq", tuple(params)):
+        for r in self.db.conn.execute(sql + " ORDER BY seq", tuple(params)):  # cursor: never the whole log
             d = dict(r)
             d.pop("seq")
             d["data"] = json.loads(d["data"])

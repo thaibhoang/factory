@@ -14,6 +14,21 @@ from factory.cost.config import LoopConfig
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
 _VOLATILE = re.compile(r"0x[0-9a-f]+|\d+(\.\d+)?")
 _SPACE = re.compile(r"\s+")
+VOLATILE_INPUT = frozenset({"description", "timeout"})  # differ between identical calls
+# Recognised test/build failure lines; each pattern's groups form the normalized failure.
+FAILURE_PATTERNS = tuple(
+    re.compile(p, re.M)
+    for p in (
+        r"^\s*--- FAIL: (\S+)",  # go test
+        r"^FAIL\s+(\S+)",  # go package / jest suite
+        r"^(?:FAILED|ERROR) (\S+::\S+)",  # pytest
+        r"^test (\S+) \.\.\. FAILED",  # cargo test
+        r"^\s*● (.+?)\s*$",  # jest / vitest test title
+        r"^(\S+\.[A-Za-z]+):\d+:\d+: (.+)$",  # go build, gcc/clang, rustc-like file:line:col: message
+        r"^(\S+\.tsx?)\(\d+,\d+\): (error TS\d+: .+)$",  # tsc
+        r"^(error\[E\d+\]: .+)$",  # rustc
+    )
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +42,9 @@ def _hash(s: str) -> str:
 
 
 def call_key(name: str, inp: Any) -> str:
+    """Tool name + hash of the input minus volatile keys (Bash `description`, `timeout`), strings stripped."""
+    if isinstance(inp, dict):
+        inp = {k: v.strip() if isinstance(v, str) else v for k, v in inp.items() if k not in VOLATILE_INPUT}
     return f"{name}:{_hash(json.dumps(inp, sort_keys=True, default=str))}"
 
 
@@ -38,10 +56,22 @@ def _text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
-def failure_signature(content: Any) -> str:
-    """Hash of a failing tool output with numbers, addresses and timings masked (tail kept)."""
-    t = _SPACE.sub(" ", _VOLATILE.sub("#", _text(content).lower())).strip()
-    return _hash(t[-2000:])
+def failure_lines(content: Any) -> list[str]:
+    """The recognised test/build failures in a tool output (failing test names, compiler `file:line:col`
+    errors), numbers masked, sorted. Empty for a generic error ("Exit code 1", "File does not exist.")."""
+    text = _text(content)
+    found = {
+        _SPACE.sub(" ", _VOLATILE.sub("#", " ".join(g for g in m.groups() if g))).strip()
+        for pat in FAILURE_PATTERNS
+        for m in pat.finditer(text)
+    }
+    return sorted(found)
+
+
+def failure_signature(content: Any) -> str | None:
+    """Hash of `failure_lines`; None when nothing is recognised (such an error never counts)."""
+    lines = failure_lines(content)
+    return _hash("\n".join(lines)) if lines else None
 
 
 @dataclass
@@ -57,6 +87,8 @@ class LoopDetector:
     _last_msg: str | None = None
 
     def feed(self, ev: dict[str, Any]) -> Loop | None:
+        if ev.get("parent_tool_use_id"):  # a subagent's (Task) event: not a main-thread turn or call
+            return None
         msg = ev.get("message")
         if not isinstance(msg, dict):
             return None
@@ -97,9 +129,12 @@ class LoopDetector:
     def _results(self, blocks: list[dict[str, Any]]) -> Loop | None:
         for b in blocks:
             if b.get("type") == "tool_result" and b.get("is_error"):
-                sig = failure_signature(b.get("content"))
+                lines = failure_lines(b.get("content"))
+                if not lines:
+                    continue
+                sig = _hash("\n".join(lines))
                 self.failures[sig] += 1
                 if self.failures[sig] >= self.cfg.same_failure:
-                    head = (_text(b.get("content")).strip().splitlines() or [""])[0][:120]
-                    return Loop("same_failure", f"same failing output {self.failures[sig]}x: {head}")
+                    head = lines[0][:120]
+                    return Loop("same_failure", f"same failures {self.failures[sig]}x: {head}")
         return None

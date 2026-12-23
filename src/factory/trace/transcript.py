@@ -14,7 +14,7 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class Summary:
-    turns: int = 0
+    turns: int = 0  # main-thread turns; tools and bytes include subagent (Task) calls
     tools: Counter[str] = field(default_factory=Counter)
     tool_input_bytes: int = 0
     tool_result_bytes: int = 0
@@ -41,7 +41,7 @@ def summarize(path: Path) -> Summary:
             blocks = [b for b in msg.get("content") or [] if isinstance(b, dict)]
             if ev.get("type") == "assistant":
                 mid = str(msg.get("id") or f"#{len(seen)}")
-                if mid not in seen:
+                if mid not in seen and not ev.get("parent_tool_use_id"):  # subagent turns are not turns
                     seen.add(mid)
                     s.turns += 1
                 for b in blocks:

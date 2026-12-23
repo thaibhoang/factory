@@ -3,8 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from factory.cost.config import LoopConfig
-from factory.cost.loopdetect import Loop, LoopDetector, failure_signature
+from factory.cost.loopdetect import Loop, LoopDetector, failure_lines, failure_signature
 from factory.runners.fake import FakeTurn
 from tests.cost.helpers import build, kinds
 from tests.helpers import stage_job
@@ -67,8 +69,31 @@ def test_same_failure_signature_kills_with_volatile_parts_masked() -> None:
     for i in range(3):
         events += [asst(edit(i)), result(fail.format(i), error=True)]
     loop = feed(events)
-    assert loop is not None and loop.rule == "same_failure" and "FAIL" in loop.evidence
-    assert failure_signature("err at 0x1f 12ms") == failure_signature("err at 0xab 99ms")
+    assert loop is not None and loop.rule == "same_failure" and "TestX" in loop.evidence
+    a = failure_signature("./a.go:12:3: undefined: x at 0x1f")
+    assert a is not None and a == failure_signature("./a.go:40:7: undefined: x at 0xab")
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        "--- FAIL: TestLogin (0.01s)",
+        "FAILED tests/test_a.py::test_login - assert 1 == 2",
+        "test auth::login ... FAILED",
+        "src/a.ts(3,9): error TS2304: Cannot find name 'x'.",
+        "error[E0425]: cannot find value `x` in this scope",
+        "  ● Login > rejects a bad code",
+    ],
+)
+def test_recognised_failures(out: str) -> None:
+    assert failure_lines(out) and feed([result(out, True)] * 3) is not None
+
+
+@pytest.mark.parametrize(
+    "out", ["Exit code 1", "<tool_use_error>File does not exist.</tool_use_error>", "permission denied", ""]
+)
+def test_generic_errors_never_count(out: str) -> None:
+    assert failure_signature(out) is None and feed([result(out, True)] * 5) is None
 
 
 def test_different_failures_or_successes_do_not_kill() -> None:

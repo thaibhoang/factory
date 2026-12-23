@@ -5,11 +5,20 @@ pricing:
   opus:   {input: 5.0, output: 25.0, cache_read: 0.50, cache_write: 6.25}
   sonnet: {input: 3.0, output: 15.0, cache_read: 0.30, cache_write: 3.75}
   haiku:  {input: 1.0, output: 5.0,  cache_read: 0.10, cache_write: 1.25}
+# Budgets (USD), on by default so a runaway feature or day is bounded; set a level to null to disable it.
+# per_feature_usd is the backstop for a pm that keeps opening follow-up tasks (core review F5.1).
+budget:
+  per_run_usd: 10
+  per_task_usd: null
+  per_feature_usd: 60
+  per_project_day_usd: 150
+  global_day_usd: 300
 # Model routing: ordered rules; every matching rule applies its `set`, later rules win.
 routing:
   - when: {role: [gate_spec, gate_plan, gate_code], finding_rounds_gte: 1}
     set: {model: opus}
   - when: {role: dev, verify_fails_gte: 2}
     set: {model: opus, effort: high}
+  # reads RunPlan.labels; core does not yet copy job payload `labels` into the plan (CORE-REQUEST in build-2)
   - when: {role: qa, labels: [trivial]}
     set: {model: haiku}

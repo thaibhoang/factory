@@ -7,7 +7,8 @@ import pytest
 
 from factory.cost.config import CostConfig, RouteRule
 from factory.cost.routing_policy import RouteInput, route
-from factory.models import Event, Finding
+from factory.hooks import StageCtx
+from factory.models import Event, Finding, RunPlan
 from factory.services import Services
 from tests.cost.helpers import build, kinds, turn
 from tests.helpers import stage_job
@@ -128,6 +129,29 @@ def test_gate_escalates_on_open_finding_rounds_and_qa_trivial_label(tmp_path: Pa
     runner.add("gate_code", turn("T-001-01", "gate_code", "qa", "approved"))
     orch.run_stage(stage_job("T-001-01", "gate_code"))
     assert runner.calls[-1].model == "opus"
-    runner.add("qa", turn("T-001-02", "qa", "pm", "done"))
-    orch.run_stage(stage_job("T-001-02", "qa", labels={"trivial": True}))
-    assert runner.calls[-1].model == "haiku"
+
+
+def test_qa_trivial_label_is_read_from_the_plan(tmp_path: Path) -> None:
+    orch, s, _ = build(tmp_path)
+    job = stage_job("T-001-02", "qa")
+    project = orch.cfg.project("demo")
+
+    def plan_for(labels: dict[str, str]) -> RunPlan:
+        plan = RunPlan(
+            run_id="R-q",
+            project=project,
+            role="qa",
+            subject="T-001-02",
+            worktree=project.repo_path,
+            model="sonnet",
+            effort="low",
+            max_turns=40,
+            timeout_s=60,
+            labels=labels,
+        )
+        ctx = StageCtx(job=job, project=project, plan=plan, worktree=plan.worktree, services=s, cfg=orch.cfg)
+        return s.hooks.run_plan_run(plan, ctx)
+
+    assert plan_for({"job_id": job.id, "trivial": "true"}).model == "haiku"
+    assert plan_for({"job_id": job.id, "trivial": "false"}).model == "sonnet"
+    assert plan_for({"job_id": job.id}).model == "sonnet"

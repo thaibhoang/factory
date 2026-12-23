@@ -22,10 +22,11 @@ from factory.store.cost import CostRepo, RunCost
 
 log = logging.getLogger(__name__)
 
-BUDGET_WARNING = "budget.warning"  # data: level, spent, limit
-BUDGET_EXCEEDED = ev.BUDGET_EXCEEDED  # data: level, spent, limit (the run is denied)
+BUDGET_WARNING = "budget.warning"  # data: level, key, day, spent, limit (once per level, key and day)
+BUDGET_EXCEEDED = ev.BUDGET_EXCEEDED  # data: level, key, spent, limit (the run is denied)
 COST_ROUTED = "cost.routed"  # data: model, effort, from_model, from_effort, rules
 COST_DRIFT = "cost.drift"  # data: reported, computed, model
+COST_UNPRICED = "cost.unpriced"  # data: model, priced_as (the dearest known price: budgets fail closed)
 LOOP_DETECTED = ev.LOOP_DETECTED  # data: rule, evidence
 
 
@@ -53,29 +54,43 @@ class CostGovernor:
             )
         )
 
+    def _emit_like(self, e: Event, kind: str, data: dict[str, Any]) -> None:
+        """An event about the same run as `e`."""
+        self.s.events.emit(e.model_copy(update={"id": new_id("E", e.ts), "kind": kind, "data": data}))
+
     # -- plan_run: budgets, then model routing, then the turn cap
     def plan_run(self, plan: RunPlan, ctx: StageCtx) -> RunPlan:
         b = self.c.budget
         feature = feature_of(plan.subject)
         day = day_of(self.s.clock.now(), self.c.zone)
         spent = self.repo.spent(plan.project.name, plan.subject, feature, day)
-        d = decide(b, levels(b, plan.subject, feature, spent), plan.max_cost_usd)
+        d = decide(b, levels(b, plan.project.name, plan.subject, feature, spent), plan.max_cost_usd)
         if d.denied is not None:
             lv = d.denied
-            self._emit(BUDGET_EXCEEDED, plan, level=lv.name, spent=round(lv.spent, 6), limit=lv.limit)
+            data = {"level": lv.name, "key": lv.key, "spent": round(lv.spent, 6), "limit": lv.limit}
+            self._emit(BUDGET_EXCEEDED, plan, **data)
             raise RunDenied(f"{lv.name} budget spent: ${lv.spent:.2f} of ${lv.limit:.2f}", escalate=True)
         for w in d.warnings:
-            self._emit(BUDGET_WARNING, plan, level=w.name, spent=round(w.spent, 6), limit=w.limit)
+            if not self.repo.warned(w.name, w.key, day):  # once per level, key and day
+                self._emit(
+                    BUDGET_WARNING,
+                    plan,
+                    level=w.name,
+                    key=w.key,
+                    day=day,
+                    spent=round(w.spent, 6),
+                    limit=w.limit,
+                )
 
         payload = ctx.job.payload
-        findings = self.s.context.findings(ctx.project, ctx.worktree, plan.subject)
+        findings = self.s.context.findings(ctx.project, plan.worktree, plan.subject)  # a hook may move it
         x = RouteInput(
             role=plan.role,
             attempt=plan.attempt,
             finding_rounds=[f.rounds for f in findings if f.state != "closed"],
             verify_fails=self.repo.verify_fail_streak(plan.project.name, plan.subject),
             prev_status=self.repo.last_run_status(plan.project.name, plan.subject, plan.role),
-            labels={**plan.labels, **dict(payload.get("labels") or {})},
+            labels=plan.labels,
         )
         choice = route(self.c.routing, x, plan.model, plan.effort)
         model = plan.model if "model" in payload else choice.model  # an explicit job override wins
@@ -126,18 +141,14 @@ class CostGovernor:
         )
         reported = float(d.get("cost_usd") or 0.0)
         computed = cost_of(usage, model, self.c.pricing)
-        if computed is None:
-            log.warning("no price for model %s (run %s)", model, e.run_id)
-        if drifted(reported, computed, self.c.drift_ratio):
-            self.s.events.emit(
-                e.model_copy(
-                    update={
-                        "id": new_id("E", e.ts),
-                        "kind": COST_DRIFT,
-                        "data": {"reported": reported, "computed": round(computed or 0.0, 6), "model": model},
-                    }
-                )
-            )
+        if computed is None:  # unknown model: price it as the dearest known one, never as free
+            dearest = max(self.c.pricing, key=lambda k: self.c.pricing[k].output)
+            log.warning("no price for model %s (run %s): priced as %s", model, e.run_id, dearest)
+            self._emit_like(e, COST_UNPRICED, {"model": model, "priced_as": dearest})
+            computed = cost_of(usage, dearest, self.c.pricing)
+        elif drifted(reported, computed, self.c.drift_ratio):
+            data = {"reported": reported, "computed": round(computed or 0.0, 6), "model": model}
+            self._emit_like(e, COST_DRIFT, data)
         self.repo.record(
             RunCost(
                 run_id=e.run_id,

@@ -162,6 +162,33 @@ def test_recorder_stores_tool_summary_per_run(tmp_path: Path) -> None:
     assert t["tool_result_bytes"] == 5 and t["tool_input_bytes"] == len('{"file_path": "a"}') * 2 + 2
 
 
+def test_subagent_turns_are_not_turns(tmp_path: Path) -> None:
+    lines = [
+        {
+            "type": "assistant",
+            "message": {"id": "m1", "content": [{"type": "tool_use", "name": "Task", "input": {}}]},
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": "t1",
+            "message": {"id": "s1", "content": [{"type": "tool_use", "name": "Read", "input": {}}]},
+        },
+    ]
+    p = tmp_path / "t.jsonl"
+    p.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    s = summarize(p)
+    assert s.turns == 1 and dict(s.tools) == {"Task": 1, "Read": 1}
+
+
+def test_first_pass_is_the_first_handoff_ever_not_in_the_window(repo: TraceRepo) -> None:
+    repo.db.conn.execute(
+        "INSERT INTO events(id, ts, kind, project, subject, role, data) VALUES"
+        " ('E900', '2026-01-03T00:00:00+00:00', 'handoff.accepted', 'demo', 'T-001-01', 'gate_code',"
+        ' \'{"status": "approved"}\')'
+    )
+    assert repo.metrics(since="2026-01-03")["first_pass_approval"] == {}  # T-001-01's first pass was earlier
+
+
 def test_cost_groupings(repo: TraceRepo) -> None:
     def by(k: str, since: str = "") -> dict[Any, float]:
         return {r["key"]: r["cost_usd"] for r in repo.cost_by(k, since)}
