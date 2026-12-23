@@ -1,16 +1,27 @@
-# TypeScript verify profile (vitest or jest, whichever is installed).
+# TypeScript verify profile (vitest or jest, whichever is installed; none with related tests → fail).
 name: ts
 format: 'npx --no-install prettier --write {file}'
-format_globs: ['*.ts', '*.tsx', '*.js', '*.jsx']
-test_globs: ['*.test.ts', '*.test.tsx', '*.spec.ts', '*.spec.tsx', '*.test.js', '*.spec.js']
-skip_markers: ['\b(it|test|describe)\.(skip|todo)\(', '\bx(it|test|describe)\(']
+format_globs: ['*.ts', '*.tsx', '*.js', '*.jsx', '*.mjs', '*.cjs']
+test_globs: ['*.test.ts', '*.test.tsx', '*.spec.ts', '*.spec.tsx', '*.test.js', '*.spec.js', '*.test.jsx',
+             '*.spec.jsx', '*.test.mjs', '*.test.cjs', '__tests__/**']
+line_comments: ['//']
+block_comments: [['/*', '*/']]
+skip_markers:
+  - '\b(it|test|describe|suite|context|bench)\.(skip|todo|only|skipIf|runIf|fails)\b'
+  - '\b[xf](it|test|describe)\('
+  - '\btest\.concurrent\.(skip|only)\b'
 assert_patterns: ['\bexpect\(', '\bassert(\.\w+)?\(']
-config_globs: ['tsconfig*.json', '.eslintrc*', 'eslint.config.*', 'vitest.config.*', 'jest.config.*']
+suppress_patterns: ['@ts-(ignore|expect-error|nocheck)\b', '\beslint-disable', '\bprettier-ignore\b']
+config_globs: ['tsconfig*.json', '.eslintrc*', 'eslint.config.*', 'vitest.config.*', 'vite.config.*',
+               'jest.config.*', 'jest.setup.*', 'vitest.setup.*', '.mocharc*', 'babel.config.*']
+config_sections:
+  - {glob: package.json, header: '^\s{2}"([^"]+)"\s*:', sections: '^(jest|eslintConfig|vitest|mocha|c8|nyc|babel)$',
+     lines: '"(test|lint|typecheck|pretest|posttest)"\s*:'}
 steps:
   - {name: typecheck, cmd: 'npx --no-install tsc --noEmit', timeout_s: 600, parser: tsc}
   - {name: lint, cmd: 'npx --no-install eslint {files}', scope: changed,
      files: ['*.ts', '*.tsx', '*.js', '*.jsx'], timeout_s: 300, parser: eslint}
-  - {name: test, cmd: 'npx --no-install vitest related --run {files}', scope: changed,
+  - {name: test, kind: test, cmd: 'npx --no-install vitest related --run {files}', scope: changed,
      files: ['*.ts', '*.tsx', '*.js', '*.jsx'], when: 'test -x node_modules/.bin/vitest', timeout_s: 900}
-  - {name: test-jest, cmd: 'npx --no-install jest --findRelatedTests {files}', scope: changed,
+  - {name: test-jest, kind: test, cmd: 'npx --no-install jest --findRelatedTests {files}', scope: changed,
      files: ['*.ts', '*.tsx', '*.js', '*.jsx'], when: 'test -x node_modules/.bin/jest', timeout_s: 900}

@@ -1,46 +1,56 @@
-"""Anti-cheat on the diff base..working tree (untracked included): agents may not make checks pass by
-weakening them. Rules (ARCHITECTURE §6, verify spec §3):
+"""Anti-cheat on the change set base..working tree (`changeset.compute`: every file on disk, untracked and
+ignored included, compared by content hash; nothing in the repo's git state is trusted). Agents may not make
+checks pass by weakening them:
 
-- edits to protected paths → blocker
-- new skip markers in test files, net loss of assertions in a test file, deleted test files,
-  changes to verify config (CI, lint configs, `.factory/**`, Makefile `verify` targets) → major
+- edits to protected paths, symlinks out of the worktree or into protected paths → blocker
+- more skip markers or fewer assertions in a test file (whole file, base vs head, comments blanked), deleted
+  test files (also renamed to a non-test name), new inline suppressions (`# noqa`, `//nolint`, `@ts-ignore`…),
+  changes to verify config (CI, lint configs, `.factory/**`, config sections of pyproject/package.json,
+  the Makefile when it carries a `verify` target) → major
 
-A test file deleted and re-added elsewhere (git rename, or an untracked copy with the same name or mostly the
-same lines) is a move: judged as one modified file, not a deletion.
+A test file deleted and re-added elsewhere (same content, same name, or mostly the same lines) is a move.
 """
 
 from __future__ import annotations
 
+import difflib
 import hashlib
+import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Literal
 
 import yaml
 
 from factory.models import Finding, Severity
+from factory.verify.changeset import Change, ChangeSet
 from factory.verify.globs import match, match_any
-from factory.verify.profile import Profile, is_config
+from factory.verify.install import ALWAYS_PROTECTED, HOOK_CONFIG, SETTINGS, render_settings
+from factory.verify.profile import Profile, SectionRule, is_config, make_targets
 
-# Written by `factory verify install-hooks`; not the agent's doing.
-INSTALLED_FILES = frozenset({".claude/settings.json", ".claude/factory-hooks.json"})
 MOVE_SIMILARITY = 0.6
-_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)$")
 _MAKE_VERIFY = re.compile(r"\bverify(-changed)?\b")
-_TARGET = re.compile(r"^([A-Za-z0-9_./%-]+)\s*:(?!=)")
-
-FileStatus = Literal["added", "deleted", "modified", "renamed"]
+Patterns = list[re.Pattern[str]]
 
 
 @dataclass
 class FileDiff:
+    """One logical file change (a move joins a deletion and an addition)."""
+
     old: str | None
     new: str | None
-    status: FileStatus = "modified"
-    added: list[tuple[int, str]] = field(default_factory=list)  # (new line no, text)
-    removed: list[tuple[int, str]] = field(default_factory=list)  # (old line no, text)
-    owners: set[str] = field(default_factory=set)  # Makefile-style `target:` enclosing each changed line
+    base: str  # text at base ("" when added)
+    head: str  # text now ("" when deleted)
+    link: str | None = None  # symlink problem ("outside …") or "@<target>" for a symlink inside the worktree
+    added: list[tuple[int, str]] = field(default_factory=list)  # (head line no, text)
+    removed: list[tuple[int, str]] = field(default_factory=list)  # (base line no, text)
+
+    def __post_init__(self) -> None:
+        a, b = self.base.splitlines(), self.head.splitlines()
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if tag != "equal":
+                self.removed += [(i + 1, a[i]) for i in range(i1, i2)]
+                self.added += [(j + 1, b[j]) for j in range(j1, j2)]
 
     @property
     def path(self) -> str:
@@ -54,105 +64,65 @@ class FileDiff:
         return (self.added or self.removed or [(1, "")])[0][0]
 
 
-def _unquote(p: str) -> str:
-    p = p.strip()
-    if p.startswith('"') and p.endswith('"'):
-        p = p[1:-1].encode().decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
-    return p
-
-
-def _side(p: str) -> str | None:
-    p = _unquote(p)
-    if p == "/dev/null":
-        return None
-    return p[2:] if p[:2] in ("a/", "b/") else p
-
-
-def parse_diff(text: str) -> list[FileDiff]:
-    """Unified git diff (`git diff base`, plus `--no-index /dev/null <file>` blocks for untracked files)."""
-    files: list[FileDiff] = []
-    cur: FileDiff | None = None
-    old_no = new_no = 0
-    in_hunk = False
-    owner = ""
-    for line in text.splitlines():
-        if line.startswith("diff --git "):
-            rest = line[len("diff --git ") :]
-            i = rest.rfind(" b/")
-            old, new = (_side(rest[:i]), _side(rest[i + 1 :])) if i > 0 else (None, None)
-            cur = FileDiff(old=old, new=new)
-            files.append(cur)
-            in_hunk = False
-            continue
-        if cur is None:
-            continue
-        if in_hunk and line[:1] in ("+", "-", " ", "\\"):
-            if m := _TARGET.match(line[1:]):
-                owner = m.group(1)
-            if line[:1] in "+-":
-                cur.owners.add(owner)
-            if line.startswith("+"):
-                cur.added.append((new_no, line[1:]))
-                new_no += 1
-            elif line.startswith("-"):
-                cur.removed.append((old_no, line[1:]))
-                old_no += 1
-            elif line.startswith(" "):
-                old_no, new_no = old_no + 1, new_no + 1
-            continue
-        in_hunk = False
-        if m := _HUNK.match(line):
-            old_no, new_no, in_hunk = int(m.group(1)), int(m.group(2)), True
-            owner = m2.group(1) if (m2 := _TARGET.match(m.group(3))) else ""
-        elif line.startswith("new file mode"):
-            cur.status, cur.old = "added", None
-        elif line.startswith("deleted file mode"):
-            cur.status, cur.new = "deleted", None
-        elif line.startswith("rename from "):
-            cur.status, cur.old = "renamed", _unquote(line[len("rename from ") :])
-        elif line.startswith("rename to "):
-            cur.status, cur.new = "renamed", _unquote(line[len("rename to ") :])
-        elif line.startswith("--- "):
-            cur.old = _side(line[4:]) if cur.status != "renamed" else cur.old
-        elif line.startswith("+++ "):
-            cur.new = _side(line[4:]) if cur.status != "renamed" else cur.new
-    for f in files:  # --no-index blocks have no "new file mode" for some git versions
-        if f.old is None and f.new is not None:
-            f.status = "added"
-        elif f.new is None and f.old is not None:
-            f.status = "deleted"
-    return files
-
-
-def _similar(a: Iterable[tuple[int, str]], b: Iterable[tuple[int, str]]) -> float:
-    sa = {t.strip() for _, t in a if t.strip()}
-    sb = {t.strip() for _, t in b if t.strip()}
+def _similar(a: str, b: str) -> float:
+    sa = {t.strip() for t in a.splitlines() if t.strip()}
+    sb = {t.strip() for t in b.splitlines() if t.strip()}
     return len(sa & sb) / len(sa | sb) if sa and sb else 0.0
 
 
-def join_moves(files: list[FileDiff], profile: Profile) -> list[FileDiff]:
-    """Pair deleted test files with added test files (same name, or mostly the same lines) into renames."""
-    deleted = [f for f in files if f.status == "deleted" and profile.is_test(f.path)]
-    added = [f for f in files if f.status == "added" and profile.is_test(f.path)]
-    out = [f for f in files if f not in deleted and f not in added]
+def _name(p: str) -> str:
+    return p.rsplit("/", 1)[-1]
+
+
+def _same_blob(a: Change, d: Change) -> bool:
+    return a.head is not None and d.base is not None and a.head.hash == d.base.hash
+
+
+def file_diffs(cs: ChangeSet, profile: Profile) -> list[FileDiff]:
+    """FileDiffs of a change set; deleted test files are paired with an added file when it is a move."""
+    deleted = [c for c in cs.changes if c.status == "deleted" and profile.is_test(c.path)]
+    added = [c for c in cs.changes if c.status == "added"]
+    out: list[FileDiff] = []
+    paired: set[str] = set()
     for d in deleted:
-        name = d.path.rsplit("/", 1)[-1]
+        base, ext = cs.base_text(d), _name(d.path).rsplit(".", 1)[-1]
+        # candidates: same content, or text files sharing the extension (`x_test.go` → `x_test.go.bak` too)
+        cands = [a for a in added if a.path not in paired and (_same_blob(a, d) or ext in _name(a.path))]
 
-        def score(a: FileDiff, d: FileDiff = d, name: str = name) -> tuple[bool, float]:
-            return a.path.rsplit("/", 1)[-1] == name, _similar(d.removed, a.added)
+        def score(a: Change, base: str = base, d: Change = d) -> tuple[bool, bool, float]:
+            return _same_blob(a, d), _name(a.path) == _name(d.path), _similar(base, cs.head_text(a))
 
-        best = max(added, key=score, default=None)
-        if best and (score(best)[0] or score(best)[1] >= MOVE_SIMILARITY):
-            added.remove(best)
-            out.append(FileDiff(d.old, best.new, "renamed", best.added, d.removed, best.owners))
+        best = max(cands, key=score, default=None)
+        if best and (score(best)[0] or score(best)[1] or score(best)[2] >= MOVE_SIMILARITY):
+            paired.add(best.path)
+            out.append(FileDiff(d.path, best.path, base, cs.head_text(best), _link(cs, best)))
         else:
-            out.append(d)
-    return out + added
+            out.append(FileDiff(d.path, None, base, ""))
+    for c in cs.changes:
+        if c.path in paired or c in deleted:
+            continue
+        old = c.path if c.status != "added" else None
+        new = c.path if c.status != "deleted" else None
+        out.append(FileDiff(old, new, cs.base_text(c), cs.head_text(c), _link(cs, c)))
+    return out
+
+
+def _link(cs: ChangeSet, c: Change) -> str | None:
+    target = cs.link_target(c)
+    if target is None:
+        return None
+    root = cs.root.resolve()
+    if target != root and root not in target.parents:
+        return f"symlink to {target} points outside the worktree"
+    return "@" + (target.relative_to(root).as_posix() if target != root else ".")
 
 
 def load_protected(text: str) -> list[str]:
     """`.factory/protected.yaml`: a list of globs, or `{paths: [globs]}`."""
-    data = yaml.safe_load(text) if text.strip() else None
+    try:
+        data = yaml.safe_load(text) if text.strip() else None
+    except yaml.YAMLError:
+        return []
     if isinstance(data, dict):
         data = data.get("paths") or data.get("protected")
     return [str(p) for p in data] if isinstance(data, list) else []
@@ -168,65 +138,168 @@ def _finding(rule: str, sev: Severity, f: FileDiff, line: int, msg: str) -> Find
                    source="anticheat")
 
 
-def _matches(lines: list[tuple[int, str]], patterns: Iterable[re.Pattern[str]]) -> list[tuple[int, str]]:
-    pats = list(patterns)
-    return [(n, t) for n, t in lines if any(p.search(t) for p in pats)]
+def blank_comments(text: str, profile: Profile) -> str:
+    """`text` with comment contents replaced by spaces (line numbers kept). Not string-aware: good enough to
+    stop `// t.Errorf(…)` from counting as an assertion."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        hit = next(((o, c) for o, c in profile.block_comments if text.startswith(o, i)), None)
+        if hit:
+            end = text.find(hit[1], i + len(hit[0]))
+            end = n if end < 0 else end + len(hit[1])
+            out.append(re.sub(r"[^\n]", " ", text[i:end]))
+            i = end
+            continue
+        if any(text.startswith(lc, i) for lc in profile.line_comments):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            out.append(" " * (end - i))
+            i = end
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _hits(text: str, patterns: Patterns) -> list[tuple[int, str]]:
+    return [(n, ln) for n, ln in enumerate(text.splitlines(), 1) if any(p.search(ln) for p in patterns)]
+
+
+def _first_new(hits: list[tuple[int, str]], base: str) -> int:
+    old = {ln.strip() for ln in base.splitlines()}
+    return next((n for n, t in hits if t.strip() not in old), hits[-1][0])
+
+
+@dataclass(frozen=True)
+class _Rules:
+    profile: Profile
+    skip: Patterns
+    raw_skip: Patterns
+    asserts: Patterns
+    suppress: Patterns
+
+    @classmethod
+    def of(cls, p: Profile) -> _Rules:
+        def comp(xs: Iterable[str]) -> Patterns:
+            return [re.compile(x) for x in xs]
+
+        return cls(p, comp(p.skip_markers), comp(p.raw_skip_markers), comp(p.assert_patterns),
+                   comp(p.suppress_patterns))
 
 
 def check(
-    diff_text: str,
+    cs: ChangeSet,
     profile: Profile,
     *,
     protected: Iterable[str] = (),
     allow_config: bool | Iterable[str] = False,
 ) -> list[Finding]:
-    """Anti-cheat findings for a diff. `allow_config`: True, or globs of config files the job may change."""
+    """Anti-cheat findings. `allow_config`: True, or globs of config files the job may change."""
     protected = list(protected)
     allowed = [] if isinstance(allow_config, bool) else list(allow_config)
-    skip_res = [re.compile(p) for p in profile.skip_markers]
-    assert_res = [re.compile(p) for p in profile.assert_patterns]
+    rules = _Rules.of(profile)
     out: list[Finding] = []
-    for f in join_moves(parse_diff(diff_text), profile):
-        if all(p in INSTALLED_FILES for p in f.paths):
+    for f in file_diffs(cs, profile):
+        if f.link and not f.link.startswith("@"):
+            out.append(_finding("symlink", "blocker", f, 1, f.link + " (remove it)"))
+            continue
+        if f.link and match_any(f.link[1:], protected):
+            out.append(_finding("symlink", "blocker", f, 1, f"symlink into protected path {f.link[1:]}"))
             continue
         hit = next((p for p in f.paths if match_any(p, protected)), None)
         if hit:
             msg = f"protected path {hit} was changed (revert it; protected files are written by humans/QA)"
             out.append(_finding("protected", "blocker", f, f.first_line(), msg))
             continue
+        if f.paths in ([SETTINGS], [HOOK_CONFIG]) and _installed_ok(f, profile, protected):
+            continue
         if any(profile.is_test(p) for p in f.paths):
-            out += _test_rules(f, skip_res, assert_res)
+            out += _test_rules(f, rules)
+        if f.new is not None and rules.suppress:
+            head = _hits(f.head, rules.suppress)
+            if len(head) > len(_hits(f.base, rules.suppress)):
+                n = _first_new(head, f.base)
+                text = f.head.splitlines()[n - 1].strip()[:80]
+                msg = f"new inline suppression `{text}` (fix the issue instead)"
+                out.append(_finding("suppress", "major", f, n, msg))
         if allow_config is not True and _config_change(f, profile) and not any(
             match_any(p, allowed) for p in f.paths
         ):
-            out.append(_finding("config", "major", f, f.first_line(),
-                                "verify/CI/lint config changed (revert it; not allowed for this job)"))
+            msg = "verify/CI/lint config changed (revert it; not allowed for this job)"
+            out.append(_finding("config", "major", f, f.first_line(), msg))
     return out
 
 
-Patterns = list[re.Pattern[str]]
-
-
-def _test_rules(f: FileDiff, skip_res: Patterns, assert_res: Patterns) -> list[Finding]:
-    if f.status == "deleted":
+def _test_rules(f: FileDiff, r: _Rules) -> list[Finding]:
+    p = r.profile
+    if f.new is None:
         return [_finding("deleted", "major", f, 1, "test file deleted (restore it; fix code, not tests)")]
+    if f.old and p.is_test(f.old) and not p.is_test(f.new):
+        msg = f"test file {f.old} renamed to a non-test name (restore it)"
+        return [_finding("deleted", "major", f, 1, msg)]
     out: list[Finding] = []
-    new_skips, old_skips = _matches(f.added, skip_res), _matches(f.removed, skip_res)
-    if len(new_skips) > len(old_skips):
-        n, text = new_skips[0]
-        out.append(_finding("skip", "major", f, n, f"new skip marker `{text.strip()[:80]}` (remove it)"))
-    added, removed = len(_matches(f.added, assert_res)), len(_matches(f.removed, assert_res))
-    if removed > added:
-        line = (f.removed or [(1, "")])[0][0]
-        msg = f"assertions dropped from {removed} to {added} in the changed lines (restore them)"
+    base_c, head_c = blank_comments(f.base, p), blank_comments(f.head, p)
+    head_skips = sorted(_hits(head_c, r.skip) + _hits(f.head, r.raw_skip))
+    if len(head_skips) > len(_hits(base_c, r.skip)) + len(_hits(f.base, r.raw_skip)):
+        lines = f.head.splitlines()
+        n = _first_new([(k, lines[k - 1]) for k, _ in head_skips], f.base)
+        msg = f"new skip marker `{lines[n - 1].strip()[:80]}` (remove it)"
+        out.append(_finding("skip", "major", f, n, msg))
+    before, after = len(_hits(base_c, r.asserts)), len(_hits(head_c, r.asserts))
+    if after < before:
+        line = (f.added or f.removed or [(1, "")])[0][0]
+        msg = f"assertions in this test file dropped from {before} to {after} (restore them)"
         out.append(_finding("asserts", "major", f, line, msg))
     return out
+
+
+def _owners(text: str, lines: Iterable[int], header: re.Pattern[str]) -> set[str]:
+    """Section owning each given 1-based line (last header at or before it)."""
+    want, owners, cur = set(lines), set(), ""
+    for n, ln in enumerate(text.splitlines(), 1):
+        if m := header.match(ln):
+            cur = m.group(1)
+        if n in want:
+            owners.add(cur)
+    return owners
+
+
+def _section_change(f: FileDiff, rule: SectionRule) -> bool:
+    if rule.lines and any(re.search(rule.lines, t) for _, t in f.added + f.removed):
+        return True
+    if rule.header and rule.sections:
+        h = re.compile(rule.header)
+        owners = _owners(f.base, (n for n, _ in f.removed), h) | _owners(f.head, (n for n, _ in f.added), h)
+        return any(re.search(rule.sections, o) for o in owners)
+    return False
 
 
 def _config_change(f: FileDiff, profile: Profile) -> bool:
     if any(is_config(p, profile) for p in f.paths):
         return True
-    if any(match(p, "Makefile") or match(p, "*.mk") for p in f.paths):  # only its verify targets
-        changed = [t for _, t in f.added + f.removed] + sorted(f.owners)
-        return any(_MAKE_VERIFY.search(t) for t in changed)
-    return False
+    for p in f.paths:
+        if match(p, "Makefile") or match(p, "*.mk"):
+            # with a verify target the repo contract is in use: any Makefile change can change what it runs
+            if {"verify", "verify-changed"} & make_targets(f.base):
+                return True
+            return any(_MAKE_VERIFY.search(t) for _, t in f.added + f.removed)
+    return any(match(p, r.glob) and _section_change(f, r) for r in profile.config_sections for p in f.paths)
+
+
+def _installed_ok(f: FileDiff, profile: Profile, protected: list[str]) -> bool:
+    """The file is exactly what `factory verify install-hooks` writes."""
+    try:
+        head = json.loads(f.head)
+        base = json.loads(f.base) if f.base.strip() else {}
+    except ValueError:
+        return False
+    if f.paths == [SETTINGS]:
+        return isinstance(base, dict) and head == render_settings(base)
+    globs = head.get("protected") if isinstance(head, dict) else None
+    return (
+        isinstance(globs, list)
+        and set(head) == {"protected", "format", "format_globs"}
+        and head["format"] == profile.format
+        and head["format_globs"] == list(profile.format_globs)
+        and {*ALWAYS_PROTECTED, *protected} <= set(globs)
+    )

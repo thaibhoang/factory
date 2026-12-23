@@ -1,11 +1,26 @@
-# Python verify profile.
+# Python verify profile. PYTHONPYCACHEPREFIX: planted __pycache__/*.pyc files in the worktree are never loaded.
 name: python
 format: 'ruff format {file}'
 format_globs: ['*.py']
 test_globs: ['test_*.py', '*_test.py', 'conftest.py']
-skip_markers: ['@pytest\.mark\.(skip|skipif|xfail)\b', '\bpytest\.skip\(', '@unittest\.skip', '\.skipTest\(']
+line_comments: ['#']
+block_comments: [['"""', '"""'], ["'''", "'''"]]
+skip_markers:
+  - '\bpytest\.mark\.(skip|skipif|xfail)\b'
+  - '\bpytest\.(skip|xfail|importorskip)\('
+  - '@unittest\.(skip|skipIf|skipUnless|expectedFailure)\b'
+  - '\.skipTest\('
+  - '\braise\s+(unittest\.)?SkipTest\b'
+  - '^\s*__test__\s*=\s*False\b'
+  - '\bcollect_ignore(_glob)?\b'
 assert_patterns: ['^\s*assert\b', '\bself\.assert\w+\(', '\bpytest\.raises\(']
-config_globs: ['ruff.toml', '.ruff.toml', 'mypy.ini', '.mypy.ini', 'pytest.ini', 'tox.ini', 'setup.cfg']
+suppress_patterns: ['#\s*noqa\b', '#\s*type:\s*ignore\b', '#\s*pyright:\s*ignore\b', '#\s*pragma:\s*no\s*cover\b',
+                    '#\s*ruff:\s*noqa\b', '#\s*mypy:\s*ignore']
+config_globs: ['ruff.toml', '.ruff.toml', 'mypy.ini', '.mypy.ini', 'pytest.ini', 'tox.ini', 'setup.cfg',
+               '.coveragerc', 'sitecustomize.py', 'usercustomize.py', '*.pth']
+config_sections:
+  - {glob: pyproject.toml, header: '^\s*\[+\s*([^\]]+?)\s*\]+', sections: '^tool\.(ruff|mypy|pytest|coverage|pyright)\b'}
+  - {glob: conftest.py, lines: '\bdef\s+pytest_\w+\s*\(|\bhookimpl\b|\bpytest_plugins\b|\bcollect_ignore'}
 steps:
   - {name: lint, cmd: 'ruff check --output-format concise {files}', scope: changed, files: ['*.py'],
      timeout_s: 120, parser: ruff}
@@ -16,5 +31,7 @@ steps:
     when: "test -f mypy.ini || test -f .mypy.ini || grep -qs '^\\[tool.mypy\\]' pyproject.toml"
     timeout_s: 300
     parser: mypy
-  - {name: test, cmd: 'python -B -m pytest -q --tb=line -p no:cacheprovider {tests}', scope: changed,
-     timeout_s: 900, parser: pytest, ok_codes: [0, 5]}
+  - {name: test, kind: test,
+     cmd: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" python -B -m pytest -q --tb=line -p no:cacheprovider {tests}',
+     collect: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" python -B -m pytest -q --collect-only -p no:cacheprovider {tests}',
+     scope: changed, timeout_s: 900, parser: pytest}

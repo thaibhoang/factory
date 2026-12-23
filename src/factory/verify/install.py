@@ -1,5 +1,6 @@
 """`factory verify install-hooks`: merge the factory's Claude Code hooks into
-`<worktree>/.claude/settings.json` (idempotent) and write their config `.claude/factory-hooks.json`."""
+`<worktree>/.claude/settings.json` (idempotent) and write their config `.claude/factory-hooks.json`.
+The anti-cheat accepts these two files only when they are exactly what this module renders."""
 
 from __future__ import annotations
 
@@ -12,6 +13,9 @@ from factory.verify.profile import Profile
 
 # Source checkout layout: <repo>/src/factory/verify/install.py → <repo>/hooks/claude/
 HOOKS_DIR = Path(__file__).resolve().parents[3] / "hooks" / "claude"
+PYTHON = "python3"
+SETTINGS = ".claude/settings.json"
+HOOK_CONFIG = ".claude/factory-hooks.json"
 ALWAYS_PROTECTED = (".claude/**", ".factory/**")
 ENTRIES = (  # (event, matcher, script)
     ("PreToolUse", "Edit|Write|MultiEdit", "guard_write.py"),
@@ -26,28 +30,19 @@ def _ours(hook: Any) -> bool:
     return "hooks/claude/" in cmd and any(cmd.rstrip("'\" ").endswith(s) for s in SCRIPTS)
 
 
-def install_hooks(
-    worktree: Path,
-    profile: Profile,
-    protected: list[str],
-    hooks_dir: Path = HOOKS_DIR,
-    python: str = "python3",
-) -> Path:
-    """Returns the settings path. Re-running replaces the factory's entries and keeps everything else."""
-    missing = [s for s in sorted(SCRIPTS) if not (hooks_dir / s).is_file()]
-    if missing:
-        raise FileNotFoundError(f"hook scripts not found in {hooks_dir}: {', '.join(missing)}")
-    claude = worktree / ".claude"
-    claude.mkdir(parents=True, exist_ok=True)
-    conf = {
+def render_hook_config(profile: Profile, protected: list[str]) -> dict[str, Any]:
+    return {
         "protected": sorted({*protected, *ALWAYS_PROTECTED}),
         "format": profile.format,
         "format_globs": list(profile.format_globs),
     }
-    (claude / "factory-hooks.json").write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
 
-    path = claude / "settings.json"
-    settings: dict[str, Any] = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+def render_settings(
+    settings: dict[str, Any], hooks_dir: Path = HOOKS_DIR, python: str = PYTHON
+) -> dict[str, Any]:
+    """`settings` with the factory's hook entries replaced (everything else kept)."""
+    settings = json.loads(json.dumps(settings))  # deep copy
     hooks = settings.setdefault("hooks", {})
     for event in dict.fromkeys(e for e, _, _ in ENTRIES):
         groups = []
@@ -60,5 +55,27 @@ def install_hooks(
         cmd = f"{python} {shlex.quote(str(hooks_dir / script))}"
         hook = {"type": "command", "command": cmd, "timeout": 15}
         hooks[event].append({"matcher": matcher, "hooks": [hook]})
-    path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    return settings
+
+
+def dumps(data: dict[str, Any]) -> str:
+    return json.dumps(data, indent=2) + "\n"
+
+
+def install_hooks(
+    worktree: Path,
+    profile: Profile,
+    protected: list[str],
+    hooks_dir: Path = HOOKS_DIR,
+    python: str = PYTHON,
+) -> Path:
+    """Returns the settings path. Re-running replaces the factory's entries and keeps everything else."""
+    missing = [s for s in sorted(SCRIPTS) if not (hooks_dir / s).is_file()]
+    if missing:
+        raise FileNotFoundError(f"hook scripts not found in {hooks_dir}: {', '.join(missing)}")
+    (worktree / ".claude").mkdir(parents=True, exist_ok=True)
+    (worktree / HOOK_CONFIG).write_text(dumps(render_hook_config(profile, protected)), encoding="utf-8")
+    path = worktree / SETTINGS
+    settings: dict[str, Any] = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    path.write_text(dumps(render_settings(settings, hooks_dir, python)), encoding="utf-8")
     return path

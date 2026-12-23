@@ -63,13 +63,18 @@ def test_render_quotes_and_skips_empty_changed_scope(tmp_path: Path) -> None:
     lint = next(s for s in go.steps if s.name == "lint")
     assert render(lint, tmp_path, go, [], "a b;rm", race=False) == "golangci-lint run --new-from-rev='a b;rm'"
     files = Step(name="x", cmd="fmt {files}", scope="changed")
-    assert render(files, tmp_path, go, ["we ird.go"], "s", race=False) == "fmt 'we ird.go'"
+    assert render(files, tmp_path, go, ["we ird.go"], "s", race=False) == "fmt './we ird.go'"
 
 
 def test_related_tests(tmp_path: Path) -> None:
     py = load_profile("python")
-    for f in ("pkg/calc.py", "tests/test_calc.py", "tests/test_calculator.py", "tests/test_other.py",
-              "node_modules/test_calc.py"):
+    for f in (
+        "pkg/calc.py",
+        "tests/test_calc.py",
+        "tests/test_calculator.py",
+        "tests/test_other.py",
+        "node_modules/test_calc.py",
+    ):
         (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / f).write_text("")
     assert related_tests(tmp_path, py, ["pkg/calc.py", "tests/test_other.py"]) == [

@@ -19,8 +19,11 @@ from factory.verify.install import HOOKS_DIR, install_hooks
 from factory.verify.profile import load_profile
 
 PROJECT = "/work/wt"
-CFG = {"protected": ["acceptance/**", "*_test.go", ".claude/**"], "format": "gofmt -w {file}",
-       "format_globs": ["*.go"]}
+CFG = {
+    "protected": ["acceptance/**", "*_test.go", ".claude/**"],
+    "format": "gofmt -w {file}",
+    "format_globs": ["*.go"],
+}
 
 
 def load(name: str) -> ModuleType:
@@ -35,8 +38,12 @@ guard_write, guard_bash, format_file = load("guard_write"), load("guard_bash"), 
 
 
 def edit(path: str, tool: str = "Edit") -> dict[str, Any]:
-    return {"hook_event_name": "PreToolUse", "tool_name": tool, "cwd": PROJECT,
-            "tool_input": {"file_path": path, "old_string": "a", "new_string": "b"}}
+    return {
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "cwd": PROJECT,
+        "tool_input": {"file_path": path, "old_string": "a", "new_string": "b"},
+    }
 
 
 def bash(cmd: str, cwd: str = PROJECT) -> dict[str, Any]:
@@ -111,8 +118,12 @@ def test_format_main_is_fail_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         raise subprocess.TimeoutExpired(cmd, 10)
 
     assert format_file.main(run=boom) == 0
-    assert calls == [("gofmt -w a.go", {"shell": True, "cwd": str(tmp_path), "timeout": 10,
-                                         "capture_output": True, "check": False})]
+    assert calls == [
+        (
+            "gofmt -w a.go",
+            {"shell": True, "cwd": str(tmp_path), "timeout": 10, "capture_output": True, "check": False},
+        )
+    ]
 
 
 def test_scripts_end_to_end_over_stdin(tmp_path: Path) -> None:
@@ -121,8 +132,14 @@ def test_scripts_end_to_end_over_stdin(tmp_path: Path) -> None:
     env = {"CLAUDE_PROJECT_DIR": str(tmp_path), "PATH": "/usr/bin:/bin"}
 
     def run(script: str, event: dict[str, Any]) -> str:
-        return subprocess.run([sys.executable, str(HOOKS_DIR / script)], input=json.dumps(event), env=env,
-                              capture_output=True, text=True, check=True).stdout
+        return subprocess.run(
+            [sys.executable, str(HOOKS_DIR / script)],
+            input=json.dumps(event),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
 
     out = json.loads(run("guard_write.py", edit(str(tmp_path / "acceptance/a.py"))))
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"

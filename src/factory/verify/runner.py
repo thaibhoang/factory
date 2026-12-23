@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from typing import Literal
 from factory.models import ExecResult, ExecSpec, Finding
 from factory.ports import Sandbox
 from factory.verify.digest import Problem, parse
-from factory.verify.profile import Profile, Step, render, repo_contract
+from factory.verify.profile import Profile, Step, related_tests, render, repo_contract
 
 log = logging.getLogger(__name__)
 
@@ -98,11 +99,16 @@ class VerifyReport:
             if not s.blocking:
                 continue
             keep, more = kept[s.name]
+            ids: set[str] = set()
             for k, p in enumerate(keep, 1):
+                fid = finding_id(s.name, p)
+                if fid in ids:
+                    continue
+                ids.add(fid)
                 msg = p.line() + (f" (+{more} more in step {s.name})" if more and k == len(keep) else "")
                 out.append(
                     Finding(
-                        id=f"V-{s.name}-{k}",
+                        id=fid,
                         sev="blocker",
                         ref=f"verify:{s.name}",
                         at=p.at,
@@ -111,6 +117,14 @@ class VerifyReport:
                     )
                 )
         return out
+
+
+def finding_id(step: str, p: Problem) -> str:
+    """Follows the content, not the position: file (no line) + message without digits. A different error in
+    the next round is a new finding; the same one keeps its id (and its rounds)."""
+    path = (p.at or "").split(":", 1)[0]
+    key = f"{path}|{re.sub(r'[0-9]+', '', p.msg)}"
+    return f"V-{_slug(step)}-{hashlib.sha1(key.encode()).hexdigest()[:8]}"
 
 
 def _flat(s: str) -> str:
@@ -135,10 +149,13 @@ def run_verify(
     tail_lines: int = 20,
     budget_tokens: int = 1200,
     use_repo_contract: bool = True,
+    collect_only: bool = False,
 ) -> VerifyReport:
     """Run the repo contract (`make verify[-changed]`) if present, else the profile's steps. Every step runs
-    (one round shows all failures); problems already reported by an earlier step are dropped."""
-    contract = repo_contract(worktree) if use_repo_contract else None
+    (one round shows all failures); problems already reported by an earlier step are dropped.
+    `collect_only` (qa): test steps only compile/collect the tests (their `collect` command); the repo
+    contract is not used since it runs the tests."""
+    contract = repo_contract(worktree) if use_repo_contract and not collect_only else None
     steps: tuple[Step, ...] = (contract,) if contract else profile.steps
     if log_dir:
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -156,7 +173,7 @@ def run_verify(
                 note = f"`{step.when[:60]}` failed"
                 results.append(StepResult(step.name, "skip", step.required, note=note, when_skipped=True))
                 continue
-        cmd = render(step, worktree, profile, changed, base_sha, race)
+        cmd = render(step, worktree, profile, changed, base_sha, race, collect=collect_only)
         if cmd is None:
             results.append(StepResult(step.name, "skip", step.required, note="nothing changed for this step"))
             continue
@@ -164,18 +181,44 @@ def run_verify(
         if log_dir:
             _write_log(log_dir / f"{i:02d}-{_slug(step.name)}.log", cmd, r)
         results.append(_judge(step, r, worktree, seen, tail_lines))
+    if not contract:
+        results += _no_runner(steps, results, worktree, profile, changed)
     return VerifyReport(tuple(results), log_dir, budget_tokens)
+
+
+def _no_runner(steps: tuple[Step, ...], results: list[StepResult], worktree: Path, profile: Profile,
+               changed: list[str]) -> list[StepResult]:
+    """Related tests exist but every test step was skipped by its `when` (runner missing or removed): fail."""
+    tests = [r for s, r in zip(steps, results, strict=True) if s.kind == "test"]
+    if not tests or not all(r.when_skipped for r in tests):
+        return []
+    related = related_tests(worktree, profile, changed)
+    if not related:
+        return []
+    msg = f"no test runner available for {len(related)} related test file(s) (e.g. {related[0]})"
+    return [StepResult("test-runner", "fail", True, exit_code=None, problems=(Problem(None, msg),))]
 
 
 def _judge(step: Step, r: ExecResult, worktree: Path, seen: set[str], tail_lines: int) -> StepResult:
     if not r.timed_out and r.exit_code in step.ok_codes:
         return StepResult(step.name, "pass", step.required, r.duration_s, r.exit_code)
     out = (r.stdout + "\n" + r.stderr).replace(f"{worktree.resolve()}/", "").replace(f"{worktree}/", "")
-    probs = parse(step.parser, out, tail_lines=tail_lines)
+    probs = _go_relative(parse(step.parser, out, tail_lines=tail_lines), worktree)
     fresh = [p for p in probs if p.line() not in seen] or [Problem(probs[0].at, SAME_AS_EARLIER)]
     seen.update(p.line() for p in probs)
     note = f"timed out after {step.timeout_s:g}s" if r.timed_out else ""
     return StepResult(step.name, "fail", step.required, r.duration_s, r.exit_code, note, tuple(fresh))
+
+
+def _go_relative(probs: list[Problem], worktree: Path) -> list[Problem]:
+    """`example.com/m/pkg/x_test.go:7` → `pkg/x_test.go:7` using the module path of go.mod."""
+    mod = worktree / "go.mod"
+    text = mod.read_text(encoding="utf-8", errors="replace") if mod.is_file() else ""
+    m = re.search(r"^module\s+(\S+)", text, re.M)
+    if not m:
+        return probs
+    prefix = m.group(1) + "/"
+    return [Problem(p.at[len(prefix):], p.msg) if p.at and p.at.startswith(prefix) else p for p in probs]
 
 
 def _write_log(path: Path, cmd: str, r: ExecResult) -> None:

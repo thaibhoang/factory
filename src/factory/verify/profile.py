@@ -13,7 +13,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from factory.verify.globs import match, match_any
+from factory.verify.globs import match_any
 
 # Verify configuration every stack protects (changes → anticheat major unless the payload allows them).
 COMMON_CONFIG_GLOBS = (
@@ -32,7 +32,9 @@ class Step(BaseModel):
     """One check. `cmd` is a shell string; placeholders (shell-quoted on substitution):
     `{files}` changed files matching `files`, `{tests}` related test files, `{packages}` Go-style `./dir`
     of `{files}`, `{base}` base sha, `{race}` `-race` when enabled. With `scope: changed`, an empty
-    placeholder list skips the step. `when`: shell condition; a non-zero exit skips the step (warned)."""
+    placeholder list skips the step. `when`: shell condition; a non-zero exit skips the step (warned).
+    `kind: test` steps run the tests; for collect-only roles (qa) they run `collect` instead (compile/collect
+    the tests without running them) or are skipped when it is unset."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -45,6 +47,21 @@ class Step(BaseModel):
     files: tuple[str, ...] = ()
     when: str | None = None
     ok_codes: tuple[int, ...] = (0,)
+    kind: Literal["check", "test"] = "check"
+    collect: str | None = None
+
+
+class SectionRule(BaseModel):
+    """A file whose verify config lives in some sections only (pyproject `[tool.ruff]`, package.json `jest`).
+    A change is config when the section owning a changed line matches `sections`, or the line matches
+    `lines`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    glob: str
+    header: str | None = None  # regex with one group: the section name
+    sections: str | None = None
+    lines: str | None = None
 
 
 class Profile(BaseModel):
@@ -55,9 +72,16 @@ class Profile(BaseModel):
     format: str | None = None  # formatter for one file: `{file}`
     format_globs: tuple[str, ...] = ()
     test_globs: tuple[str, ...] = ()
-    skip_markers: tuple[str, ...] = ()  # regexes over added test lines
-    assert_patterns: tuple[str, ...] = ()  # regexes counted per test file
+    # Counted over whole test files, base vs head. skip_markers/assert_patterns see code with comments
+    # blanked; raw_skip_markers (directives such as `//go:build ignore`) and suppress_patterns see raw text.
+    skip_markers: tuple[str, ...] = ()
+    raw_skip_markers: tuple[str, ...] = ()
+    assert_patterns: tuple[str, ...] = ()
+    suppress_patterns: tuple[str, ...] = ()  # inline lint/type suppressions, any changed file
+    line_comments: tuple[str, ...] = ()
+    block_comments: tuple[tuple[str, str], ...] = ()
     config_globs: tuple[str, ...] = Field(default=())  # stack's verify/lint config, on top of COMMON
+    config_sections: tuple[SectionRule, ...] = ()
 
     def is_test(self, path: str) -> bool:
         return match_any(path, self.test_globs)
@@ -93,11 +117,20 @@ def repo_contract(worktree: Path) -> Step | None:
     if not mk.is_file():
         return None
     text = mk.read_text(encoding="utf-8", errors="replace")
-    if re.search(r"^verify-changed\s*:", text, re.M):
+    targets = make_targets(text)
+    if "verify-changed" in targets:
         return Step(name="make-verify-changed", cmd="make verify-changed BASE={base}", timeout_s=1800)
-    if re.search(r"^verify\s*:", text, re.M):
+    if "verify" in targets:
         return Step(name="make-verify", cmd="make verify", timeout_s=1800)
     return None
+
+
+_RULE = re.compile(r"^([^\s:#=][^:#=]*?)\s*::?(?![=])", re.M)
+
+
+def make_targets(text: str) -> set[str]:
+    """Rule targets of a Makefile (`a b: deps` → {a, b}; `x := 1` is a variable, not a rule)."""
+    return {t for m in _RULE.finditer(text) for t in m.group(1).split()}
 
 
 def walk_files(worktree: Path, limit: int = 20000) -> list[str]:
@@ -113,37 +146,64 @@ def walk_files(worktree: Path, limit: int = 20000) -> list[str]:
     return out
 
 
+def _stem_in(stem: str, name: str) -> bool:
+    return re.search(rf"(^|[_.-]){re.escape(stem)}([_.-]|$)", name) is not None
+
+
 def related_tests(worktree: Path, profile: Profile, changed: list[str]) -> list[str]:
     """Changed test files plus test files whose name contains the stem of a changed source file."""
     existing = [c for c in changed if (worktree / c).is_file()]
-    tests = {c for c in existing if profile.is_test(c)}
+    tests = {c for c in existing if profile.is_test(c) and not is_helper(c)}
     stems = {Path(c).stem.split(".")[0] for c in existing if not profile.is_test(c)}
     stems.discard("")
     if stems:
         for f in walk_files(worktree):
-            if profile.is_test(f) and any(re.search(rf"(^|[_.-]){re.escape(s)}([_.-]|$)", Path(f).name)
-                                          for s in stems):
+            name = Path(f).name
+            if profile.is_test(f) and not is_helper(f) and any(_stem_in(s, name) for s in stems):
                 tests.add(f)
     return sorted(tests)
 
 
-def render(step: Step, worktree: Path, profile: Profile, changed: list[str], base_sha: str, race: bool
-           ) -> str | None:
-    """The step's shell command, or None when a `scope: changed` step has nothing to run on."""
+def is_helper(path: str) -> bool:
+    """Test-support files that are not test files to pass to a runner (pytest's conftest.py)."""
+    return path.rsplit("/", 1)[-1] == "conftest.py"
+
+
+def _arg(v: str) -> str:
+    """Shell-quoted path; `./` keeps a file named like an option (`--config=x`) from being read as one."""
+    return shlex.quote(v if v.startswith(("./", "/")) or v == "." else "./" + v)
+
+
+def render(
+    step: Step,
+    worktree: Path,
+    profile: Profile,
+    changed: list[str],
+    base_sha: str,
+    race: bool,
+    collect: bool = False,
+) -> str | None:
+    """The step's shell command, or None when a `scope: changed` step has nothing to run on (or a test step
+    has no `collect` command in collect mode)."""
+    template = step.cmd
+    if collect and step.kind == "test":
+        if not step.collect:
+            return None
+        template = step.collect
     files = [c for c in changed if (worktree / c).is_file() and (not step.files or match_any(c, step.files))]
     values: dict[str, list[str]] = {"files": files}
-    if "{packages}" in step.cmd:
+    if "{packages}" in template:
         values["packages"] = sorted({"./" + str(Path(f).parent) if "/" in f else "." for f in files})
-    if "{tests}" in step.cmd:
+    if "{tests}" in template:
         values["tests"] = related_tests(worktree, profile, changed)
-    cmd = step.cmd.replace("{base}", shlex.quote(base_sha)).replace("{race}", "-race" if race else "")
+    cmd = template.replace("{base}", shlex.quote(base_sha)).replace("{race}", "-race" if race else "")
     for key, vals in values.items():
         token = "{" + key + "}"
         if token not in cmd:
             continue
         if step.scope == "changed" and not vals:
             return None
-        cmd = cmd.replace(token, " ".join(shlex.quote(v) for v in vals))
+        cmd = cmd.replace(token, " ".join(_arg(v) for v in vals))
     return cmd
 
 
@@ -151,4 +211,4 @@ def is_config(path: str, profile: Profile) -> bool:
     return match_any(path, COMMON_CONFIG_GLOBS) or match_any(path, profile.config_globs)
 
 
-__all__ = ["Profile", "Step", "detect_profile", "is_config", "load_profile", "match", "repo_contract"]
+__all__ = ["Profile", "SectionRule", "Step", "detect_profile", "is_config", "load_profile", "repo_contract"]

@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -26,20 +27,35 @@ def no_lint(p: Profile) -> Profile:  # golangci-lint is slow on a cold cache; co
     return p.model_copy(update={"steps": tuple(s for s in p.steps if s.name != "lint")})
 
 
-def gate(repo: Repo, profile: Profile, tmp_path: Path) -> GateRun:
+def gate(repo: Repo, profile: Profile, tmp_path: Path, **kw: Any) -> GateRun:
     proc = SubprocessProc()
-    return verify_worktree(sandbox=LocalSandbox(proc), git=repo.git, proc=proc, worktree=repo.root,
-                           base="main", profile=profile, vcfg=VerifyConfig(), log_dir=tmp_path / "logs")
+    return verify_worktree(
+        sandbox=LocalSandbox(proc),
+        proc=proc,
+        worktree=repo.root,
+        base_sha=repo.sha(),
+        profile=profile,
+        vcfg=VerifyConfig(),
+        log_dir=tmp_path / "logs",
+        env=ENV,
+        **kw,
+    )
 
 
 ADD = "package calc\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n"
 
 
 def go_repo(repo: Repo) -> Repo:
-    return repo.write("go.mod", "module example.com/fx\n\ngo 1.21\n") \
-        .write("calc/calc.go", ADD) \
-        .write("calc/calc_test.go", 'package calc\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) {\n'
-               '\tif Add(1, 2) != 3 {\n\t\tt.Errorf("Add(1, 2) = %d, want 3", Add(1, 2))\n\t}\n}\n').commit()
+    return (
+        repo.write("go.mod", "module example.com/fx\n\ngo 1.21\n")
+        .write("calc/calc.go", ADD)
+        .write(
+            "calc/calc_test.go",
+            'package calc\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) {\n'
+            '\tif Add(1, 2) != 3 {\n\t\tt.Errorf("Add(1, 2) = %d, want 3", Add(1, 2))\n\t}\n}\n',
+        )
+        .commit()
+    )
 
 
 @needs_go
@@ -54,7 +70,7 @@ def test_go_passing_then_broken_build_then_failing_test(repo: Repo, tmp_path: Pa
     g = gate(repo, go, tmp_path)
     assert not g.outcome.passed
     assert "calc/sub.go:4:13: undefined: y" in g.digest and len(g.digest) // 4 <= 1200
-    assert g.outcome.findings[0].at == "calc/sub.go:4:13" and g.outcome.findings[0].id == "V-build-1"
+    assert g.outcome.findings[0].at == "calc/sub.go:4:13" and g.outcome.findings[0].id.startswith("V-build-")
     assert any(f.msg.endswith("same failure as an earlier step") for f in g.outcome.findings), g.digest
     assert (g.report.log_dir or tmp_path).joinpath("01-build.log").read_text().startswith("$ go build ./...")
 
@@ -68,9 +84,12 @@ PY_TEST = "from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\
 
 
 def py_repo(repo: Repo) -> Repo:
-    return repo.write("pyproject.toml", "[project]\nname = 'fx'\nversion = '0'\n") \
-        .write("calc.py", "def add(a, b):\n    return a + b\n") \
-        .write("test_calc.py", PY_TEST).commit()
+    return (
+        repo.write("pyproject.toml", "[project]\nname = 'fx'\nversion = '0'\n")
+        .write("calc.py", "def add(a, b):\n    return a + b\n")
+        .write("test_calc.py", PY_TEST)
+        .commit()
+    )
 
 
 def test_python_pass_and_fail(repo: Repo, tmp_path: Path) -> None:
@@ -115,10 +134,12 @@ class ScriptedSandbox:
 
 def test_when_skip_timeout_network_and_repo_contract(tmp_path: Path) -> None:
     (tmp_path / "x.go").write_text("")
-    sb = ScriptedSandbox({
-        "command -v golangci-lint": ExecResult(cmd=[], exit_code=1),
-        "go vet": ExecResult(cmd=[], exit_code=124, stdout="slow…", timed_out=True),
-    })
+    sb = ScriptedSandbox(
+        {
+            "command -v golangci-lint": ExecResult(cmd=[], exit_code=1),
+            "go vet": ExecResult(cmd=[], exit_code=124, stdout="slow…", timed_out=True),
+        }
+    )
     r = run_verify(sb, tmp_path, load_profile("go"), ["x.go"], "sha")
     assert [s.status for s in r.steps] == ["pass", "fail", "skip", "pass"]
     assert "timed out after 300s" in r.digest() and "! lint skipped" in r.digest()

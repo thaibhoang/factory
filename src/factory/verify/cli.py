@@ -8,7 +8,8 @@ from typing import Annotated
 import typer
 
 from factory.ids import new_id
-from factory.system import GitCli, GitError, LocalSandbox, SubprocessProc
+from factory.system import LocalSandbox, SubprocessProc
+from factory.verify import changeset
 from factory.verify.anticheat import load_protected
 from factory.verify.gate import PROTECTED_FILE, VerifyConfig, verify_worktree
 from factory.verify.install import install_hooks
@@ -34,7 +35,7 @@ def _profile(worktree: Path, name: str | None) -> Profile:
 @cli.command("run")
 def run_cmd(
     worktree: Annotated[Path, typer.Argument(help="Worktree to check.")],
-    base: Annotated[str, typer.Option("--base", help="Base ref the diff is taken against.")],
+    base: Annotated[str, typer.Option("--base", help="Base commit (ref or sha) to compare against.")],
     profile: ProfileOpt = None,
     protect: ProtectOpt = None,
     logs: Annotated[Path, typer.Option(help="Directory for full step logs.")] = Path("state/verify"),
@@ -44,19 +45,22 @@ def run_cmd(
     worktree = worktree.resolve()
     prof = _profile(worktree, profile)
     proc = SubprocessProc()
+    sha = changeset.resolve(proc, worktree, base)
+    if sha is None:
+        typer.echo(f"cannot resolve base {base!r} in {worktree}", err=True)
+        raise typer.Exit(2)
     try:
         g = verify_worktree(
             sandbox=LocalSandbox(proc),
-            git=GitCli(proc),
             proc=proc,
             worktree=worktree,
-            base=base,
+            base_sha=sha,
             profile=prof,
             vcfg=VerifyConfig(network="default" if network == "default" else "none"),
             log_dir=logs / new_id("V"),
             protected=list(protect or []),
         )
-    except GitError as e:
+    except changeset.ChangeSetError as e:
         typer.echo(f"git error: {e}", err=True)
         raise typer.Exit(2) from e
     typer.echo(g.digest)

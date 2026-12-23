@@ -21,7 +21,10 @@ class Problem:
 _FILELINE = re.compile(r"^\s*(?:vet: )?(?:\./)?([\w./@+-]+\.\w+):(\d+)(?::(\d+))?:?\s+(.*\S)")
 _TSC = re.compile(r"^([\w./@+-]+\.\w+)\((\d+),(\d+)\):\s*(.*\S)")
 _GO_FAIL = re.compile(r"^\s*--- FAIL: (\S+)")
-_PYTEST = re.compile(r"^(FAILED|ERROR) (\S+?)(?:::(\S+))?(?: - (.*))?$")
+_PYTEST = re.compile(r"^(FAILED|ERROR) (\S+?)(?:::(.*?))?(?: - (.*))?$")
+_PY_SECTION = re.compile(r"^=+ (FAILURES|ERRORS|short test summary info|warnings summary)\b.*=+$")
+_PY_ERR_HEAD = re.compile(r"^_+ ERROR (?:collecting|at setup of|at teardown of) (\S+?)(?:::\S+)? _+$")
+_GO_PKG = re.compile(r"^(?:FAIL|ok)\s+(\S+)(?:\s|$)")
 _RSPEC = re.compile(r"^rspec (?:\./)?(\S+:\d+) # (.*)$")
 _ESLINT_ROW = re.compile(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.*?)\s{2,}(\S+)\s*$")
 
@@ -46,8 +49,11 @@ def fileline(out: str) -> list[Problem]:
 
 
 def gotest(out: str) -> list[Problem]:
-    """`--- FAIL: TestX` with the `file_test.go:12: msg` lines under it; build errors as fileline."""
+    """`--- FAIL: TestX` with the `file_test.go:12: msg` lines under it; build errors as fileline. Bare file
+    names are qualified with the package from the following `FAIL\t<pkg>` line (`<import path>/x_test.go`;
+    the runner maps the module path to the repo dir)."""
     probs: list[Problem] = []
+    pending: list[int] = []  # problems with a bare file name, waiting for their package line
     test: str | None = None
     found_in_test = False
     for raw in out.splitlines():
@@ -56,11 +62,20 @@ def gotest(out: str) -> list[Problem]:
                 probs.append(Problem(None, f"{test} failed"))
             test, found_in_test = m.group(1), False
             continue
+        if m := _GO_PKG.match(raw):
+            if test and not found_in_test:
+                probs.append(Problem(None, f"{test} failed"))
+            for i in pending:
+                probs[i] = Problem(f"{m.group(1)}/{probs[i].at}", probs[i].msg)
+            pending, test = [], None
+            continue
         if m := _FILELINE.match(raw):
             msg = _cut(m.group(4))
+            if "/" not in m.group(1):
+                pending.append(len(probs))
             probs.append(Problem(_at(m.group(1), m.group(2), m.group(3)), f"{test}: {msg}" if test else msg))
             found_in_test = found_in_test or test is not None
-        elif raw.startswith(("panic:", "FAIL\t")) and not probs:
+        elif raw.startswith("panic:") and not probs:
             probs.append(Problem(None, _cut(raw)))
     if test and not found_in_test:
         probs.append(Problem(None, f"{test} failed"))
@@ -68,20 +83,38 @@ def gotest(out: str) -> list[Problem]:
 
 
 def pytest(out: str) -> list[Problem]:
-    """`FAILED path::test - msg` summary lines, located by the `--tb=line` `path:line: …` lines."""
-    locs: dict[str, str] = {}
+    """`FAILED path::test - msg` / `ERROR path - msg` summary lines. FAILED lines are located, in order, by
+    the `--tb=line` `path:line: msg` lines of the FAILURES section; collection ERRORs take the last `E   …`
+    line of their ERRORS block as the message."""
+    section, err_target = "", ""
+    locs: list[tuple[str, str]] = []  # (path, path:line), FAILURES order
+    err_msg: dict[str, str] = {}
+    summary: list[re.Match[str]] = []
     for raw in out.splitlines():
-        m = _FILELINE.match(raw)
-        if m:
-            locs.setdefault(m.group(1), _at(m.group(1), m.group(2)))
-    probs: list[Problem] = []
-    for raw in out.splitlines():
-        m = _PYTEST.match(raw.strip())
-        if not m:
+        if m := _PY_SECTION.match(raw):
+            section = m.group(1).lower()
             continue
-        path, test, msg = m.group(2), m.group(3), m.group(4) or m.group(1).lower()
-        at = locs.get(path) or next((v for k, v in locs.items() if k.endswith(path)), None)
-        probs.append(Problem(at or path, _cut(f"{test}: {msg}" if test else msg)))
+        if section == "failures" and (m := _FILELINE.match(raw)):
+            locs.append((m.group(1), _at(m.group(1), m.group(2))))
+        elif section == "errors":
+            if m := _PY_ERR_HEAD.match(raw):
+                err_target = m.group(1)
+            elif raw.startswith("E   ") and err_target:
+                err_msg[err_target] = raw[4:].strip()
+        elif m := _PYTEST.match(raw.strip()):
+            summary.append(m)
+    probs: list[Problem] = []
+    for m in summary:
+        kind, path, test, msg = m.group(1), m.group(2), m.group(3), m.group(4)
+        at: str | None = path
+        if kind == "FAILED":
+            i = next((k for k, (p, _) in enumerate(locs) if p == path or p.endswith("/" + path)), None)
+            if i is not None:
+                at = locs.pop(i)[1]
+        else:
+            msg = err_msg.get(path) or msg
+        msg = msg or kind.lower()
+        probs.append(Problem(at, _cut(f"{test}: {msg}" if test else msg)))
     return probs
 
 

@@ -58,7 +58,7 @@ ESLINT = """
 ✖ 2 problems (1 error, 1 warning)
 """
 RUBOCOP = "app/models/user.rb:3:5: C: Style/StringLiterals: Prefer single-quoted strings.\n"
-MYPY = "calc.py:2: error: Incompatible return value type (got \"str\", expected \"int\")  [return-value]\n"
+MYPY = 'calc.py:2: error: Incompatible return value type (got "str", expected "int")  [return-value]\n'
 
 
 def ats(probs: list[Problem]) -> list[str | None]:
@@ -72,7 +72,7 @@ def test_go_build_and_vet_name_file_line() -> None:
 
 def test_go_test_failures_carry_test_name() -> None:
     probs = parse("gotest", GO_TEST)
-    assert probs[0] == Problem("calc_test.go:7", "TestAdd: Add(1, 2) = -1, want 3")
+    assert probs[0] == Problem("example.com/fx/calc/calc_test.go:7", "TestAdd: Add(1, 2) = -1, want 3")
     assert probs[1] == Problem(None, "TestPanics failed")
 
 
@@ -123,7 +123,7 @@ def test_digest_and_findings_stay_within_budget() -> None:
     fs = r.findings()
     assert sum(len(f.msg) for f in fs) // 4 <= 1200
     assert all("." not in f.id for f in fs)  # ids must not contain dots (they get subject-qualified)
-    assert fs[0].id == "V-build-1" and fs[0].at == "pkg/f0.go:0" and fs[0].sev == "blocker"
+    assert fs[0].id.startswith("V-build-") and fs[0].at == "pkg/f0.go:0" and fs[0].sev == "blocker"
 
 
 def test_non_required_failure_is_a_warning_only() -> None:
