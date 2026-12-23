@@ -50,6 +50,31 @@ roles:
 
 # Block sections (verify:, cost:, trace:, sandbox:, queue:, evals:, learning:) are added by their groups.
 
+# --- sandbox block (plugin factory.sandbox). kind: local (no isolation) | docker
+# sandbox:
+#   kind: docker
+#   cpus: 2
+#   memory: 2g
+#   pids_limit: 512
+#   default_stack: go        # when the spec names none and no marker file (go.mod, Gemfile, …) is found
+#   user: auto               # worktree owner's uid:gid
+#   env_allow: [LANG, "LC_*", TZ, CI, BASE, "GO*", "PIP_*"]   # *TOKEN*/*KEY*/*SECRET*/*PASSWORD* always dropped
+#   build_args: []           # extra `docker build` args for `factory sandbox build-images`
+
+# --- queue block (plugin factory.queue). Select the durable worker with `worker: {kind: durable}`.
+# queue:
+#   kind: sqlite
+#   workers: 2               # threads per `factory worker` process
+#   lease_s: 300             # renewed every heartbeat_s; a crashed worker's job is re-leased after this
+#   heartbeat_s: 60
+#   max_concurrent: 4        # leased jobs across all workers
+#   max_per_project: 2
+#   project_limits: {demo: 1}
+#   kind_limits: {}
+#   worktrees: true          # wt/<project>/FEAT-x on ctx/FEAT-x, task worktrees from it, merge queue
+#   fanout: true             # dev tasks with overlapping payload.files run in later batches
+#   merge_verify: [make, verify]   # after each task merge, when the verify plugin is not loaded
+
 # cost (plugin factory.cost): budgets, model routing, loop detector. Uncomment with the plugin in `plugins:`.
 # cost:
 #   tz: UTC                      # day boundary of the daily budgets and of `day` in reports
