@@ -31,13 +31,15 @@ class VerifyConfig(BaseModel):
 
     roles: list[str] = ["dev", "qa"]  # after_agent runs for these roles only
     collect_only_roles: list[str] = ["qa"]  # tests compiled/collected, not run (QA's verdict)
-    protect_roles: list[str] = ["dev"]  # protected paths apply to these roles (QA writes acceptance tests)
+    # payload `protected` files (acceptance tests QA writes for the task) are protected for these roles;
+    # the repo's `.factory/protected.yaml` globs are protected for every role
+    protect_roles: list[str] = ["dev"]
     digest_tokens: int = 1200  # failure digest budget (all steps)
     tail_lines: int = 20  # generic parser: last N output lines
     network: Literal["none", "default"] = "none"
     race: bool = False  # go test -race
     repo_contract: bool = True  # use `make verify[-changed]` when the repo has it
-    install_hooks: bool = False  # install the Claude Code guard hooks into the worktree before each run
+    install_hooks: bool = True  # install the Claude Code guard hooks into the worktree before each run
 
 
 @dataclass(frozen=True)
@@ -47,7 +49,8 @@ class GateRun:
     anticheat: list[Finding]
     digest: str
     protected: list[str]
-    head: Manifest  # the worktree as checked (the next baseline when the run passed)
+    head: Manifest  # the worktree as checked
+    proven: bool | None = None  # protected tests proven in a scoring copy; None = evidence unproven
 
 
 def dangerous(profile: Profile) -> changeset.PathPred:
@@ -99,14 +102,20 @@ def verify_worktree(
     protected: list[str] | None = None,
     allow_config: bool | list[str] = False,
     collect_only: bool = False,
-    protect: bool = True,
     env: dict[str, str] | None = None,
     deps_root: Path | None = None,
     cache_root: Path | None = None,
+    pristine: dict[str, str] | None = None,
+    own: list[str] | None = None,
 ) -> GateRun:
-    globs = [*(protected or []), *protected_in(base, store)] if protect else []
+    """`protected`: globs protected for this role (the repo's `.factory/protected.yaml` at the pin is always
+    added). `pristine` {path: sha256}: authoritative copies of protected files (plugin); without it protected
+    files are compared with `base` (CLI). `own`: globs of protected files this role writes itself (QA's
+    acceptance tests): their current version takes part in the proof run."""
+    globs = [*(protected or []), *protected_in(base, store)]
     cs = changeset.compute(worktree, base, store, dangerous=dangerous(profile), always_text=textual(profile))
-    ac = anticheat.check(cs, profile, protected=globs, allow_config=allow_config)
+    ac = anticheat.check(cs, profile, protected=globs, allow_config=allow_config, pristine=pristine)
+    proof = _proof_files(cs, store, profile, globs, pristine, own or [])
     patch_dir = log_dir or Path(tempfile.mkdtemp(prefix="verify-patch-"))
     patch_dir.mkdir(parents=True, exist_ok=True)
     report = run_verify(
@@ -126,13 +135,48 @@ def verify_worktree(
         deps_root=deps_root,
         cache_root=cache_root,
         patch=write_patch(cs, patch_dir / "change.patch"),
+        proof_files=proof,
     )
     lines = [f"✗ anticheat [{f.sev}] {f.msg}" for f in ac]
-    digest = "\n".join([*lines, report.digest()])
+    ran_tests = not collect_only and any(
+        s.name in {st.name for st in profile.steps if st.kind == "test"} and s.status != "skip"
+        for s in report.steps
+    )
+    evidence = []
+    if report.proven is None and ran_tests:  # gate_code must know the pass is the runner's word only
+        evidence = [
+            "evidence: unproven (no protected acceptance tests to prove; test output is self-reported)"
+        ]
+    elif report.proven:
+        evidence = ["evidence: proven (protected tests passed in a scoring copy, canary failed)"]
+    body = "\n".join([*lines, report.digest()])
+    digest = "\n".join([body, *evidence])
     outcome = GateOutcome(
         passed=report.passed and not ac,
         findings=[*ac, *report.findings()],
-        summary=digest[:SUMMARY_CHARS],
+        summary="\n".join([*evidence, body])[:SUMMARY_CHARS],  # evidence first: never cut off
         details_path=log_dir,
     )
-    return GateRun(outcome, report, ac, digest, globs, cs.head_manifest())
+    return GateRun(outcome, report, ac, digest, globs, cs.head_manifest(), report.proven)
+
+
+def _proof_files(
+    cs: ChangeSet,
+    store: ObjectStore,
+    profile: Profile,
+    globs: list[str],
+    pristine: dict[str, str] | None,
+    own: list[str],
+) -> dict[str, bytes]:
+    """Protected test files for the proof run: pristine copies (or the pin's copies without `pristine`),
+    plus the role's own protected test files as they are now."""
+    if pristine is not None:
+        src = dict(pristine)
+    else:
+        src = {p: e.digest for p, e in cs.base.files.items() if match_any(p, globs) and e.mode == "file"}
+    src |= {p: e.digest for p, e in cs.head.items() if own and match_any(p, own) and e.mode == "file"}
+    out = {}
+    for p, d in src.items():
+        if profile.is_test(p) and (data := store.get(d)) is not None:
+            out[p] = data
+    return out

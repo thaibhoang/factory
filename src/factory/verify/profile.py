@@ -113,6 +113,11 @@ class Profile(BaseModel):
     config_sections: tuple[SectionRule, ...] = ()
     lockfiles: tuple[str, ...] = ()  # dependency pins: changes are config (major unless allowed)
     test_requires: tuple[TestRequire, ...] = ()
+    # Code that can end the test process or reach into the runner (os._exit, `_pytest`, process.exit…):
+    # more matches in a changed source/test file (comments blanked) → major. Files whose text matches
+    # `runner_tamper_exempt` (Go `package main`) are skipped.
+    runner_tamper: tuple[str, ...] = ()
+    runner_tamper_exempt: str | None = None
     env: dict[str, str] = Field(default_factory=dict)  # every check; `{cache}` = factory cache dir
     deps: Deps | None = None
 

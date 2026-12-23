@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -14,6 +16,7 @@ from factory.models import ExecResult, ExecSpec, Finding
 from factory.ports import Sandbox
 from factory.verify.digest import Problem, parse
 from factory.verify.profile import Profile, Step, related_tests, render, repo_contract
+from factory.verify.proof import run_proof
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +47,7 @@ class VerifyReport:
     steps: tuple[StepResult, ...]
     log_dir: Path | None = None
     budget_tokens: int = 1200
+    proven: bool | None = None  # proof run result; None = no proof possible (evidence unproven)
 
     @property
     def passed(self) -> bool:
@@ -52,6 +56,7 @@ class VerifyReport:
     def stats(self) -> list[dict[str, object]]:
         return [
             {"name": s.name, "status": s.status, "duration_s": round(s.duration_s, 3), "exit": s.exit_code}
+            | ({"note": s.note} if s.note else {})
             for s in self.steps
         ]
 
@@ -154,18 +159,20 @@ def run_verify(
     deps_root: Path | None = None,
     cache_root: Path | None = None,
     patch: Path | None = None,
+    proof_files: dict[str, bytes] | None = None,
 ) -> VerifyReport:
     """Run the repo contract (`make verify[-changed]`) if present, else the profile's steps. Every step runs
     (one round shows all failures); problems already reported by an earlier step are dropped.
     `collect_only` (qa): test steps only compile/collect the tests (their `collect` command); the repo
     contract is not used since it runs the tests.
     `deps_root`/`cache_root`: factory-owned dirs for rebuilt dependencies and tool caches (profile `deps`,
-    `env`); without them the checks run with whatever the environment provides (unit tests)."""
+    `env`); without them the checks run with whatever the environment provides (unit tests).
+    `proof_files` {path: pristine bytes}: protected test files; the tests are proven in a scoring copy
+    (`proof.run_proof`). Without them the report is `proven=None` (evidence unproven)."""
     contract = repo_contract(worktree) if use_repo_contract and not collect_only else None
     steps: tuple[Step, ...] = (contract,) if contract else profile.steps
     if log_dir:
         log_dir.mkdir(parents=True, exist_ok=True)
-    seen: set[str] = set()
     results: list[StepResult] = []
     run_env = dict(env or {})
     mounts: tuple[str, ...] = ()
@@ -177,12 +184,72 @@ def run_verify(
     else:
         run_env |= {k: v for k, v in profile.env.items() if "{cache}" not in v}
     if deps_root is not None and cache_root is not None:
-        deps_env, failed = prepare_deps(sandbox, worktree, profile, deps_root, run_env, mounts, tail_lines)
+        deps_env, failed, note = prepare_deps(
+            sandbox, worktree, profile, deps_root, run_env, mounts, tail_lines
+        )
         if failed is not None:
             return VerifyReport((failed,), log_dir, budget_tokens)
+        if note:
+            results.append(StepResult("deps", "pass", note=note))
         run_env |= deps_env
-        if "VERIFY_DEPS" in deps_env:
-            mounts += (f"{deps_env['VERIFY_DEPS']}:{deps_env['VERIFY_DEPS']}",)
+        if "VERIFY_DEPS" in deps_env:  # read-only for the checks: code under test must not write the copy
+            mounts += (f"{deps_env['VERIFY_DEPS']}:{deps_env['VERIFY_DEPS']}:ro",)
+    try:
+        return _run_steps(
+            sandbox,
+            worktree,
+            profile,
+            steps,
+            contract is not None,
+            changed,
+            base_sha,
+            results,
+            run_env,
+            mounts,
+            network,
+            race,
+            log_dir,
+            tail_lines,
+            budget_tokens,
+            collect_only,
+            patch,
+            proof_files,
+        )
+    finally:
+        _unlink_deps(worktree, profile, deps_root)
+
+
+def _unlink_deps(worktree: Path, profile: Profile, deps_root: Path | None) -> None:
+    """The factory's dependency copy is linked into the worktree only while the checks run."""
+    if profile.deps is None or not profile.deps.link or deps_root is None:
+        return
+    link = worktree / profile.deps.link
+    if link.is_symlink() and Path(os.readlink(link)).is_relative_to(deps_root):
+        link.unlink()
+
+
+def _run_steps(
+    sandbox: Sandbox,
+    worktree: Path,
+    profile: Profile,
+    steps: tuple[Step, ...],
+    contract: bool,
+    changed: list[str],
+    base_sha: str,
+    results: list[StepResult],
+    run_env: dict[str, str],
+    mounts: tuple[str, ...],
+    network: Literal["none", "default"],
+    race: bool,
+    log_dir: Path | None,
+    tail_lines: int,
+    budget_tokens: int,
+    collect_only: bool,
+    patch: Path | None,
+    proof_files: dict[str, bytes] | None,
+) -> VerifyReport:
+    seen: set[str] = set()
+    first = len(results)  # results before the steps (a `deps` rebuild note)
 
     def spec(cmd: str, timeout_s: float) -> ExecSpec:
         return ExecSpec(
@@ -207,8 +274,16 @@ def run_verify(
         need_evidence = step.kind == "test" and not collect_only and step.evidence is not None
         results.append(_judge(step, r, worktree, seen, tail_lines, need_evidence))
     if not contract:
-        results += _no_runner(steps, results, worktree, profile, changed)
-    return VerifyReport(tuple(results), log_dir, budget_tokens)
+        results += _no_runner(steps, results[first:], worktree, profile, changed)
+    proven: bool | None = None
+    if proof_files and not collect_only:
+        run_dir = log_dir or Path(tempfile.mkdtemp(prefix="verify-proof-"))
+        pr = run_proof(sandbox, worktree, profile.name, proof_files, run_dir, run_env, mounts)
+        if pr is not None:
+            proven = pr.ok
+            note = f"{pr.expected} protected tests + canary"
+            results.append(StepResult("proof", "pass" if pr.ok else "fail", note=note, problems=pr.problems))
+    return VerifyReport(tuple(results), log_dir, budget_tokens, proven)
 
 
 def _no_runner(
@@ -256,13 +331,14 @@ def prepare_deps(
     env: dict[str, str],
     mounts: tuple[str, ...],
     tail_lines: int = 20,
-) -> tuple[dict[str, str], StepResult | None]:
+) -> tuple[dict[str, str], StepResult | None, str]:
     """Rebuild the profile's dependencies from its lockfiles into `deps_root/<hash of the lockfiles>` (once
     per hash, network allowed) and link them into the worktree. The worktree's own copies are never used.
-    Returns the env for the checks, or a failed `deps` step."""
+    A copy whose stat stamp changed since install (poisoned) is rebuilt. Returns the env for the checks, a
+    failed `deps` step or None, and a note when the copy was rebuilt."""
     spec = profile.deps
     if spec is None:
-        return {}, None
+        return {}, None, ""
     link = worktree / spec.link if spec.link else None
     locks = [lf for lf in spec.lockfiles if (worktree / lf).is_file()]
     if not locks:
@@ -272,13 +348,19 @@ def prepare_deps(
         if need:
             names = " or ".join(spec.lockfiles)
             msg = f"{need[0]} without {names}: dependencies cannot be rebuilt (commit a lockfile)"
-            return {}, StepResult("deps", "fail", exit_code=None, problems=(Problem(need[0], msg),))
-        return {}, None
+            return {}, StepResult("deps", "fail", exit_code=None, problems=(Problem(need[0], msg),)), ""
+        return {}, None, ""
     h = hashlib.sha256(profile.name.encode())
     for lf in locks:
         h.update(lf.encode() + b"\0" + (worktree / lf).read_bytes() + b"\0")
     target = deps_root / h.hexdigest()[:24]
-    if not (target / ".ok").is_file():
+    stamp_file = deps_root / f"{target.name}.stamp"
+    note = ""
+    if target.exists() and (not stamp_file.is_file() or stamp_file.read_text() != _stamp(target)):
+        note = "rebuilt: the dependency copy changed since it was installed"
+        log.warning("verify deps %s changed since install: rebuilding", target)
+        shutil.rmtree(target, ignore_errors=True)
+    if not target.exists():
         shutil.rmtree(target, ignore_errors=True)
         target.mkdir(parents=True)
         r = sandbox.exec(
@@ -294,17 +376,36 @@ def prepare_deps(
         if r.timed_out or r.exit_code != 0:
             shutil.rmtree(target, ignore_errors=True)
             probs = parse("generic", r.stdout + "\n" + r.stderr, tail_lines=tail_lines)
-            return {}, StepResult(
-                "deps", "fail", True, r.duration_s, r.exit_code, "rebuild from lockfile", tuple(probs)
+            return (
+                {},
+                StepResult(
+                    "deps", "fail", True, r.duration_s, r.exit_code, "rebuild from lockfile", tuple(probs)
+                ),
+                note,
             )
-        (target / ".ok").write_text("")
+        stamp_file.write_text(_stamp(target))
     if link is not None and spec.link:
         _remove(link)
         link.symlink_to(target / spec.link)
-    return {
+    env_out = {
         "VERIFY_DEPS": str(target),
         **{k: v.replace("{deps}", str(target)) for k, v in spec.env.items()},
-    }, None
+    }
+    return env_out, None, note
+
+
+def _stamp(d: Path) -> str:
+    """Hash of every entry's (path, mode, size, mtime, ctime): a write since install changes ctime, which an
+    unprivileged process cannot set back."""
+    h = hashlib.sha256()
+    for root, dirs, files in os.walk(d):
+        dirs.sort()
+        for name in sorted([*dirs, *files]):
+            p = os.path.join(root, name)
+            st = os.lstat(p)
+            rel = os.path.relpath(p, d)
+            h.update(f"{rel}\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\n".encode())
+    return h.hexdigest()
 
 
 def _remove(p: Path) -> None:

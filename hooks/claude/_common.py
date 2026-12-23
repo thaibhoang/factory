@@ -64,6 +64,16 @@ def rel_path(path: str, project: str, cwd: str | None = None) -> str | None:
     return rel.replace(os.sep, "/")
 
 
+def denied_path(path: str, cwd: str | None, cfg: dict[str, Any]) -> str | None:
+    """The deny path (factory state dir) `path` lies in, if any."""
+    full = os.path.realpath(os.path.join(cwd or os.getcwd(), os.path.expanduser(path)))
+    for d in cfg.get("deny_paths") or []:
+        d = os.path.realpath(str(d))
+        if full == d or full.startswith(d.rstrip(os.sep) + os.sep):
+            return d
+    return None
+
+
 def read_event() -> dict[str, Any]:
     try:
         data = json.load(sys.stdin)

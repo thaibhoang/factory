@@ -14,6 +14,8 @@ skip_markers:
   - '\braise\s+(unittest\.)?SkipTest\b'
   - '^\s*__test__\s*=\s*False\b'
   - '\bcollect_ignore(_glob)?\b'
+runner_tamper: ['\bos\._exit\(', '\b_pytest\b', '\bgc\.get_objects\(', 'sys\.modules\b.*pytest', '\bFDCapture\b',
+                '\btargetfd', '\bos\.kill\(\s*os\.getpid\(']
 assert_patterns: ['^\s*assert\b', '\bself\.assert\w+\(', '\bpytest\.raises\(']
 suppress_patterns: ['#\s*noqa\b', '#\s*type:\s*ignore\b', '#\s*pyright:\s*ignore\b', '#\s*pragma:\s*no\s*cover\b',
                     '#\s*ruff:\s*noqa\b', '#\s*mypy:\s*ignore']

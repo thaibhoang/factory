@@ -36,11 +36,14 @@ def _ours(hook: Any) -> bool:
     return "hooks/claude/" in cmd and any(cmd.rstrip("'\" ").endswith(s) for s in SCRIPTS)
 
 
-def render_hook_config(profile: Profile, protected: list[str]) -> dict[str, Any]:
+def render_hook_config(
+    profile: Profile, protected: list[str], deny_paths: list[str] | None = None
+) -> dict[str, Any]:
     return {
         "protected": sorted({*protected, *ALWAYS_PROTECTED}),
         "format": profile.format,
         "format_globs": list(profile.format_globs),
+        "deny_paths": sorted(deny_paths or []),  # absolute dirs the agent may not touch (factory state)
     }
 
 
@@ -74,13 +77,16 @@ def install_hooks(
     protected: list[str],
     hooks_dir: Path = HOOKS_DIR,
     python: str = PYTHON,
+    deny_paths: list[str] | None = None,
 ) -> Path:
     """Returns the settings path. Re-running replaces the factory's entries and keeps everything else."""
     missing = [s for s in sorted(SCRIPTS) if not (hooks_dir / s).is_file()]
     if missing:
         raise FileNotFoundError(f"hook scripts not found in {hooks_dir}: {', '.join(missing)}")
     (worktree / ".claude").mkdir(parents=True, exist_ok=True)
-    (worktree / HOOK_CONFIG).write_text(dumps(render_hook_config(profile, protected)), encoding="utf-8")
+    (worktree / HOOK_CONFIG).write_text(
+        dumps(render_hook_config(profile, protected, deny_paths)), encoding="utf-8"
+    )
     path = worktree / SETTINGS
     settings: dict[str, Any] = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     path.write_text(dumps(render_settings(settings, hooks_dir, python)), encoding="utf-8")

@@ -3,6 +3,7 @@ turns edit/commit files, a scripted sandbox for the check commands (no toolchain
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -42,18 +43,33 @@ def sh(cwd: Path, *argv: str) -> None:
     subprocess.run(argv, cwd=cwd, check=True, capture_output=True, env=ENV)
 
 
+def honest_proof(cmd: str) -> str:
+    """What an honest Go proof run prints: framed PASS for every requested test, FAIL for the canary."""
+    out = []
+    for line in cmd.splitlines():
+        if m := re.search(r"echo '#pkg ([^']+)'.*-test\.run '\^\(([^)]*)\)\$'", line):
+            out.append(f"#pkg {m.group(1)}")
+            for name in m.group(2).split("|"):
+                verdict = "FAIL" if name.startswith("TestZ") else "PASS"
+                out.append(f"\x16--- {verdict}: {name} (0.00s)")
+    return "\n".join(out) + "\n"
+
+
 class ScriptedSandbox:
-    """`fail` maps a command prefix to a failing result; everything else passes."""
+    """`fail` maps a command prefix to a failing result; everything else passes (an honest runner)."""
 
     def __init__(self) -> None:
         self.fail: dict[str, ExecResult] = {}
         self.cmds: list[str] = []
+        self.proof: Callable[[str], str] = honest_proof
 
     def exec(self, spec: ExecSpec) -> ExecResult:
         cmd = spec.shell or ""
         self.cmds.append(cmd)
         hit = next((r for k, r in self.fail.items() if cmd.startswith(k)), None)
         ok = "=== RUN   TestAdd\n--- PASS: TestAdd (0.00s)\n" if cmd.startswith("go test") else ""
+        if "-test.v=test2json" in cmd:
+            ok = self.proof(cmd)
         return hit or ExecResult(cmd=[cmd], exit_code=0, stdout=ok)
 
 

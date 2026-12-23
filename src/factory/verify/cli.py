@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Annotated
 
@@ -87,3 +88,61 @@ def install_cmd(
     pf = worktree / PROTECTED_FILE
     globs = [*(protect or []), *(load_protected(pf.read_text(encoding="utf-8")) if pf.is_file() else [])]
     typer.echo(f"hooks installed: {install_hooks(worktree, prof, globs)}")
+
+
+@cli.command("accept-protected")
+def accept_protected_cmd(
+    subject: Annotated[str, typer.Argument(help="Subject (task or feature id) whose pin to change.")],
+    paths: Annotated[list[str], typer.Argument(help="Protected file(s), relative to the worktree.")],
+    project: Annotated[str | None, typer.Option(help="Project (default: the only one).")] = None,
+    by: Annotated[str, typer.Option(help="Who accepts (recorded in the event).")] = "human",
+) -> None:
+    """Human only: make the current content of protected file(s) the pristine copy verify enforces
+    (a deleted file stops being protected). Emits `verify.protected_accepted`."""
+    from factory.config import load_for_cli
+    from factory.models import Event
+    from factory.store import Store
+    from factory.system import SystemClock
+    from factory.verify.pins import Pin
+
+    cfg = load_for_cli()
+    names = [project] if project else list(cfg.projects)
+    if len(names) != 1 or names[0] not in cfg.projects:
+        typer.echo("pass --project (one of: " + ", ".join(cfg.projects) + ")", err=True)
+        raise typer.Exit(2)
+    st = VerifyState(cfg.state_dir)
+    pin = st.pin(names[0], subject)
+    if pin is None:
+        typer.echo(f"no verify pin for {names[0]}/{subject}", err=True)
+        raise typer.Exit(2)
+    protected, changes = dict(pin.protected), dict[str, str | None]()
+    for rel in paths:
+        f = Path(pin.worktree) / rel
+        if f.is_file() and not f.is_symlink():
+            data = f.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            st.store.put(digest, data)
+            protected[rel], changes[rel] = digest, digest
+        else:
+            protected.pop(rel, None)
+            changes[rel] = None
+    st.set_pin(names[0], subject, Pin(pin.manifest, pin.base_sha, pin.worktree, pin.created, protected))
+    now = SystemClock().now()
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    store = Store.open(cfg.db_path)
+    try:
+        store.events.insert(
+            Event(
+                id=new_id("E", now),
+                ts=now,
+                kind="verify.protected_accepted",
+                project=names[0],
+                subject=subject,
+                role="human",
+                data={"by": by, "files": changes},
+            )
+        )
+    finally:
+        store.close()
+    for rel, d in changes.items():
+        typer.echo(f"{rel}: {'accepted ' + d[:12] if d else 'no longer protected'}")

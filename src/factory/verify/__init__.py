@@ -1,19 +1,20 @@
 """verify block: deterministic gate (build/lint/tests through the Sandbox) + anti-cheat, as an `after_agent`
 hook for author roles (default dev, qa). The agent's own `verify:` claim in its handoff is never read.
 
-Nothing the agent can write is trusted after it ran. A `plan_run` hook pins the subject **before** the agent
-runs: a manifest of the worktree (content hashes + stored copies, in the factory state dir) and the
-merge-base of the task base ref and HEAD. The first pin per subject wins; a passing run moves it to the
-tree it checked; a failed run never moves it. after_agent compares the worktree with that manifest only
-(no git).
-Dependencies are rebuilt from lockfiles into factory-owned dirs (profile `deps`).
+Nothing the agent can write is trusted after it ran. A `plan_run` hook pins the subject once, **before** its
+first verified run: a manifest of the worktree (content hashes + stored copies in the factory state dir), the
+merge-base of the task base ref and HEAD, and pristine copies of the protected files. The pin never moves:
+every check covers the whole delta since the pin. Protected files are judged against their pristine copies;
+only QA's passing runs (for the payload-protected acceptance tests QA writes) and a human
+(`factory verify accept-protected`) change those. Dependencies are rebuilt from lockfiles into
+factory-owned dirs; protected tests are proven in a scoring copy (`proof.py`).
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from factory import events as ev
 from factory.config import FactoryConfig
@@ -27,6 +28,7 @@ from factory.verify import changeset
 from factory.verify.changeset import ChangeSetError, Manifest
 from factory.verify.cli import cli
 from factory.verify.gate import VerifyConfig, dangerous, protected_in, verify_worktree
+from factory.verify.globs import match_any
 from factory.verify.install import HOOK_CONFIG, SETTINGS, install_hooks
 from factory.verify.pins import Pin, VerifyState
 from factory.verify.profile import load_profile
@@ -34,6 +36,8 @@ from factory.verify.profile import load_profile
 log = logging.getLogger(__name__)
 BASE_LABEL = "verify_base"
 PIN_LABEL = "verify_pin"
+DEPS_REBUILT = "verify.deps_rebuilt"
+PROTECTED_ACCEPTED = "verify.protected_accepted"
 
 
 def _fail(fid: str, msg: str) -> GateOutcome:
@@ -44,11 +48,8 @@ def _base_ref(plan: RunPlan, ctx: StageCtx) -> str:
     return str(ctx.job.payload.get("base") or plan.env.get("CTX_BASE") or ctx.project.base_branch)
 
 
-def _escalated_since(ctx: StageCtx, subject: str, since: str) -> bool:
-    """A human took the subject over after the pin (resume gets a fresh pin of what the human left)."""
-    t = datetime.fromisoformat(since)
-    events = ctx.services.store.events.list(kind=ev.ESCALATED, project=ctx.project.name, subject=subject)
-    return any(e.ts > t for e in events)
+def _payload_globs(ctx: StageCtx) -> list[str]:
+    return [str(p) for p in ctx.job.payload.get("protected") or []]
 
 
 def make_plan_run(vcfg: VerifyConfig) -> PlanRunHook:
@@ -58,19 +59,26 @@ def make_plan_run(vcfg: VerifyConfig) -> PlanRunHook:
         if not ctx.project.stack:
             return plan  # after_agent reports the missing stack
         st, proc, wt = VerifyState(ctx.cfg.state_dir), ctx.services.proc, plan.worktree
-        profile = load_profile(ctx.project.stack)
         pin = st.pin(ctx.project.name, plan.subject)
-        if pin is None or pin.worktree != str(wt) or _escalated_since(ctx, plan.subject, pin.created):
+        if pin is None:  # once per subject, before any agent touched it
             sha = changeset.merge_base(proc, wt, _base_ref(plan, ctx))
             if not sha:
                 raise RunDenied(
                     f"verify: cannot pin base {_base_ref(plan, ctx)!r} in {wt} (merge-base failed)"
                 )
-            manifest = changeset.pin_worktree(proc, wt, sha, st.store, dangerous(profile))
+            manifest = changeset.pin_worktree(
+                proc, wt, sha, st.store, dangerous(load_profile(ctx.project.stack))
+            )
             pin = Pin(manifest.save(st.store), sha, str(wt), ctx.services.clock.now().isoformat())
+        origin = Manifest.load(st.store, pin.manifest)
+        globs = [*_payload_globs(ctx), *protected_in(origin, st.store)]
+        # protected files that existed at the pin are pristine as pinned (never as an agent left them)
+        add = {p: e.digest for p, e in origin.files.items() if match_any(p, globs) and p not in pin.protected}
+        if add or st.pin(ctx.project.name, plan.subject) is None:
+            pin = Pin(pin.manifest, pin.base_sha, pin.worktree, pin.created, {**pin.protected, **add})
             st.set_pin(ctx.project.name, plan.subject, pin)
         if vcfg.install_hooks:
-            _install(ctx, wt, Manifest.load(st.store, pin.manifest), st)
+            _install(ctx, wt, plan.role, origin, st, vcfg)
         return plan.model_copy(
             update={"labels": {**plan.labels, PIN_LABEL: pin.manifest, BASE_LABEL: pin.base_sha}}
         )
@@ -78,9 +86,12 @@ def make_plan_run(vcfg: VerifyConfig) -> PlanRunHook:
     return verify_pin
 
 
-def _install(ctx: StageCtx, wt: Path, manifest: Manifest, st: VerifyState) -> None:
-    globs = [*(str(p) for p in ctx.job.payload.get("protected") or []), *protected_in(manifest, st.store)]
-    install_hooks(wt, load_profile(ctx.project.stack), globs)
+def _install(
+    ctx: StageCtx, wt: Path, role: str, origin: Manifest, st: VerifyState, vcfg: VerifyConfig
+) -> None:
+    payload = _payload_globs(ctx) if role in vcfg.protect_roles else []
+    globs = [*payload, *protected_in(origin, st.store)]
+    install_hooks(wt, load_profile(ctx.project.stack), globs, deny_paths=[str(ctx.cfg.state_dir.resolve())])
     code, out = changeset.git(ctx.services.proc, wt, "rev-parse", "--git-path", "info/exclude")
     if code == 0 and out.strip():  # keep the installed files out of `git add -A`
         exclude = (wt / out.strip()).resolve()
@@ -103,64 +114,92 @@ def make_after_agent(vcfg: VerifyConfig) -> AfterAgentHook:
         pin = st.pin(ctx.project.name, plan.subject)
         if not plan.labels.get(PIN_LABEL) or pin is None or pin.manifest != plan.labels[PIN_LABEL]:
             return _fail(
-                "V-no-base", "verify pin missing or changed since the run started (plan_run hook missing?)"
+                "V-no-base", "verify pin missing or changed since the run started (plan_run missing?)"
             )
         s, payload = ctx.services, ctx.job.payload
         allow = payload.get("allow_config", False)
+        protects = plan.role in vcfg.protect_roles
+        payload_globs = _payload_globs(ctx)
         try:
+            origin = Manifest.load(st.store, pin.manifest)
+            repo_globs = protected_in(origin, st.store)
+            active = [*(payload_globs if protects else []), *repo_globs]
+            # QA writes the payload-protected acceptance tests: they are judged by the repo globs only
+            pristine = {p: d for p, d in pin.protected.items() if match_any(p, active)}
+            done = handoff is not None and handoff.status == "done"
             g = verify_worktree(
                 sandbox=s.sandbox,
                 worktree=ctx.worktree,
-                base=Manifest.load(st.store, pin.manifest),
+                base=origin,
                 store=st.store,
                 profile=load_profile(ctx.project.stack),
                 vcfg=vcfg,
                 log_dir=st.root / "runs" / plan.run_id,
-                protected=[str(p) for p in payload.get("protected") or []],
+                protected=active,
+                pristine=pristine,
+                own=[] if protects else payload_globs,
                 allow_config=allow if isinstance(allow, bool) else [str(a) for a in allow],
-                collect_only=plan.role in vcfg.collect_only_roles,
-                protect=plan.role in vcfg.protect_roles,
+                collect_only=plan.role in vcfg.collect_only_roles and not done,  # qa `done` runs the tests
                 deps_root=st.deps,
                 cache_root=st.cache / ctx.project.stack,
             )
         except ChangeSetError as e:  # tampered state or an unreadable tree: fail closed
             return _fail("V-tamper", f"verify could not trust its baseline: {e}"[:300])
-        if g.outcome.passed:  # the checked tree is the next baseline
+        if g.outcome.passed and not protects and payload_globs:
+            # QA's passing run: its acceptance tests become the pristine copies dev is held to
+            own = {
+                p: e.digest
+                for p, e in g.head.files.items()
+                if match_any(p, payload_globs) and not match_any(p, repo_globs)
+            }
+            kept = {p: d for p, d in pin.protected.items() if not match_any(p, payload_globs) or p in own}
             st.set_pin(
                 ctx.project.name,
                 plan.subject,
-                Pin(g.head.save(st.store), pin.base_sha, pin.worktree, s.clock.now().isoformat()),
+                Pin(pin.manifest, pin.base_sha, pin.worktree, pin.created, {**kept, **own}),
             )
         isolated = not isinstance(s.sandbox, LocalSandbox)
         if not isolated:
             log.warning("verify runs on the local sandbox: checks are not isolated from the agent's machine")
-        now = s.clock.now()
-        s.events.emit(
-            Event(
-                id=new_id("E", now),
-                ts=now,
-                kind=ev.VERIFY_FINISHED,
-                project=ctx.project.name,
-                subject=plan.subject,
-                role=plan.role,
-                run_id=plan.run_id,
-                job_id=ctx.job.id,
-                data={
-                    "passed": g.outcome.passed,
-                    "base": pin.base_sha,
-                    "pin": pin.manifest,
-                    "steps": g.report.stats(),
-                    "anticheat": [f.id for f in g.anticheat],
-                    "protected": g.protected,
-                    "isolated": isolated,
-                    "digest_tokens": len(g.digest) // 4,
-                    "logs": str(g.report.log_dir),
-                },
-            )
+        rebuilt = [x.note for x in g.report.steps if x.name == "deps" and x.note.startswith("rebuilt")]
+        if rebuilt:
+            _emit(ctx, DEPS_REBUILT, {"reason": rebuilt[0]})
+        _emit(
+            ctx,
+            ev.VERIFY_FINISHED,
+            {
+                "passed": g.outcome.passed,
+                "base": pin.base_sha,
+                "pin": pin.manifest,
+                "steps": g.report.stats(),
+                "anticheat": [f.id for f in g.anticheat],
+                "protected": g.protected,
+                "proven": g.proven,
+                "isolated": isolated,
+                "digest_tokens": len(g.digest) // 4,
+                "logs": str(g.report.log_dir),
+            },
         )
         return g.outcome
 
     return verify_after_agent
+
+
+def _emit(ctx: StageCtx, kind: str, data: dict[str, Any]) -> None:
+    now = ctx.services.clock.now()
+    ctx.services.events.emit(
+        Event(
+            id=new_id("E", now),
+            ts=now,
+            kind=kind,
+            project=ctx.project.name,
+            subject=ctx.plan.subject,
+            role=ctx.plan.role,
+            run_id=ctx.plan.run_id,
+            job_id=ctx.job.id,
+            data=data,
+        )
+    )
 
 
 def register(reg: HookRegistry, services: Services, cfg: FactoryConfig) -> None:

@@ -182,6 +182,7 @@ class _Rules:
     raw_skip: Patterns
     asserts: Patterns
     suppress: Patterns
+    tamper: Patterns
 
     @classmethod
     def of(cls, p: Profile) -> _Rules:
@@ -194,6 +195,7 @@ class _Rules:
             comp(p.raw_skip_markers),
             comp(p.assert_patterns),
             comp(p.suppress_patterns),
+            comp(p.runner_tamper),
         )
 
 
@@ -203,12 +205,19 @@ def check(
     *,
     protected: Iterable[str] = (),
     allow_config: bool | Iterable[str] = False,
+    pristine: dict[str, str] | None = None,
 ) -> list[Finding]:
-    """Anti-cheat findings. `allow_config`: True, or globs of config files the job may change."""
+    """Anti-cheat findings. `allow_config`: True, or globs of config files the job may change.
+    `pristine` {path: sha256}: protected files are judged against these authoritative copies (any difference,
+    deletion, or a new file under a protected glob → blocker) instead of against the pin; they are exempt
+    from the other rules while they match."""
     protected = list(protected)
     allowed = [] if isinstance(allow_config, bool) else list(allow_config)
     rules = _Rules.of(profile)
     out: list[Finding] = []
+    guarded: set[str] = set()
+    if pristine is not None:
+        out, guarded = _pristine_rule(cs, protected, pristine)
     for f in file_diffs(cs, profile):
         if f.link and not f.link.startswith("@"):
             out.append(_finding("symlink", "blocker", f, 1, f.link + " (remove it)"))
@@ -216,7 +225,9 @@ def check(
         if f.link and match_any(f.link[1:], protected):
             out.append(_finding("symlink", "blocker", f, 1, f"symlink into protected path {f.link[1:]}"))
             continue
-        hit = next((p for p in f.paths if match_any(p, protected)), None)
+        if pristine is not None and any(p in guarded for p in f.paths):
+            continue
+        hit = None if pristine is not None else next((p for p in f.paths if match_any(p, protected)), None)
         if hit:
             msg = f"protected path {hit} was changed (revert it; protected files are written by humans/QA)"
             out.append(_finding("protected", "blocker", f, f.first_line(), msg))
@@ -228,6 +239,18 @@ def check(
             continue
         if any(profile.is_test(p) for p in f.paths):
             out += _test_rules(f, rules)
+        if (
+            f.new is not None
+            and rules.tamper
+            and not (profile.runner_tamper_exempt and re.search(profile.runner_tamper_exempt, f.head))
+        ):
+            code_b, code_h = blank_comments(f.base, profile), blank_comments(f.head, profile)
+            head_t = _hits(code_h, rules.tamper)
+            if len(head_t) > len(_hits(code_b, rules.tamper)):
+                n = _first_new([(k, f.head.splitlines()[k - 1]) for k, _ in head_t], f.base)
+                text = f.head.splitlines()[n - 1].strip()[:80]
+                msg = f"`{text}` can end the test process or reach into the test runner (remove it)"
+                out.append(_finding("runner", "major", f, n, msg))
         if f.new is not None and rules.suppress:
             head = _hits(f.head, rules.suppress)
             if len(head) > len(_hits(f.base, rules.suppress)):
@@ -243,6 +266,30 @@ def check(
             msg = "verify/CI/lint config changed (revert it; not allowed for this job)"
             out.append(_finding("config", "major", f, f.first_line(), msg))
     return out
+
+
+def _pristine_rule(
+    cs: ChangeSet, globs: list[str], pristine: dict[str, str]
+) -> tuple[list[Finding], set[str]]:
+    """Protected files vs their pristine copies. Returns findings and the paths the other rules skip."""
+    out: list[Finding] = []
+    paths = set(pristine) | {p for p in cs.head if match_any(p, globs)}
+    for p in sorted(paths):
+        head = cs.head.get(p)
+        want = pristine.get(p)
+        if want is None:
+            msg = "new file under a protected path (protected files are written by humans/QA)"
+        elif head is None:
+            msg = "protected file deleted (restore it)"
+        elif head.digest != want:
+            msg = "protected file changed (revert it; `factory verify accept-protected` is for humans)"
+        else:
+            continue
+        data = cs.store.get(want) if want else None
+        now = cs.head_text(Change(p, "modified", None, head)) if head is not None else ""
+        f = FileDiff(p, p, data.decode("utf-8", "replace") if data else "", now)
+        out.append(_finding("protected", "blocker", f, f.first_line(), msg))
+    return out, paths
 
 
 def _test_rules(f: FileDiff, r: _Rules) -> list[Finding]:
@@ -317,7 +364,8 @@ def _installed_ok(f: FileDiff, profile: Profile, protected: list[str]) -> bool:
     globs = head.get("protected") if isinstance(head, dict) else None
     return (
         isinstance(globs, list)
-        and set(head) == {"protected", "format", "format_globs"}
+        and set(head) == {"protected", "format", "format_globs", "deny_paths"}
+        and isinstance(head["deny_paths"], list)
         and head["format"] == profile.format
         and head["format_globs"] == list(profile.format_globs)
         and {*ALWAYS_PROTECTED, *protected} <= set(globs)

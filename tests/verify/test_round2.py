@@ -85,7 +85,7 @@ def test_shallow_file_does_not_drop_the_failed_base(setup: Setup) -> None:
     assert events[0].data["pin"] == events[1].data["pin"]
 
 
-def test_passing_run_moves_the_pin(setup: Setup) -> None:
+def test_the_pin_never_moves(setup: Setup) -> None:
     o, _, repo, _ = setup
 
     def ok(wt: Path) -> None:
@@ -99,7 +99,7 @@ def test_passing_run_moves_the_pin(setup: Setup) -> None:
     st = VerifyState(o.cfg.state_dir)
     pin = st.pin("demo", T1)
     assert pin is not None
-    assert "calc/doc.go" in changeset.Manifest.load(st.store, pin.manifest).files  # baseline moved on pass
+    assert "calc/doc.go" not in changeset.Manifest.load(st.store, pin.manifest).files  # origin stays
     assert repo.joinpath("calc/doc.go").is_file()
 
 
@@ -156,8 +156,8 @@ def test_node_modules_is_rebuilt_from_the_lockfile_and_linked(tmp_path: Path) ->
     work(o, once=True)
     install = next(c for c in sandbox.cmds if "npm ci --ignore-scripts" in c)
     assert install.startswith("cp package.json package-lock.json")
-    link = repo / "node_modules"
-    assert link.is_symlink() and str(link.resolve()).startswith(str(o.cfg.state_dir / "verify" / "deps"))
+    assert not (repo / "node_modules").exists()  # linked for the checks only, then removed
+    assert any((o.cfg.state_dir / "verify" / "deps").iterdir())
     o.s.store.close()
 
 

@@ -1,12 +1,14 @@
-"""Per-subject pins in the factory state dir (outside the agent's worktree): which manifest a subject's
-verify runs are checked against. The first pin wins; a run that passes moves the pin to the worktree it
-checked; a failed run never moves it (so a later round cannot launder an earlier round's changes)."""
+"""Per-subject pins in the factory state dir (outside the agent's worktree). One pin per subject for its
+whole life: the origin manifest (taken before the first run) never moves, so every check covers the whole
+branch delta and nothing an agent did can become a baseline. `protected` holds the authoritative (pristine)
+copies of protected files: taken from the origin, from the payload-protected files a non-protected role
+(QA) writes in a passing run, or set by a human with `factory verify accept-protected`."""
 
 from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from factory.verify.changeset import ObjectStore
@@ -17,7 +19,10 @@ class Pin:
     manifest: str  # manifest id in the object store
     base_sha: str  # merge-base at the first pin (informational, `{base}` of the repo contract)
     worktree: str
-    created: str  # ISO time of the (re)pin
+    created: str  # ISO time of the pin
+    protected: dict[str, str] = field(
+        default_factory=dict
+    )  # path -> sha256 of the pristine copy (in the store)
 
 
 class VerifyState:

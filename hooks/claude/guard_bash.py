@@ -62,6 +62,10 @@ def _git_rule(tok: list[str]) -> str | None:
 
 def decide(event: dict[str, Any], cfg: dict[str, Any], project: str) -> str | None:
     cmd = str((event.get("tool_input") or {}).get("command") or "")
+    for d in cfg.get("deny_paths") or []:  # any mention of the factory state dir (read or write)
+        d = str(d).rstrip("/")
+        if d and d in cmd:
+            return "the factory's state dir is off limits"
     protected = list(cfg.get("protected") or [])
     cwd: str | None = str(event.get("cwd") or project)
 
