@@ -1,0 +1,13 @@
+id: go-chunk
+stack: go
+start_role: dev
+subject: T-101-01
+spec: |
+  Add `func Chunk(xs []int, size int) ([][]int, error)` to package `chunk` (file chunk.go).
+  It splits xs into consecutive chunks of `size` elements; the last chunk holds the remainder.
+  - size <= 0 returns a nil result and a non-nil error.
+  - empty or nil xs returns an empty (non-nil) slice and no error.
+  - chunks must not share memory with xs: changing a chunk must not change xs.
+  Add tests for these cases.
+budget_usd: 1.0
+tags: [go, function, edge-cases]

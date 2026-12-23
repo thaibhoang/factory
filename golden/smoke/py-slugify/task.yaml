@@ -1,0 +1,14 @@
+id: py-slugify
+stack: python
+start_role: ba
+subject: FEAT-104
+spec: |
+  We need URL slugs for article titles. Add `slugify(title: str, max_len: int = 60) -> str` in
+  slug/__init__.py:
+  - lowercase ASCII; accented Latin letters lose their accents (é → e, Đ/đ → d);
+  - every run of characters that are not a-z or 0-9 becomes one "-"; no leading or trailing "-";
+  - the result is at most max_len characters, cut at a "-" boundary when one exists inside the limit,
+    and never ends with "-";
+  - a title with no usable characters gives "".
+budget_usd: 1.0
+tags: [python, function, ba]
