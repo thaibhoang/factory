@@ -107,9 +107,13 @@ def _inside(p: str, root: str) -> bool:
     return p == root or p.startswith(root.rstrip("/") + "/")
 
 
-def _mount(m: str, deny: tuple[str, ...] | list[str] = DENY_MOUNTS) -> str:
+def _mount(
+    m: str, deny: tuple[str, ...] | list[str] = DENY_MOUNTS, allow: tuple[str, ...] | list[str] = ()
+) -> str:
     """Validated `-v` value: a named volume or an absolute host path that neither is, lies inside, nor
-    contains a denied path. Paths are normalised (`..`, `//`) before the check."""
+    contains a denied path. Paths are normalised (`..`, `//`) before the check. A path inside an `allow`
+    root (e.g. verify's caches under the denied state dir) may lie inside a configured denied path, never
+    inside or around a built-in one (DENY_MOUNTS)."""
     parts = m.split(":")
     if len(parts) not in (2, 3) or "," in m or (len(parts) == 3 and parts[2] not in ("ro", "rw")):
         raise SandboxError(f"bad mount {m!r} (want src:dst[:ro|rw])")
@@ -122,7 +126,9 @@ def _mount(m: str, deny: tuple[str, ...] | list[str] = DENY_MOUNTS) -> str:
         raise SandboxError(f"mount source must be absolute or a volume name: {m!r}")
     norm = os.path.normpath(src)
     norm = "/" + norm.lstrip("/")  # normpath keeps a leading "//"
-    if "docker.sock" in norm or any(_inside(norm, d) or _inside(d, norm) for d in deny if d):
+    allowed = any(_inside(norm, os.path.normpath(a)) for a in allow if a)
+    checked = [d for d in deny if d and not (allowed and d not in DENY_MOUNTS and _inside(norm, d))]
+    if "docker.sock" in norm or any(_inside(norm, d) or _inside(d, norm) for d in checked):
         raise SandboxError(f"mount not allowed: {m!r}")
     return ":".join([norm, *parts[1:]])
 
@@ -136,6 +142,7 @@ class DockerSandbox:
         owner: Callable[[Path], str] = owner_of,
         host_env: Mapping[str, str] | None = None,
         extra_deny: tuple[str, ...] = (),
+        extra_allow: tuple[str, ...] = (),
     ) -> None:
         self.proc = proc
         self.cfg = cfg or SandboxConfig(kind="docker")
@@ -143,6 +150,7 @@ class DockerSandbox:
         self.host_env = os.environ if host_env is None else host_env
         home = self.host_env.get("HOME")
         self.deny = (*DENY_MOUNTS, *self.cfg.deny_mounts, *extra_deny, *([home] if home else []))
+        self.allow = extra_allow
 
     def image_for(self, spec: ExecSpec) -> tuple[str, str | None]:
         """(image, stack). `spec.image` may be a stack name or an image reference."""
@@ -176,7 +184,7 @@ class DockerSandbox:
         for vol, dst in c.caches.get(stack or "", {}).items():
             out += ["-v", f"{_mount(f'{vol}:{dst}')}"]
         for m in spec.mounts:
-            out += ["-v", _mount(m, self.deny)]
+            out += ["-v", _mount(m, self.deny, self.allow)]
         host = {k: self.host_env[k] for k in c.pass_env if k in self.host_env}
         env, dropped = filter_env({**host, **spec.env}, c.env_allow)
         if dropped:
