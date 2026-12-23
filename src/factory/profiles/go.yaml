@@ -1,0 +1,18 @@
+# Go verify profile. Steps run in order through the Sandbox port (see factory.verify.profile.Step).
+name: go
+format: 'gofmt -w {file}'
+format_globs: ['*.go']
+test_globs: ['*_test.go']
+skip_markers: ['\b[tb]\.Skip(f|Now)?\(']
+assert_patterns: ['\b[tb]\.(Error|Errorf|Fatal|Fatalf|Fail|FailNow)\(', '\b(assert|require)\.\w+\(']
+config_globs: ['.golangci.yml', '.golangci.yaml', '.golangci.toml']
+steps:
+  - {name: build, cmd: 'go build ./...', timeout_s: 300, parser: go}
+  - {name: vet, cmd: 'go vet ./...', timeout_s: 300, parser: go}
+  - name: lint
+    cmd: 'golangci-lint run --new-from-rev={base}'
+    when: 'command -v golangci-lint'
+    timeout_s: 600
+    parser: go
+  - {name: test, cmd: 'go test -count=1 {race} {packages}', scope: changed, files: ['*.go'], timeout_s: 900,
+     parser: gotest}

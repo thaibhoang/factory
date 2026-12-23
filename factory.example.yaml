@@ -49,3 +49,14 @@ roles:
     allowed_tools: [Read, Edit, Write, Bash, Grep, Glob]
 
 # Block sections (verify:, cost:, trace:, sandbox:, queue:, evals:, learning:) are added by their groups.
+
+# verify block (plugin factory.verify): deterministic gate after author runs. Profiles: src/factory/profiles/.
+# Protected paths: the repo's .factory/protected.yaml (read at the base commit) + job payload `protected`.
+# Job payload `allow_config: true | [globs]` lets a job change verify/CI/lint config.
+# verify:
+#   roles: [dev, qa]        # after_agent runs for these roles
+#   digest_tokens: 1200     # failure digest budget; full logs in <state_dir>/verify/<run_id>/
+#   tail_lines: 20          # generic parser: last N lines of a failed step
+#   network: none           # sandbox network for checks: none | default
+#   race: false             # go test -race
+#   repo_contract: true     # prefer the repo's `make verify-changed BASE=<sha>` / `make verify`

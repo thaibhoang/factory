@@ -1,0 +1,20 @@
+# Python verify profile.
+name: python
+format: 'ruff format {file}'
+format_globs: ['*.py']
+test_globs: ['test_*.py', '*_test.py', 'conftest.py']
+skip_markers: ['@pytest\.mark\.(skip|skipif|xfail)\b', '\bpytest\.skip\(', '@unittest\.skip', '\.skipTest\(']
+assert_patterns: ['^\s*assert\b', '\bself\.assert\w+\(', '\bpytest\.raises\(']
+config_globs: ['ruff.toml', '.ruff.toml', 'mypy.ini', '.mypy.ini', 'pytest.ini', 'tox.ini', 'setup.cfg']
+steps:
+  - {name: lint, cmd: 'ruff check --output-format concise {files}', scope: changed, files: ['*.py'],
+     timeout_s: 120, parser: ruff}
+  - name: typecheck
+    cmd: 'mypy {files}'
+    scope: changed
+    files: ['*.py']
+    when: "test -f mypy.ini || test -f .mypy.ini || grep -qs '^\\[tool.mypy\\]' pyproject.toml"
+    timeout_s: 300
+    parser: mypy
+  - {name: test, cmd: 'python -B -m pytest -q --tb=line -p no:cacheprovider {tests}', scope: changed,
+     timeout_s: 900, parser: pytest, ok_codes: [0, 5]}

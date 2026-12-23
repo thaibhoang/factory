@@ -1,0 +1,13 @@
+# Rails verify profile.
+name: rails
+format: 'bundle exec rubocop -a --format quiet {file}'
+format_globs: ['*.rb']
+test_globs: ['*_spec.rb', '*_test.rb']
+skip_markers: ['^\s*x(it|describe|context|specify)\b', '^\s*skip\b', '\bskip:', '^\s*pending\b']
+assert_patterns: ['\bexpect\b', '\bis_expected\b', '\.should\b', '\bassert\w*\b']
+config_globs: ['.rubocop.yml', '.rubocop_todo.yml', '.rspec', 'spec/spec_helper.rb', 'spec/rails_helper.rb']
+steps:
+  - {name: lint, cmd: 'bundle exec rubocop --format emacs {files}', scope: changed, files: ['*.rb'],
+     timeout_s: 300, parser: rubocop}
+  - {name: zeitwerk, cmd: 'bin/rails zeitwerk:check', when: 'test -x bin/rails', timeout_s: 300}
+  - {name: test, cmd: 'bundle exec rspec {tests}', scope: changed, timeout_s: 900, parser: rspec}

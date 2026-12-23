@@ -1,0 +1,186 @@
+"""Run a profile's steps through the Sandbox port and build a `VerifyReport` with a trimmed digest."""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from factory.models import ExecResult, ExecSpec, Finding
+from factory.ports import Sandbox
+from factory.verify.digest import Problem, parse
+from factory.verify.profile import Profile, Step, render, repo_contract
+
+log = logging.getLogger(__name__)
+
+StepStatus = Literal["pass", "fail", "skip"]
+FINDING_CHARS = 300  # Finding.msg is cut to 300 chars by the orchestrator
+WHEN_TIMEOUT_S = 30
+SAME_AS_EARLIER = "same failure as an earlier step"
+
+
+@dataclass(frozen=True)
+class StepResult:
+    name: str
+    status: StepStatus
+    required: bool = True
+    duration_s: float = 0.0
+    exit_code: int | None = None
+    note: str = ""
+    problems: tuple[Problem, ...] = ()
+    when_skipped: bool = False  # its `when` condition failed (e.g. tool missing): reported as a warning
+
+    @property
+    def blocking(self) -> bool:
+        return self.status == "fail" and self.required
+
+
+@dataclass(frozen=True)
+class VerifyReport:
+    steps: tuple[StepResult, ...]
+    log_dir: Path | None = None
+    budget_tokens: int = 1200
+
+    @property
+    def passed(self) -> bool:
+        return not any(s.blocking for s in self.steps)
+
+    def stats(self) -> list[dict[str, object]]:
+        return [
+            {"name": s.name, "status": s.status, "duration_s": round(s.duration_s, 3), "exit": s.exit_code}
+            for s in self.steps
+        ]
+
+    def kept(self) -> dict[str, tuple[list[Problem], int]]:
+        """Per failed step: the problems that fit the budget (split evenly) and how many were dropped."""
+        kept: dict[str, tuple[list[Problem], int]] = {}
+        failed = [s for s in self.steps if s.status == "fail"]
+        share = max(200, self.budget_tokens * 4 // max(1, len(failed)))  # chars
+        for s in failed:
+            used, keep = 0, list[Problem]()
+            for p in s.problems:
+                ln = p.line()
+                if keep and used + len(ln) > share:
+                    break
+                if not keep:  # the first problem always shows, cut to the share (a long generic tail)
+                    p = Problem(p.at, p.msg[: max(80, share - len(p.at or "") - 2)])
+                keep.append(p)
+                used += len(ln)
+            kept[s.name] = (keep, len(s.problems) - len(keep))
+        return kept
+
+    def digest(self) -> str:
+        """Failures only, within the token budget (≈ chars/4)."""
+        ran = [s for s in self.steps if s.status != "skip"]
+        warn = [f"! {s.name} skipped: {s.note}" for s in self.steps if s.status == "skip" and s.when_skipped]
+        failed = [s for s in self.steps if s.status == "fail"]
+        if not failed:
+            return "\n".join([f"verify passed ({len(ran)} run, {len(self.steps) - len(ran)} skipped)", *warn])
+        head = "verify FAILED" if not self.passed else "verify passed with warnings"
+        logs = f" — logs: {self.log_dir}" if self.log_dir else ""
+        lines = [f"{head}: {len(failed)}/{len(ran)} steps failed{logs}"]
+        kept = self.kept()
+        for s in failed:
+            keep, more = kept[s.name]
+            label = "" if s.required else " (not required)"
+            lines.append(f"✗ {s.name}{label} (exit {s.exit_code}{', ' + s.note if s.note else ''})")
+            lines += ["  " + ln for p in keep for ln in p.line().splitlines()]
+            if more:
+                lines.append(f"  … {more} more")
+        return "\n".join(lines + warn)
+
+    def findings(self) -> list[Finding]:
+        out: list[Finding] = []
+        kept = self.kept()
+        for s in self.steps:
+            if not s.blocking:
+                continue
+            keep, more = kept[s.name]
+            for k, p in enumerate(keep, 1):
+                msg = p.line() + (f" (+{more} more in step {s.name})" if more and k == len(keep) else "")
+                out.append(
+                    Finding(
+                        id=f"V-{s.name}-{k}",
+                        sev="blocker",
+                        ref=f"verify:{s.name}",
+                        at=p.at,
+                        msg=_flat(msg)[:FINDING_CHARS],
+                        source="verify",
+                    )
+                )
+        return out
+
+
+def _flat(s: str) -> str:
+    return " | ".join(ln.strip() for ln in s.splitlines() if ln.strip())
+
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", s)
+
+
+def run_verify(
+    sandbox: Sandbox,
+    worktree: Path,
+    profile: Profile,
+    changed: list[str],
+    base_sha: str,
+    *,
+    log_dir: Path | None = None,
+    network: Literal["none", "default"] = "none",
+    race: bool = False,
+    env: dict[str, str] | None = None,
+    tail_lines: int = 20,
+    budget_tokens: int = 1200,
+    use_repo_contract: bool = True,
+) -> VerifyReport:
+    """Run the repo contract (`make verify[-changed]`) if present, else the profile's steps. Every step runs
+    (one round shows all failures); problems already reported by an earlier step are dropped."""
+    contract = repo_contract(worktree) if use_repo_contract else None
+    steps: tuple[Step, ...] = (contract,) if contract else profile.steps
+    if log_dir:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    results: list[StepResult] = []
+
+    def spec(cmd: str, timeout_s: float) -> ExecSpec:
+        return ExecSpec(shell=cmd, cwd=worktree, env=dict(env or {}), timeout_s=timeout_s, network=network)
+
+    for i, step in enumerate(steps, 1):
+        if step.when:
+            w = sandbox.exec(spec(step.when, WHEN_TIMEOUT_S))
+            if w.exit_code != 0:
+                log.warning("verify step %s skipped: `%s` failed", step.name, step.when)
+                note = f"`{step.when[:60]}` failed"
+                results.append(StepResult(step.name, "skip", step.required, note=note, when_skipped=True))
+                continue
+        cmd = render(step, worktree, profile, changed, base_sha, race)
+        if cmd is None:
+            results.append(StepResult(step.name, "skip", step.required, note="nothing changed for this step"))
+            continue
+        r = sandbox.exec(spec(cmd, step.timeout_s))
+        if log_dir:
+            _write_log(log_dir / f"{i:02d}-{_slug(step.name)}.log", cmd, r)
+        results.append(_judge(step, r, worktree, seen, tail_lines))
+    return VerifyReport(tuple(results), log_dir, budget_tokens)
+
+
+def _judge(step: Step, r: ExecResult, worktree: Path, seen: set[str], tail_lines: int) -> StepResult:
+    if not r.timed_out and r.exit_code in step.ok_codes:
+        return StepResult(step.name, "pass", step.required, r.duration_s, r.exit_code)
+    out = (r.stdout + "\n" + r.stderr).replace(f"{worktree.resolve()}/", "").replace(f"{worktree}/", "")
+    probs = parse(step.parser, out, tail_lines=tail_lines)
+    fresh = [p for p in probs if p.line() not in seen] or [Problem(probs[0].at, SAME_AS_EARLIER)]
+    seen.update(p.line() for p in probs)
+    note = f"timed out after {step.timeout_s:g}s" if r.timed_out else ""
+    return StepResult(step.name, "fail", step.required, r.duration_s, r.exit_code, note, tuple(fresh))
+
+
+def _write_log(path: Path, cmd: str, r: ExecResult) -> None:
+    path.write_text(
+        f"$ {cmd}\n# exit {r.exit_code}{' (timed out)' if r.timed_out else ''} in {r.duration_s:.2f}s\n"
+        f"## stdout\n{r.stdout}\n## stderr\n{r.stderr}\n",
+        encoding="utf-8",
+    )
