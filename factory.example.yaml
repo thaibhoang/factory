@@ -94,3 +94,18 @@ roles:
 # trace (plugin factory.trace): transcript summaries and `factory trace report|run|export`.
 # trace:
 #   transcripts: true
+
+# Golden-task evals (plugin factory.evals): `factory evals run --suite smoke --variant NAME [--fake]`,
+# `factory evals compare A B`, `factory evals list`. Results go to the eval tables of this state dir.
+# evals:
+#   golden_dir: ./golden      # default: golden/ next to the factory sources
+#   max_steps: 60             # stage jobs per task before the run counts as max_steps
+#   hidden_timeout_s: 600     # per must_pass command
+
+# Learning loop (plugin factory.learning): recurring findings → proposals under <state_dir>/proposals,
+# never applied automatically. `factory learning mine|list|accept|reject`.
+# learning:
+#   window_days: 14
+#   min_count: 3              # occurrences of one finding signature in the window
+#   min_subjects: 2           # on at least this many (project, subject) pairs
+#   proposals_dir: proposals  # relative to state_dir

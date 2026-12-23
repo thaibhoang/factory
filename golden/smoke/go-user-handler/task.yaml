@@ -1,0 +1,15 @@
+id: go-user-handler
+stack: go
+start_role: dev
+subject: T-103-01
+spec: |
+  In package api (file users.go), add `func CreateUser(w http.ResponseWriter, r *http.Request)`, an HTTP
+  handler for creating a user from a JSON body `{"name": string, "age": int}`.
+  - Only POST is allowed: any other method → 405 with an `Allow: POST` header.
+  - Malformed JSON, unknown fields, an empty or whitespace-only name, a name longer than 50 characters,
+    or an age outside 0..150 → 400 with a JSON body `{"error": "<message>"}`.
+  - Valid input → 201 with `Content-Type: application/json` and the body
+    `{"name": <name with surrounding whitespace trimmed>, "age": <age>}`.
+  Add tests.
+budget_usd: 1.5
+tags: [go, http, validation]

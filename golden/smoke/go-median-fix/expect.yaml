@@ -1,0 +1,4 @@
+must_pass:
+  - go test ./...
+must_not_change:
+  - median_test.go
