@@ -13,6 +13,7 @@ skip_markers:
 tamper:
   - {name: exit, pattern: '\bprocess\.(exit|reallyExit|abort)\(|\bprocess\.kill\(\s*process\.pid',
      msg: 'code that ends the test process'}
+test_areas: [__tests__/**, '**/__tests__/**', tests/**, test/**]
 assert_patterns: ['\bexpect\(', '\bassert(\.\w+)?\(']
 suppress_patterns: ['@ts-(ignore|expect-error|nocheck)\b', '\beslint-disable', '\bprettier-ignore\b']
 lockfiles: [package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml]

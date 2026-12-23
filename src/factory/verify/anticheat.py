@@ -264,15 +264,29 @@ def _dir(path: str) -> str:
     return path.rsplit("/", 1)[0] if "/" in path else ""
 
 
+def _within(d: str, ancestor: str) -> bool:
+    return not ancestor or d == ancestor or d.startswith(ancestor + "/")
+
+
 def _tamper_rules(f: FileDiff, profile: Profile, protected_dirs: set[str]) -> list[Finding]:
     out: list[Finding] = []
     path = f.new or f.path
     is_test = profile.is_test(path)
+    is_source = not is_test and not match_any(path, profile.test_areas)
+    code = match_any(path, profile.format_globs)
     code_b = code_h = ""
     for r in profile.tamper:
-        if (r.files == "test" and not is_test) or (r.files == "nontest" and is_test):
+        if not (match(path, r.glob) if r.glob else code):  # docs and other non-code files are not scanned
             continue
-        if (r.glob and not match(path, r.glob)) or (r.protected_pkg and _dir(path) not in protected_dirs):
+        if (
+            (r.files == "test" and not is_test)
+            or (r.files == "nontest" and is_test)
+            or (r.files == "source" and not is_source)
+        ):
+            continue
+        if r.protected_pkg and _dir(path) not in protected_dirs:
+            continue
+        if r.protected_scope and not any(_within(d, _dir(path)) for d in protected_dirs):
             continue
         if r.exempt and re.search(r.exempt, f.head):
             continue

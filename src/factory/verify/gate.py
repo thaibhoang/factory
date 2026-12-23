@@ -136,6 +136,7 @@ def verify_worktree(
         cache_root=cache_root,
         patch=write_patch(cs, patch_dir / "change.patch"),
         proof_files=proof,
+        proof_support=_support(cs, store, profile, proof),
     )
     lines = [f"✗ anticheat [{f.sev}] {f.msg}" for f in ac]
     ran_tests = not collect_only and any(
@@ -149,6 +150,10 @@ def verify_worktree(
         ]
     elif report.proven:
         evidence = ["evidence: proven (protected tests passed in a scoring copy, canary failed)"]
+    flagged = {f.at.rsplit(":", 1)[0] for f in ac if f.at and f.ref == "anticheat:tamper-conftest"}
+    conftests = [c.path for c in cs.changes if match_any(c.path, ["conftest.py"]) and c.path not in flagged]
+    if conftests:  # allowed, but gate_code should know the test setup changed
+        lines.append(f"note: conftest.py changed ({', '.join(conftests[:5])}); not loaded by protected tests")
     body = "\n".join([*lines, report.digest()])
     digest = "\n".join([body, *evidence])
     outcome = GateOutcome(
@@ -158,6 +163,19 @@ def verify_worktree(
         details_path=log_dir,
     )
     return GateRun(outcome, report, ac, digest, globs, cs.head_manifest(), report.proven)
+
+
+def _support(
+    cs: ChangeSet, store: ObjectStore, profile: Profile, proof: dict[str, bytes]
+) -> dict[str, bytes | None]:
+    """Pinned bytes of the proof's support files (None: not at the pin → removed from the copy)."""
+    out: dict[str, bytes | None] = {}
+    for p in sorted(cs.base.files.keys() | cs.head.keys()):
+        if p in proof or not match_any(p, profile.proof_support):
+            continue
+        e = cs.base.files.get(p)
+        out[p] = store.get(e.digest) if e is not None and e.mode == "file" else None
+    return out
 
 
 def _proof_files(

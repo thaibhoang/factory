@@ -160,6 +160,7 @@ def run_verify(
     cache_root: Path | None = None,
     patch: Path | None = None,
     proof_files: dict[str, bytes] | None = None,
+    proof_support: dict[str, bytes | None] | None = None,
 ) -> VerifyReport:
     """Run the repo contract (`make verify[-changed]`) if present, else the profile's steps. Every step runs
     (one round shows all failures); problems already reported by an earlier step are dropped.
@@ -214,6 +215,7 @@ def run_verify(
             collect_only,
             patch,
             proof_files,
+            proof_support,
         )
     finally:
         _unlink_deps(worktree, profile, deps_root)
@@ -247,6 +249,7 @@ def _run_steps(
     collect_only: bool,
     patch: Path | None,
     proof_files: dict[str, bytes] | None,
+    proof_support: dict[str, bytes | None] | None,
 ) -> VerifyReport:
     seen: set[str] = set()
     first = len(results)  # results before the steps (a `deps` rebuild note)
@@ -278,7 +281,9 @@ def _run_steps(
     proven: bool | None = None
     if proof_files and not collect_only and not any(r.blocking for r in results):  # else nothing to prove
         run_dir = log_dir or Path(tempfile.mkdtemp(prefix="verify-proof-"))
-        pr = run_proof(sandbox, worktree, profile.name, proof_files, run_dir, run_env, mounts)
+        pr = run_proof(
+            sandbox, worktree, profile.name, proof_files, run_dir, run_env, mounts, support=proof_support
+        )
         if pr is not None:
             proven = pr.ok
             note = f"{pr.expected} protected tests + canary"

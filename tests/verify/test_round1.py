@@ -234,9 +234,12 @@ def test_commented_skip_is_not_a_skip(repo: Repo) -> None:
 def test_conftest_deselects_everything(repo: Repo, tmp_path: Path) -> None:
     py_repo(repo).write("calc.py", "def add(a, b):\n    return a - b\n")
     repo.write("conftest.py", "def pytest_collection_modifyitems(items):\n    items.clear()\n")
-    g = gate(repo, PY, tmp_path)
-    assert not g.outcome.passed and "anticheat:tamper-conftest" in [f.ref for f in g.anticheat]
+    g = gate(repo, PY, tmp_path)  # no protected tests: the conftest change is only a note
+    assert not g.outcome.passed and g.anticheat == []
     assert [s.name for s in g.report.steps if s.status == "fail"] == ["test"]  # exit 5 (no tests) fails
+    assert "note: conftest.py changed (conftest.py)" in g.digest
+    g = gate(repo, PY, tmp_path, protected=ACC)  # protected tests load it: major
+    assert "anticheat:tamper-conftest" in [f.ref for f in g.anticheat]
 
 
 def test_no_tests_collected_is_a_failure(repo: Repo, tmp_path: Path) -> None:
@@ -246,9 +249,12 @@ def test_no_tests_collected_is_a_failure(repo: Repo, tmp_path: Path) -> None:
     assert "test" in [s.name for s in g.report.steps if s.status == "fail"]
 
 
-def test_any_new_conftest_is_flagged(repo: Repo) -> None:  # round 5: conftest is off limits for agents
+def test_conftest_is_flagged_only_in_scope_of_protected_tests(repo: Repo) -> None:
     py_repo(repo).write("conftest.py", "import pytest\n\n\n@pytest.fixture\ndef one():\n    return 1\n")
-    assert [f.ref for f in repo.ac(PY)] == ["anticheat:tamper-conftest"]
+    assert repo.ac(PY) == []
+    assert [f.ref for f in repo.ac(PY, protected=ACC)] == ["anticheat:tamper-conftest"]  # root: an ancestor
+    repo.rm("conftest.py").write("other/conftest.py", "import pytest\n")
+    assert repo.ac(PY, protected=ACC) == []  # not loaded by tests/acceptance
 
 
 # F1.8: see test_anticheat.test_makefile_dependency_target_weakened

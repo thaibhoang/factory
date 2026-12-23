@@ -75,8 +75,11 @@ class TamperRule(BaseModel):
     matches more often than at the pin → major `anticheat:tamper-<name>`.
     `pattern`: regex per line, comments blanked (`raw`: on the raw text); `whole`: regex over the whole text
     (true now, false at the pin). `changed`: any change to a matching file counts (no pattern).
-    `files`: test / nontest / any (profile test globs); `glob`: only these paths; `exempt`: skip files whose
-    text matches; `protected_pkg`: only files in a directory that holds protected test files."""
+    Rules only look at code files (`format_globs`) unless `glob` is set.
+    `files`: test / nontest (not matching test globs) / source (nontest and outside `test_areas`) / any;
+    `glob`: only these paths; `exempt`: skip files whose text matches; `protected_pkg`: only files in a
+    directory that holds protected test files; `protected_scope`: only files in such a directory or an
+    ancestor of one (a conftest.py that the protected tests load)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -86,10 +89,11 @@ class TamperRule(BaseModel):
     raw: bool = False
     whole: bool = False
     changed: bool = False
-    files: Literal["any", "test", "nontest"] = "any"
+    files: Literal["any", "test", "nontest", "source"] = "any"
     glob: str | None = None
     exempt: str | None = None
     protected_pkg: bool = False
+    protected_scope: bool = False
 
 
 class TestRequire(BaseModel):
@@ -138,6 +142,10 @@ class Profile(BaseModel):
     # Static tamper detector (see TamperRule): code that can end the test process or reach into the test
     # runner. A cheap layer against in-process tampering; gate_code reviewing the diff is the backstop.
     tamper: tuple[TamperRule, ...] = ()
+    # test support files the proof copy takes from the pin (agent-added/changed ones never run there)
+    proof_support: tuple[str, ...] = ()
+    # dirs of test code that do not match test_globs (helpers): `files: source` tamper rules skip them
+    test_areas: tuple[str, ...] = ()
     env: dict[str, str] = Field(default_factory=dict)  # every check; `{cache}` = factory cache dir
     deps: Deps | None = None
 

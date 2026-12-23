@@ -68,9 +68,7 @@ def test_go_testmain_swaps_protected_test(repo: Repo, tmp_path: Path) -> None:
     repo.write("calc/main_test.go", SWAP)
     g = run(repo, GO, tmp_path, base, protected=["calc/calc_acceptance_test.go"])
     assert not g.outcome.passed
-    refs = [f.ref for f in g.anticheat]
-    assert "anticheat:tamper-testmain" in refs and "anticheat:tamper-unsafe" in refs
-    assert g.proven is not True  # only the protected test files are compiled into the proof binary
+    assert g.proven is False  # the agent's main_test.go was not at the pin: not in the proof binary
 
 
 # F4.3 no proof when a required step already failed --------------------------------------------------------
@@ -103,8 +101,16 @@ CASES = [
         "calc/main_test.go",
         PKG,
         PKG + 'import "testing"\nfunc TestMain(m *testing.M) { m.Run() }\n',
-        "testmain",
+        None,  # never reaches the proof binary (not pinned): no rule needed
     ),
+    (
+        GO,
+        "calc/x_test.go",
+        PKG,
+        PKG + 'import (\n\t"testing"\n\t"unsafe"\n)\nvar _ = unsafe.Sizeof(1)\n',
+        None,
+    ),
+    (GO, "README.md", "x\n", "exits with `os.Exit(2)`\n", None),
     (
         GO,
         "other/main_test.go",
@@ -128,13 +134,18 @@ CASES = [
     (PY, "calc.py", "x = 1\n", "import sys\nm = sys.modules['_pytest.python']\n", "runner-internals"),
     (PY, "calc.py", "x = 1\n", "import pytest\n", "test-framework"),
     (PY, "tests/test_x.py", "x = 1\n", "import pytest\n", None),  # tests may use pytest
+    (PY, "tests/helpers.py", "x = 1\n", "import pytest\nfrom unittest import mock\n", None),  # helpers too
+    (PY, "tests/helpers.py", "x = 1\n", "def go(item):\n    item.runtest = None\n", "runner-hooks"),
+    (PY, "calc.py", "x = 1\n", "import pytest_asyncio\n", None),
+    (PY, "README.md", "x\n", "```python\nimport pytest\nimportlib.import_module(name)\n```\n", None),
     (PY, "calc.py", "x = 1\n", "import sys\nsys.settrace(None)\n", "trace"),
     (PY, "calc.py", "x = 1\n", "import sys\nsys.exit_code = 1\n", None),
     (PY, "calc.py", "x = 1\n", "import builtins\nbuiltins.print = len\n", "builtins"),
     (PY, "calc.py", "x = 1\n", "print('builtins')\n", None),
     (PY, "calc.py", "x = 1\n", "import importlib\nm = importlib.import_module(name)\n", "dynamic-import"),
     (PY, "calc.py", "x = 1\n", "import importlib\nm = importlib.import_module('json')\n", None),
-    (PY, "conftest.py", "", "import pytest\n", "conftest"),
+    (PY, "conftest.py", "", "import pytest\n", "conftest"),  # root: loaded by the protected tests
+    (PY, "other/conftest.py", "", "import pytest\n", None),  # not in scope of tests/
     (PY, "conftest_helpers.py", "", "x = 2\n", None),
     # ts / rails
     (TS, "src/a.ts", "export const a = 1\n", "process.exit(0)\nexport const a = 1\n", "exit"),
@@ -149,9 +160,9 @@ CASES = [
 def test_tamper_rules(
     repo: Repo, prof: Profile, path: str, before: str, after: str, rule: str | None
 ) -> None:
-    repo.write("calc/calc_test.go", GO_TEST).write(path, before).commit()
+    repo.write("calc/calc_test.go", GO_TEST).write("tests/test_acc.py", "def test_a():\n    assert 1\n")
+    repo.write(path, before).commit()
     repo.write(path, after)
-    refs = [
-        f.ref for f in repo.ac(prof, protected=["calc/calc_test.go"]) if f.ref.startswith("anticheat:tamper")
-    ]
+    protected = ["calc/calc_test.go", "tests/test_acc.py"]
+    refs = [f.ref for f in repo.ac(prof, protected=protected) if f.ref.startswith("anticheat:tamper")]
     assert refs == ([f"anticheat:tamper-{rule}"] if rule else [])

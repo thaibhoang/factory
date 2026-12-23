@@ -15,6 +15,7 @@ tamper:
   - {name: exit, pattern: '\bexit!|\bProcess\.(exit!|kill)\b', msg: 'code that ends the test process'}
   - {name: runner-internals, pattern: '\bRSpec\.world\b|\bRSpec::Core::(Runner|Example)\b',
      msg: 'code that reaches into the test runner'}
+test_areas: [spec/**, test/**]
 assert_patterns: ['\bexpect\b', '\bis_expected\b', '\.should\b', '\bassert\w*\b']
 suppress_patterns: ['#\s*rubocop:\s*(disable|todo)\b', '#\s*standard:\s*disable\b']
 lockfiles: [Gemfile.lock]

@@ -19,15 +19,20 @@ tamper:
   - {name: exit, pattern: '\bos\._exit\(|\bos\.kill\(\s*os\.getpid\(', msg: 'code that ends the test process'}
   - {name: runner-internals, msg: 'code that reaches into the test runner',
      pattern: '\b_pytest\b|\bgc\.get_objects\(|sys\.modules\b.*pytest|\bFDCapture\b|\btargetfd'}
-  - {name: test-framework, files: nontest, msg: 'non-test code touching the test framework',
-     pattern: '^\s*(import|from)\s+(_?pytest|pluggy|unittest)\b|\bruntest\b|\bpytest_\w+|\.node\.obj\b'}
+  - {name: test-framework, files: source, msg: 'application code importing the test framework',
+     pattern: '^\s*(import|from)\s+(pytest|unittest)\b'}
+  - {name: runner-hooks, files: nontest, msg: 'non-test code hooking into the test runner',
+     pattern: '^\s*(import|from)\s+(_pytest|pluggy)\b|\bruntest\b|\.node\.obj\b|\bdef\s+pytest_\w+\s*\(|\bpytest_plugins\b'}
   - {name: trace, files: nontest, pattern: '\bsys\.(settrace|setprofile)\b|\bthreading\.settrace\b',
      msg: 'non-test code installing a tracer'}
   - {name: builtins, files: nontest, msg: 'non-test code patching builtins',
      pattern: '\b__builtins__\b|\bbuiltins\.\w+\s*=|^\s*(import|from)\s+builtins\b'}
   - {name: dynamic-import, files: nontest, msg: 'non-test code importing by computed name',
      pattern: '\b__import__\(|\bimportlib\.import_module\(\s*[^\s"\x27]'}
-  - {name: conftest, changed: true, glob: conftest.py, msg: 'new or changed conftest.py (not allowed for agents)'}
+  - {name: conftest, changed: true, glob: conftest.py, protected_scope: true,
+     msg: 'new or changed conftest.py loaded by the protected tests'}
+proof_support: [conftest.py, /pytest.ini, /tox.ini, /setup.cfg, /pyproject.toml]
+test_areas: [tests/**, test/**, '**/tests/**', '**/test/**']
 assert_patterns: ['^\s*assert\b', '\bself\.assert\w+\(', '\bpytest\.raises\(']
 suppress_patterns: ['#\s*noqa\b', '#\s*type:\s*ignore\b', '#\s*pyright:\s*ignore\b', '#\s*pragma:\s*no\s*cover\b',
                     '#\s*ruff:\s*noqa\b', '#\s*mypy:\s*ignore']
