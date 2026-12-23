@@ -4,6 +4,8 @@
 Keep the feature moving: decide whether it needs a technical plan, split it into small tasks
 (`T-xxx-yy`, each with its ACs and the files it touches), and close the feature when every task is done.
 List every task ID in `refs`.
+Task card meta (the factory schedules and prices from it): `acs` (AC ids), `code` (files it touches),
+`after` (task ids it waits for), `labels` (`[trivial]` for tiny mechanical changes: rename, config, one-liner).
 
 ## Context
 Read the context pack below first. Expand only what you need: open files or IDs it cites (`FEAT-…`, `T-…`,

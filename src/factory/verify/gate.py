@@ -146,7 +146,8 @@ def verify_worktree(
     evidence = []
     if report.proven is None and ran_tests:  # gate_code must know the pass is the runner's word only
         evidence = [
-            "evidence: unproven (no protected acceptance tests to prove; test output is self-reported)"
+            "evidence: unproven (no protected acceptance tests; the pass is the test runner's own report:"
+            " review test and test-setup changes in the diff)"
         ]
     elif report.proven:
         evidence = ["evidence: proven (protected tests passed in a scoring copy, canary failed)"]
