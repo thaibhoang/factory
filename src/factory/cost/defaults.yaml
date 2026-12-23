@@ -1,0 +1,15 @@
+# Built-in defaults of the `cost:` section (merged under the user's section).
+# USD per million tokens; a model id matches the longest key it contains (claude-sonnet-5-6 → sonnet).
+# Check these against current Anthropic pricing before relying on computed costs.
+pricing:
+  opus:   {input: 5.0, output: 25.0, cache_read: 0.50, cache_write: 6.25}
+  sonnet: {input: 3.0, output: 15.0, cache_read: 0.30, cache_write: 3.75}
+  haiku:  {input: 1.0, output: 5.0,  cache_read: 0.10, cache_write: 1.25}
+# Model routing: ordered rules; every matching rule applies its `set`, later rules win.
+routing:
+  - when: {role: [gate_spec, gate_plan, gate_code], finding_rounds_gte: 1}
+    set: {model: opus}
+  - when: {role: dev, verify_fails_gte: 2}
+    set: {model: opus, effort: high}
+  - when: {role: qa, labels: [trivial]}
+    set: {model: haiku}
