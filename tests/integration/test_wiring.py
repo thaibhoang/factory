@@ -33,3 +33,28 @@ def test_docker_sandbox_mounts_verify_caches_but_not_the_rest_of_the_state_dir(t
         with pytest.raises(SandboxError):
             _mount(f"{bad}:/x", sb.deny, sb.allow)
     s.store.close()
+
+
+def test_evals_absolute_golden_dir_allowed_other_absolute_paths_exit_2(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    import yaml
+
+    from factory.config import ConfigError
+    from factory.evals.harness import check_isolated
+
+    golden = Path(__file__).resolve().parents[2] / "golden"
+    check_isolated({"evals": {"golden_dir": str(golden)}})  # a read-only input: fine
+    with pytest.raises(ConfigError):
+        check_isolated({"learning": {"proposals_dir": "/srv/proposals"}})
+    doc = {"state_dir": "./state", "runner": {"kind": "fake"}, "projects": {},
+           "plugins": ["factory.evals", "factory.learning"],
+           "evals": {"golden_dir": str(golden)}, "learning": {"proposals_dir": str(tmp_path / "p")}}  # fmt: skip
+    cfg = tmp_path / "factory.yaml"
+    cfg.write_text(yaml.safe_dump(doc))
+    args = ["--config", str(cfg), "evals", "run", "--suite", "smoke", "--variant", "v", "--fake"]
+    res = subprocess.run([sys.executable, "-m", "factory.cli", *args], capture_output=True, text=True,
+                         cwd=tmp_path, timeout=120)  # fmt: skip
+    assert res.returncode == 2, res.stderr
+    assert "proposals_dir" in res.stderr and "Traceback" not in res.stderr, res.stderr

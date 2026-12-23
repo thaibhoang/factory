@@ -406,6 +406,7 @@ def _budget_cap(s: Services, budget: float) -> Callable[[RunPlan, StageCtx], Run
 
 
 PATH_KEY = re.compile(r"(^|_)(dir|path|file|db|root)$")
+INPUT_PATHS = frozenset({"evals.golden_dir"})  # read-only inputs of the CLI, never written by a task run
 
 
 def check_isolated(base: dict[str, Any]) -> None:
@@ -416,7 +417,12 @@ def check_isolated(base: dict[str, Any]) -> None:
         if isinstance(v, dict):
             for k, x in v.items():
                 walk(f"{where}.{k}", x)
-                if PATH_KEY.search(str(k)) and isinstance(x, str) and Path(x).is_absolute():
+                if (
+                    PATH_KEY.search(str(k))
+                    and isinstance(x, str)
+                    and Path(x).is_absolute()
+                    and f"{where}.{k}" not in INPUT_PATHS
+                ):
                     raise ConfigError(f"eval runs isolate state: make {where}.{k} relative (is {x})")
 
     for key, sec in base.items():
