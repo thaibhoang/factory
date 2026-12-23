@@ -24,6 +24,7 @@ _GO_FAIL = re.compile(r"^\s*--- FAIL: (\S+)")
 _PYTEST = re.compile(r"^(FAILED|ERROR) (\S+?)(?:::(.*?))?(?: - (.*))?$")
 _PY_SECTION = re.compile(r"^=+ (FAILURES|ERRORS|short test summary info|warnings summary)\b.*=+$")
 _PY_ERR_HEAD = re.compile(r"^_+ ERROR (?:collecting|at setup of|at teardown of) (\S+?)(?:::\S+)? _+$")
+_GO_RUN = re.compile(r"^\s*=== (?:RUN|CONT)\s+(\S+)")
 _GO_PKG = re.compile(r"^(?:FAIL|ok)\s+(\S+)(?:\s|$)")
 _RSPEC = re.compile(r"^rspec (?:\./)?(\S+:\d+) # (.*)$")
 _ESLINT_ROW = re.compile(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.*?)\s{2,}(\S+)\s*$")
@@ -49,22 +50,33 @@ def fileline(out: str) -> list[Problem]:
 
 
 def gotest(out: str) -> list[Problem]:
-    """`--- FAIL: TestX` with the `file_test.go:12: msg` lines under it; build errors as fileline. Bare file
-    names are qualified with the package from the following `FAIL\t<pkg>` line (`<import path>/x_test.go`;
-    the runner maps the module path to the repo dir)."""
+    """`file_test.go:12: msg` lines attributed to the running test (`=== RUN` with -v, `--- FAIL:` without),
+    `TestX failed` when a failing test printed no location; build errors as fileline. Bare file names are
+    qualified with the package from the following `FAIL\t<pkg>` line (`<import path>/x_test.go`; the runner
+    maps the module path to the repo dir)."""
     probs: list[Problem] = []
     pending: list[int] = []  # problems with a bare file name, waiting for their package line
     test: str | None = None
-    found_in_test = False
+    located: set[str] = set()
+    failed: str | None = None  # `--- FAIL` seen; its locations may follow (without -v) or came before (-v)
+
+    def flush() -> None:
+        nonlocal failed
+        if failed and failed not in located and not any(t.startswith(failed + "/") for t in located):
+            probs.append(Problem(None, f"{failed} failed"))
+        failed = None
+
     for raw in out.splitlines():
+        if m := _GO_RUN.match(raw):
+            flush()
+            test = m.group(1)
+            continue
         if m := _GO_FAIL.match(raw):
-            if test and not found_in_test:
-                probs.append(Problem(None, f"{test} failed"))
-            test, found_in_test = m.group(1), False
+            flush()
+            failed = test = m.group(1)
             continue
         if m := _GO_PKG.match(raw):
-            if test and not found_in_test:
-                probs.append(Problem(None, f"{test} failed"))
+            flush()
             for i in pending:
                 probs[i] = Problem(f"{m.group(1)}/{probs[i].at}", probs[i].msg)
             pending, test = [], None
@@ -74,11 +86,11 @@ def gotest(out: str) -> list[Problem]:
             if "/" not in m.group(1):
                 pending.append(len(probs))
             probs.append(Problem(_at(m.group(1), m.group(2), m.group(3)), f"{test}: {msg}" if test else msg))
-            found_in_test = found_in_test or test is not None
+            if test:
+                located.add(test)
         elif raw.startswith("panic:") and not probs:
             probs.append(Problem(None, _cut(raw)))
-    if test and not found_in_test:
-        probs.append(Problem(None, f"{test} failed"))
+    flush()
     return probs
 
 

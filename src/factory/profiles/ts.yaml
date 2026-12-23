@@ -12,7 +12,14 @@ skip_markers:
   - '\btest\.concurrent\.(skip|only)\b'
 assert_patterns: ['\bexpect\(', '\bassert(\.\w+)?\(']
 suppress_patterns: ['@ts-(ignore|expect-error|nocheck)\b', '\beslint-disable', '\bprettier-ignore\b']
-config_globs: ['tsconfig*.json', '.eslintrc*', 'eslint.config.*', 'vitest.config.*', 'vite.config.*',
+lockfiles: [package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml]
+# node_modules is rebuilt from package-lock.json (scripts off) in a factory dir and linked into the worktree.
+deps:
+  lockfiles: [package-lock.json]
+  requires: [package.json]
+  install: 'cp package.json package-lock.json "$VERIFY_DEPS"/ && npm ci --ignore-scripts --no-audit --no-fund --prefix "$VERIFY_DEPS" --cache "$VERIFY_CACHE/npm"'
+  link: node_modules
+config_globs: ['tsconfig*.json', '.npmrc', '.eslintrc*', 'eslint.config.*', 'vitest.config.*', 'vite.config.*',
                'jest.config.*', 'jest.setup.*', 'vitest.setup.*', '.mocharc*', 'babel.config.*']
 config_sections:
   - {glob: package.json, header: '^\s{2}"([^"]+)"\s*:', sections: '^(jest|eslintConfig|vitest|mocha|c8|nyc|babel)$',
@@ -22,6 +29,8 @@ steps:
   - {name: lint, cmd: 'npx --no-install eslint {files}', scope: changed,
      files: ['*.ts', '*.tsx', '*.js', '*.jsx'], timeout_s: 300, parser: eslint}
   - {name: test, kind: test, cmd: 'npx --no-install vitest related --run {files}', scope: changed,
-     files: ['*.ts', '*.tsx', '*.js', '*.jsx'], when: 'test -x node_modules/.bin/vitest', timeout_s: 900}
+     files: ['*.ts', '*.tsx', '*.js', '*.jsx'], when: 'test -x node_modules/.bin/vitest', timeout_s: 900,
+     evidence: 'Tests\s+([1-9]\d*) passed'}
   - {name: test-jest, kind: test, cmd: 'npx --no-install jest --findRelatedTests {files}', scope: changed,
-     files: ['*.ts', '*.tsx', '*.js', '*.jsx'], when: 'test -x node_modules/.bin/jest', timeout_s: 900}
+     files: ['*.ts', '*.tsx', '*.js', '*.jsx'], when: 'test -x node_modules/.bin/jest', timeout_s: 900,
+     evidence: 'Tests:.*?\b([1-9]\d*) passed'}

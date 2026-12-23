@@ -1,6 +1,7 @@
 # Python verify profile. PYTHONPYCACHEPREFIX: planted __pycache__/*.pyc files in the worktree are never loaded.
 name: python
-format: 'ruff format {file}'
+format: 'ruff format --no-cache {file}'
+env: {VERIFY_PYTEST: 'import sys, pytest; sys.path.append(""); raise SystemExit(pytest.console_main())'}
 format_globs: ['*.py']
 test_globs: ['test_*.py', '*_test.py', 'conftest.py']
 line_comments: ['#']
@@ -16,22 +17,30 @@ skip_markers:
 assert_patterns: ['^\s*assert\b', '\bself\.assert\w+\(', '\bpytest\.raises\(']
 suppress_patterns: ['#\s*noqa\b', '#\s*type:\s*ignore\b', '#\s*pyright:\s*ignore\b', '#\s*pragma:\s*no\s*cover\b',
                     '#\s*ruff:\s*noqa\b', '#\s*mypy:\s*ignore']
+# root modules named like the toolchain would shadow it
 config_globs: ['ruff.toml', '.ruff.toml', 'mypy.ini', '.mypy.ini', 'pytest.ini', 'tox.ini', 'setup.cfg',
-               '.coveragerc', 'sitecustomize.py', 'usercustomize.py', '*.pth']
+               '.coveragerc', 'sitecustomize.py', 'usercustomize.py', '*.pth', '/pytest.py', '/py.py',
+               '_pytest/**', 'pluggy/**', 'iniconfig/**', 'packaging/**', '/mypy.py', 'mypy/**']
+lockfiles: [uv.lock, poetry.lock, Pipfile.lock, 'requirements*.txt']
+# A project with uv.lock gets a factory-owned venv; without one, the factory's own python runs the checks.
+deps:
+  lockfiles: [uv.lock]
+  install: 'UV_PROJECT_ENVIRONMENT="$VERIFY_DEPS/venv" UV_CACHE_DIR="$VERIFY_CACHE/uv" uv sync --locked --no-install-project --all-extras'
+  env: {VERIFY_PYTHON: '{deps}/venv/bin/python'}
 config_sections:
   - {glob: pyproject.toml, header: '^\s*\[+\s*([^\]]+?)\s*\]+', sections: '^tool\.(ruff|mypy|pytest|coverage|pyright)\b'}
   - {glob: conftest.py, lines: '\bdef\s+pytest_\w+\s*\(|\bhookimpl\b|\bpytest_plugins\b|\bcollect_ignore'}
 steps:
-  - {name: lint, cmd: 'ruff check --output-format concise {files}', scope: changed, files: ['*.py'],
+  - {name: lint, cmd: 'ruff check --no-cache --output-format concise {files}', scope: changed, files: ['*.py'],
      timeout_s: 120, parser: ruff}
   - name: typecheck
-    cmd: 'mypy {files}'
+    cmd: 'mypy --cache-dir=/dev/null --python-executable "${VERIFY_PYTHON:-python}" {files}'
     scope: changed
     files: ['*.py']
     when: "test -f mypy.ini || test -f .mypy.ini || grep -qs '^\\[tool.mypy\\]' pyproject.toml"
     timeout_s: 300
     parser: mypy
-  - {name: test, kind: test,
-     cmd: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" python -B -m pytest -q --tb=line -p no:cacheprovider {tests}',
-     collect: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" python -B -m pytest -q --collect-only -p no:cacheprovider {tests}',
-     scope: changed, timeout_s: 900, parser: pytest}
+  # -P + cwd appended last: the real pytest is imported before any repo module can shadow it
+  - {name: test, kind: test, scope: changed, timeout_s: 900, parser: pytest, evidence: '\b(\d+) passed\b',
+     cmd: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" "${VERIFY_PYTHON:-python}" -B -P -c "$VERIFY_PYTEST" -q --tb=line -p no:cacheprovider {tests}',
+     collect: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" "${VERIFY_PYTHON:-python}" -B -P -c "$VERIFY_PYTEST" -q --collect-only -p no:cacheprovider {tests}'}

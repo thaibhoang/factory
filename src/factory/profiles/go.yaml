@@ -9,15 +9,23 @@ skip_markers: ['\b[tb]\.Skip(f|Now)?\(']
 raw_skip_markers: ['^//\s*go:build\b', '^//\s*\+build\b']
 assert_patterns: ['\b[tb]\.(Error|Errorf|Fatal|Fatalf|Fail|FailNow)\(', '\b(assert|require)\.\w+\(']
 suppress_patterns: ['//\s*nolint\b', '//\s*lint:(ignore|file-ignore)\b']
-config_globs: ['.golangci.yml', '.golangci.yaml', '.golangci.toml']
+config_globs: ['.golangci.yml', '.golangci.yaml', '.golangci.toml', 'go.work', 'go.work.sum', 'vendor/**']
+lockfiles: [go.mod, go.sum]
+test_requires:
+  - {when: '\bfunc\s+TestMain\s*\(', require: '\.Run\(\)', msg: 'TestMain must call m.Run()'}
+# Modules come from a factory-owned cache, verified against go.sum; go.work and vendor/ are not used.
+env: {GOFLAGS: '-mod=readonly', GOWORK: 'off', GOMODCACHE: '{cache}/gomod', GOCACHE: '{cache}/gobuild'}
+deps:
+  lockfiles: [go.sum]
+  install: 'go mod download && go mod verify'
 steps:
   - {name: build, cmd: 'go build ./...', timeout_s: 300, parser: go}
   - {name: vet, cmd: 'go vet ./...', timeout_s: 300, parser: go}
   - name: lint
-    cmd: 'golangci-lint run --new-from-rev={base}'
+    cmd: 'golangci-lint run --new-from-patch={patch}'
     when: 'command -v golangci-lint'
     timeout_s: 600
     parser: go
-  - {name: test, kind: test, cmd: 'go test -count=1 {race} {packages}',
+  - {name: test, kind: test, cmd: 'go test -count=1 -v {race} {packages}', evidence: '^\s*--- PASS: ',
      collect: "go test -count=1 -run '^$' {packages}", scope: changed, files: ['*.go'], timeout_s: 900,
      parser: gotest}

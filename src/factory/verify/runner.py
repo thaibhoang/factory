@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -150,20 +151,43 @@ def run_verify(
     budget_tokens: int = 1200,
     use_repo_contract: bool = True,
     collect_only: bool = False,
+    deps_root: Path | None = None,
+    cache_root: Path | None = None,
+    patch: Path | None = None,
 ) -> VerifyReport:
     """Run the repo contract (`make verify[-changed]`) if present, else the profile's steps. Every step runs
     (one round shows all failures); problems already reported by an earlier step are dropped.
     `collect_only` (qa): test steps only compile/collect the tests (their `collect` command); the repo
-    contract is not used since it runs the tests."""
+    contract is not used since it runs the tests.
+    `deps_root`/`cache_root`: factory-owned dirs for rebuilt dependencies and tool caches (profile `deps`,
+    `env`); without them the checks run with whatever the environment provides (unit tests)."""
     contract = repo_contract(worktree) if use_repo_contract and not collect_only else None
     steps: tuple[Step, ...] = (contract,) if contract else profile.steps
     if log_dir:
         log_dir.mkdir(parents=True, exist_ok=True)
     seen: set[str] = set()
     results: list[StepResult] = []
+    run_env = dict(env or {})
+    mounts: tuple[str, ...] = ()
+    if cache_root is not None:
+        cache_root.mkdir(parents=True, exist_ok=True)
+        run_env |= {k: v.replace("{cache}", str(cache_root)) for k, v in profile.env.items()}
+        run_env["VERIFY_CACHE"] = str(cache_root)
+        mounts += (f"{cache_root}:{cache_root}",)
+    else:
+        run_env |= {k: v for k, v in profile.env.items() if "{cache}" not in v}
+    if deps_root is not None and cache_root is not None:
+        deps_env, failed = prepare_deps(sandbox, worktree, profile, deps_root, run_env, mounts, tail_lines)
+        if failed is not None:
+            return VerifyReport((failed,), log_dir, budget_tokens)
+        run_env |= deps_env
+        if "VERIFY_DEPS" in deps_env:
+            mounts += (f"{deps_env['VERIFY_DEPS']}:{deps_env['VERIFY_DEPS']}",)
 
     def spec(cmd: str, timeout_s: float) -> ExecSpec:
-        return ExecSpec(shell=cmd, cwd=worktree, env=dict(env or {}), timeout_s=timeout_s, network=network)
+        return ExecSpec(
+            shell=cmd, cwd=worktree, env=run_env, timeout_s=timeout_s, network=network, mounts=mounts
+        )
 
     for i, step in enumerate(steps, 1):
         if step.when:
@@ -173,21 +197,23 @@ def run_verify(
                 note = f"`{step.when[:60]}` failed"
                 results.append(StepResult(step.name, "skip", step.required, note=note, when_skipped=True))
                 continue
-        cmd = render(step, worktree, profile, changed, base_sha, race, collect=collect_only)
+        cmd = render(step, worktree, profile, changed, base_sha, race, collect=collect_only, patch=patch)
         if cmd is None:
             results.append(StepResult(step.name, "skip", step.required, note="nothing changed for this step"))
             continue
         r = sandbox.exec(spec(cmd, step.timeout_s))
         if log_dir:
             _write_log(log_dir / f"{i:02d}-{_slug(step.name)}.log", cmd, r)
-        results.append(_judge(step, r, worktree, seen, tail_lines))
+        need_evidence = step.kind == "test" and not collect_only and step.evidence is not None
+        results.append(_judge(step, r, worktree, seen, tail_lines, need_evidence))
     if not contract:
         results += _no_runner(steps, results, worktree, profile, changed)
     return VerifyReport(tuple(results), log_dir, budget_tokens)
 
 
-def _no_runner(steps: tuple[Step, ...], results: list[StepResult], worktree: Path, profile: Profile,
-               changed: list[str]) -> list[StepResult]:
+def _no_runner(
+    steps: tuple[Step, ...], results: list[StepResult], worktree: Path, profile: Profile, changed: list[str]
+) -> list[StepResult]:
     """Related tests exist but every test step was skipped by its `when` (runner missing or removed): fail."""
     tests = [r for s, r in zip(steps, results, strict=True) if s.kind == "test"]
     if not tests or not all(r.when_skipped for r in tests):
@@ -199,8 +225,20 @@ def _no_runner(steps: tuple[Step, ...], results: list[StepResult], worktree: Pat
     return [StepResult("test-runner", "fail", True, exit_code=None, problems=(Problem(None, msg),))]
 
 
-def _judge(step: Step, r: ExecResult, worktree: Path, seen: set[str], tail_lines: int) -> StepResult:
+def _evidence(pattern: str, out: str) -> bool:
+    """The test runner reported at least one passed test (a capture group, if any, is a count > 0)."""
+    return any(not m.groups() or int(m.group(1) or 0) > 0 for m in re.finditer(pattern, out, re.M))
+
+
+def _judge(
+    step: Step, r: ExecResult, worktree: Path, seen: set[str], tail_lines: int, need_evidence: bool = False
+) -> StepResult:
     if not r.timed_out and r.exit_code in step.ok_codes:
+        if need_evidence and step.evidence and not _evidence(step.evidence, r.stdout + "\n" + r.stderr):
+            msg = "exit 0 but no test reported as passed (did the run end early, e.g. os._exit / TestMain?)"
+            return StepResult(
+                step.name, "fail", step.required, r.duration_s, r.exit_code, problems=(Problem(None, msg),)
+            )
         return StepResult(step.name, "pass", step.required, r.duration_s, r.exit_code)
     out = (r.stdout + "\n" + r.stderr).replace(f"{worktree.resolve()}/", "").replace(f"{worktree}/", "")
     probs = _go_relative(parse(step.parser, out, tail_lines=tail_lines), worktree)
@@ -208,6 +246,72 @@ def _judge(step: Step, r: ExecResult, worktree: Path, seen: set[str], tail_lines
     seen.update(p.line() for p in probs)
     note = f"timed out after {step.timeout_s:g}s" if r.timed_out else ""
     return StepResult(step.name, "fail", step.required, r.duration_s, r.exit_code, note, tuple(fresh))
+
+
+def prepare_deps(
+    sandbox: Sandbox,
+    worktree: Path,
+    profile: Profile,
+    deps_root: Path,
+    env: dict[str, str],
+    mounts: tuple[str, ...],
+    tail_lines: int = 20,
+) -> tuple[dict[str, str], StepResult | None]:
+    """Rebuild the profile's dependencies from its lockfiles into `deps_root/<hash of the lockfiles>` (once
+    per hash, network allowed) and link them into the worktree. The worktree's own copies are never used.
+    Returns the env for the checks, or a failed `deps` step."""
+    spec = profile.deps
+    if spec is None:
+        return {}, None
+    link = worktree / spec.link if spec.link else None
+    locks = [lf for lf in spec.lockfiles if (worktree / lf).is_file()]
+    if not locks:
+        if link is not None:
+            _remove(link)  # never run the worktree's own copy
+        need = [r for r in spec.requires if (worktree / r).is_file()]
+        if need:
+            names = " or ".join(spec.lockfiles)
+            msg = f"{need[0]} without {names}: dependencies cannot be rebuilt (commit a lockfile)"
+            return {}, StepResult("deps", "fail", exit_code=None, problems=(Problem(need[0], msg),))
+        return {}, None
+    h = hashlib.sha256(profile.name.encode())
+    for lf in locks:
+        h.update(lf.encode() + b"\0" + (worktree / lf).read_bytes() + b"\0")
+    target = deps_root / h.hexdigest()[:24]
+    if not (target / ".ok").is_file():
+        shutil.rmtree(target, ignore_errors=True)
+        target.mkdir(parents=True)
+        r = sandbox.exec(
+            ExecSpec(
+                shell=spec.install,
+                cwd=worktree,
+                env={**env, "VERIFY_DEPS": str(target)},
+                timeout_s=spec.timeout_s,
+                network="default",
+                mounts=(*mounts, f"{target}:{target}"),
+            )
+        )
+        if r.timed_out or r.exit_code != 0:
+            shutil.rmtree(target, ignore_errors=True)
+            probs = parse("generic", r.stdout + "\n" + r.stderr, tail_lines=tail_lines)
+            return {}, StepResult(
+                "deps", "fail", True, r.duration_s, r.exit_code, "rebuild from lockfile", tuple(probs)
+            )
+        (target / ".ok").write_text("")
+    if link is not None and spec.link:
+        _remove(link)
+        link.symlink_to(target / spec.link)
+    return {
+        "VERIFY_DEPS": str(target),
+        **{k: v.replace("{deps}", str(target)) for k, v in spec.env.items()},
+    }, None
+
+
+def _remove(p: Path) -> None:
+    if p.is_symlink() or p.is_file():
+        p.unlink()
+    elif p.is_dir():
+        shutil.rmtree(p)
 
 
 def _go_relative(probs: list[Problem], worktree: Path) -> list[Problem]:
@@ -218,7 +322,7 @@ def _go_relative(probs: list[Problem], worktree: Path) -> list[Problem]:
     if not m:
         return probs
     prefix = m.group(1) + "/"
-    return [Problem(p.at[len(prefix):], p.msg) if p.at and p.at.startswith(prefix) else p for p in probs]
+    return [Problem(p.at[len(prefix) :], p.msg) if p.at and p.at.startswith(prefix) else p for p in probs]
 
 
 def _write_log(path: Path, cmd: str, r: ExecResult) -> None:

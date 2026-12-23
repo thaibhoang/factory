@@ -13,11 +13,17 @@ skip_markers:
   - ':(skip|pending|focus)\b'
 assert_patterns: ['\bexpect\b', '\bis_expected\b', '\.should\b', '\bassert\w*\b']
 suppress_patterns: ['#\s*rubocop:\s*(disable|todo)\b', '#\s*standard:\s*disable\b']
-config_globs: ['.rubocop.yml', '.rubocop_todo.yml', '.rspec', 'spec/spec_helper.rb', 'spec/rails_helper.rb',
+lockfiles: [Gemfile.lock]
+deps:
+  lockfiles: [Gemfile.lock]
+  requires: [Gemfile]
+  install: 'BUNDLE_PATH="$VERIFY_DEPS/bundle" BUNDLE_APP_CONFIG="$VERIFY_DEPS/cfg" BUNDLE_FROZEN=true bundle install'
+  env: {BUNDLE_PATH: '{deps}/bundle', BUNDLE_APP_CONFIG: '{deps}/cfg', BUNDLE_FROZEN: 'true'}
+config_globs: ['.rubocop.yml', '.bundle/**', '.rubocop_todo.yml', '.rspec', 'spec/spec_helper.rb', 'spec/rails_helper.rb',
                'test/test_helper.rb']
 steps:
-  - {name: lint, cmd: 'bundle exec rubocop --format emacs {files}', scope: changed, files: ['*.rb'],
+  - {name: lint, cmd: 'bundle exec rubocop --cache false --format emacs {files}', scope: changed, files: ['*.rb'],
      timeout_s: 300, parser: rubocop}
   - {name: zeitwerk, cmd: 'ruby bin/rails zeitwerk:check', when: 'test -f bin/rails', timeout_s: 300}
   - {name: test, kind: test, cmd: 'bundle exec rspec {tests}', collect: 'bundle exec rspec --dry-run {tests}',
-     scope: changed, timeout_s: 900, parser: rspec}
+     scope: changed, timeout_s: 900, parser: rspec, evidence: '\b([1-9]\d*) examples?, 0 failures'}

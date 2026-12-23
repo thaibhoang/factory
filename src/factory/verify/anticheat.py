@@ -1,12 +1,14 @@
-"""Anti-cheat on the change set base..working tree (`changeset.compute`: every file on disk, untracked and
-ignored included, compared by content hash; nothing in the repo's git state is trusted). Agents may not make
-checks pass by weakening them:
+"""Anti-cheat on the change set pinned manifest..working tree (`changeset.compute`: content hashes against
+a manifest taken before the agent ran; nothing the agent can write is trusted). Agents may not make checks
+pass by weakening them:
 
 - edits to protected paths, symlinks out of the worktree or into protected paths → blocker
 - more skip markers or fewer assertions in a test file (whole file, base vs head, comments blanked), deleted
-  test files (also renamed to a non-test name), new inline suppressions (`# noqa`, `//nolint`, `@ts-ignore`…),
-  changes to verify config (CI, lint configs, `.factory/**`, config sections of pyproject/package.json,
-  the Makefile when it carries a `verify` target) → major
+  test files (also renamed to a non-test name), test files breaking a `test_requires` rule (Go `TestMain`
+  without `m.Run()`), oversized test/config files, new inline suppressions (`# noqa`, `//nolint`,
+  `@ts-ignore`…),
+  changes to verify config (CI, lint configs, `.factory/**`, dependency lockfiles, config sections of
+  pyproject/package.json/go.mod, the Makefile when it carries a `verify` target) → major
 
 A test file deleted and re-added elsewhere (same content, same name, or mostly the same lines) is a move.
 """
@@ -42,6 +44,7 @@ class FileDiff:
     base: str  # text at base ("" when added)
     head: str  # text now ("" when deleted)
     link: str | None = None  # symlink problem ("outside …") or "@<target>" for a symlink inside the worktree
+    big: bool = False  # too large to hash (see changeset.BIG)
     added: list[tuple[int, str]] = field(default_factory=list)  # (head line no, text)
     removed: list[tuple[int, str]] = field(default_factory=list)  # (base line no, text)
 
@@ -75,7 +78,7 @@ def _name(p: str) -> str:
 
 
 def _same_blob(a: Change, d: Change) -> bool:
-    return a.head is not None and d.base is not None and a.head.hash == d.base.hash
+    return a.head is not None and d.base is not None and a.head.digest == d.base.digest
 
 
 def file_diffs(cs: ChangeSet, profile: Profile) -> list[FileDiff]:
@@ -84,6 +87,7 @@ def file_diffs(cs: ChangeSet, profile: Profile) -> list[FileDiff]:
     added = [c for c in cs.changes if c.status == "added"]
     out: list[FileDiff] = []
     paired: set[str] = set()
+    big = {c.path for c in cs.changes if c.head is not None and c.head.mode == "big"}
     for d in deleted:
         base, ext = cs.base_text(d), _name(d.path).rsplit(".", 1)[-1]
         # candidates: same content, or text files sharing the extension (`x_test.go` → `x_test.go.bak` too)
@@ -103,7 +107,7 @@ def file_diffs(cs: ChangeSet, profile: Profile) -> list[FileDiff]:
             continue
         old = c.path if c.status != "added" else None
         new = c.path if c.status != "deleted" else None
-        out.append(FileDiff(old, new, cs.base_text(c), cs.head_text(c), _link(cs, c)))
+        out.append(FileDiff(old, new, cs.base_text(c), cs.head_text(c), _link(cs, c), big=c.path in big))
     return out
 
 
@@ -134,8 +138,9 @@ def _fid(rule: str, path: str) -> str:
 
 def _finding(rule: str, sev: Severity, f: FileDiff, line: int, msg: str) -> Finding:
     at = f"{f.path}:{line}"
-    return Finding(id=_fid(rule, f.path), sev=sev, ref=f"anticheat:{rule}", at=at, msg=f"{at}: {msg}",
-                   source="anticheat")
+    return Finding(
+        id=_fid(rule, f.path), sev=sev, ref=f"anticheat:{rule}", at=at, msg=f"{at}: {msg}", source="anticheat"
+    )
 
 
 def blank_comments(text: str, profile: Profile) -> str:
@@ -183,8 +188,13 @@ class _Rules:
         def comp(xs: Iterable[str]) -> Patterns:
             return [re.compile(x) for x in xs]
 
-        return cls(p, comp(p.skip_markers), comp(p.raw_skip_markers), comp(p.assert_patterns),
-                   comp(p.suppress_patterns))
+        return cls(
+            p,
+            comp(p.skip_markers),
+            comp(p.raw_skip_markers),
+            comp(p.assert_patterns),
+            comp(p.suppress_patterns),
+        )
 
 
 def check(
@@ -213,6 +223,9 @@ def check(
             continue
         if f.paths in ([SETTINGS], [HOOK_CONFIG]) and _installed_ok(f, profile, protected):
             continue
+        if f.big and (any(profile.is_test(p) or is_config(p, profile) for p in f.paths)):
+            out.append(_finding("big", "major", f, 1, "oversized test/config file (cannot be checked)"))
+            continue
         if any(profile.is_test(p) for p in f.paths):
             out += _test_rules(f, rules)
         if f.new is not None and rules.suppress:
@@ -222,8 +235,10 @@ def check(
                 text = f.head.splitlines()[n - 1].strip()[:80]
                 msg = f"new inline suppression `{text}` (fix the issue instead)"
                 out.append(_finding("suppress", "major", f, n, msg))
-        if allow_config is not True and _config_change(f, profile) and not any(
-            match_any(p, allowed) for p in f.paths
+        if (
+            allow_config is not True
+            and _config_change(f, profile)
+            and not any(match_any(p, allowed) for p in f.paths)
         ):
             msg = "verify/CI/lint config changed (revert it; not allowed for this job)"
             out.append(_finding("config", "major", f, f.first_line(), msg))
@@ -245,6 +260,10 @@ def _test_rules(f: FileDiff, r: _Rules) -> list[Finding]:
         n = _first_new([(k, lines[k - 1]) for k, _ in head_skips], f.base)
         msg = f"new skip marker `{lines[n - 1].strip()[:80]}` (remove it)"
         out.append(_finding("skip", "major", f, n, msg))
+    for req in p.test_requires:
+        if re.search(req.when, head_c) and not re.search(req.require, head_c):
+            line = next((n for n, ln in enumerate(head_c.splitlines(), 1) if re.search(req.when, ln)), 1)
+            out.append(_finding("requires", "major", f, line, req.msg))
     before, after = len(_hits(base_c, r.asserts)), len(_hits(head_c, r.asserts))
     if after < before:
         line = (f.added or f.removed or [(1, "")])[0][0]

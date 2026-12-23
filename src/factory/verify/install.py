@@ -11,8 +11,14 @@ from typing import Any
 
 from factory.verify.profile import Profile
 
-# Source checkout layout: <repo>/src/factory/verify/install.py → <repo>/hooks/claude/
-HOOKS_DIR = Path(__file__).resolve().parents[3] / "hooks" / "claude"
+
+def _hooks_dir() -> Path:
+    """Installed wheel: factory/hooks/claude (package data); source checkout: <repo>/hooks/claude."""
+    packaged = Path(__file__).resolve().parents[1] / "hooks" / "claude"
+    return packaged if packaged.is_dir() else Path(__file__).resolve().parents[3] / "hooks" / "claude"
+
+
+HOOKS_DIR = _hooks_dir()
 PYTHON = "python3"
 SETTINGS = ".claude/settings.json"
 HOOK_CONFIG = ".claude/factory-hooks.json"

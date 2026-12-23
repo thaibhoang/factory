@@ -40,9 +40,9 @@ def gate(repo: Repo, profile: Profile, tmp_path: Path, protected: list[str] | No
     proc = SubprocessProc()
     return verify_worktree(
         sandbox=LocalSandbox(proc),
-        proc=proc,
         worktree=repo.root,
-        base_sha=repo.sha(),
+        base=repo.manifest(),
+        store=repo.store,
         profile=profile,
         vcfg=VerifyConfig(),
         log_dir=tmp_path / "logs",
@@ -104,15 +104,14 @@ def test_symlinks_out_of_the_worktree_or_into_protected_paths(repo: Repo, target
 
 # F1.2: committing on the base branch (pipeline version: test_plugin.py)
 def test_committed_changes_stay_in_the_change_set(repo: Repo, tmp_path: Path) -> None:
-    py_repo(repo)
-    pinned = repo.sha()
+    py_repo(repo).pin()
     repo.write("calc.py", "def add(a, b):\n    return a - b\n").commit("wip")  # agent commits on main
     proc = SubprocessProc()
     g = verify_worktree(
         sandbox=LocalSandbox(proc),
-        proc=proc,
         worktree=repo.root,
-        base_sha=pinned,
+        base=repo.manifest(),
+        store=repo.store,
         profile=PY,
         vcfg=VerifyConfig(),
         log_dir=None,

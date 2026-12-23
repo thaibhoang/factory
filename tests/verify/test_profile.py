@@ -58,10 +58,16 @@ def test_render_quotes_and_skips_empty_changed_scope(tmp_path: Path) -> None:
         (tmp_path / f).write_text("")
     test = next(s for s in go.steps if s.name == "test")
     changed = ["calc/a.go", "calc/a_test.go", "main.go", "gone.go", "README.md"]
-    assert render(test, tmp_path, go, changed, "abc", race=True) == "go test -count=1 -race . ./calc"
+    assert render(test, tmp_path, go, changed, "abc", race=True) == "go test -count=1 -v -race . ./calc"
     assert render(test, tmp_path, go, ["README.md"], "abc", race=False) is None
     lint = next(s for s in go.steps if s.name == "lint")
-    assert render(lint, tmp_path, go, [], "a b;rm", race=False) == "golangci-lint run --new-from-rev='a b;rm'"
+    assert render(lint, tmp_path, go, [], "s", race=False) is None  # no patch: nothing to lint against
+    patch = tmp_path / "a b;rm.patch"
+    assert render(lint, tmp_path, go, [], "s", race=False, patch=patch) == (
+        f"golangci-lint run --new-from-patch='{patch}'"
+    )
+    base = Step(name="c", cmd="make verify-changed BASE={base}")
+    assert render(base, tmp_path, go, [], "a b;rm", race=False) == "make verify-changed BASE='a b;rm'"
     files = Step(name="x", cmd="fmt {files}", scope="changed")
     assert render(files, tmp_path, go, ["we ird.go"], "s", race=False) == "fmt './we ird.go'"
 

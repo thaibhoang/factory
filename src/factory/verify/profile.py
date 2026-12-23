@@ -34,7 +34,9 @@ class Step(BaseModel):
     of `{files}`, `{base}` base sha, `{race}` `-race` when enabled. With `scope: changed`, an empty
     placeholder list skips the step. `when`: shell condition; a non-zero exit skips the step (warned).
     `kind: test` steps run the tests; for collect-only roles (qa) they run `collect` instead (compile/collect
-    the tests without running them) or are skipped when it is unset."""
+    the tests without running them) or are skipped when it is unset. `evidence`: regex that must match the
+    output of a test run that had input (a group, if any, must be a count > 0): exit 0 alone is not a pass.
+    `{patch}`: path of a unified diff of the change set (built by the factory, not by git)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -49,6 +51,33 @@ class Step(BaseModel):
     ok_codes: tuple[int, ...] = (0,)
     kind: Literal["check", "test"] = "check"
     collect: str | None = None
+    evidence: str | None = None
+
+
+class Deps(BaseModel):
+    """How the factory rebuilds dependencies from lockfiles into a factory-owned dir (`$VERIFY_DEPS`, keyed by
+    the lockfile contents) instead of using the worktree's. `install` runs once per key (network allowed);
+    `link`: worktree path replaced by a symlink to `$VERIFY_DEPS/<link>` before the checks; `env`: added to
+    every check when installed (`{deps}` = the dir). No lockfile but a `requires` file → the check fails."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lockfiles: tuple[str, ...]
+    install: str
+    requires: tuple[str, ...] = ()
+    link: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)
+    timeout_s: float = 1800
+
+
+class TestRequire(BaseModel):
+    """A changed test file containing `when` must also contain `require` (comments blanked)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    when: str
+    require: str
+    msg: str
 
 
 class SectionRule(BaseModel):
@@ -82,6 +111,10 @@ class Profile(BaseModel):
     block_comments: tuple[tuple[str, str], ...] = ()
     config_globs: tuple[str, ...] = Field(default=())  # stack's verify/lint config, on top of COMMON
     config_sections: tuple[SectionRule, ...] = ()
+    lockfiles: tuple[str, ...] = ()  # dependency pins: changes are config (major unless allowed)
+    test_requires: tuple[TestRequire, ...] = ()
+    env: dict[str, str] = Field(default_factory=dict)  # every check; `{cache}` = factory cache dir
+    deps: Deps | None = None
 
     def is_test(self, path: str) -> bool:
         return match_any(path, self.test_globs)
@@ -182,6 +215,7 @@ def render(
     base_sha: str,
     race: bool,
     collect: bool = False,
+    patch: Path | None = None,
 ) -> str | None:
     """The step's shell command, or None when a `scope: changed` step has nothing to run on (or a test step
     has no `collect` command in collect mode)."""
@@ -196,6 +230,10 @@ def render(
         values["packages"] = sorted({"./" + str(Path(f).parent) if "/" in f else "." for f in files})
     if "{tests}" in template:
         values["tests"] = related_tests(worktree, profile, changed)
+    if "{patch}" in template:
+        if patch is None:
+            return None
+        template = template.replace("{patch}", shlex.quote(str(patch)))
     cmd = template.replace("{base}", shlex.quote(base_sha)).replace("{race}", "-race" if race else "")
     for key, vals in values.items():
         token = "{" + key + "}"
@@ -208,7 +246,20 @@ def render(
 
 
 def is_config(path: str, profile: Profile) -> bool:
-    return match_any(path, COMMON_CONFIG_GLOBS) or match_any(path, profile.config_globs)
+    return (
+        match_any(path, COMMON_CONFIG_GLOBS)
+        or match_any(path, profile.config_globs)
+        or match_any(path, profile.lockfiles)
+    )
 
 
-__all__ = ["Profile", "SectionRule", "Step", "detect_profile", "is_config", "load_profile", "repo_contract"]
+__all__ = [
+    "Deps",
+    "Profile",
+    "SectionRule",
+    "Step",
+    "detect_profile",
+    "is_config",
+    "load_profile",
+    "repo_contract",
+]

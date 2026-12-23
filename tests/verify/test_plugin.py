@@ -16,7 +16,7 @@ from factory.models import AgentRequest, AgentResult, ExecResult, ExecSpec, RunP
 from factory.orchestrator import Orchestrator
 from factory.runners.fake import FakeRunner, FakeTurn
 from factory.system import SubprocessProc
-from factory.verify import BASE_LABEL, VerifyConfig, make_after_agent, make_plan_run
+from factory.verify import BASE_LABEL, PIN_LABEL, VerifyConfig, make_after_agent, make_plan_run
 from factory.verify.digest import Problem
 from factory.verify.runner import StepResult, VerifyReport
 from factory.worker import work
@@ -53,14 +53,14 @@ class ScriptedSandbox:
         cmd = spec.shell or ""
         self.cmds.append(cmd)
         hit = next((r for k, r in self.fail.items() if cmd.startswith(k)), None)
-        return hit or ExecResult(cmd=[cmd], exit_code=0)
+        ok = "=== RUN   TestAdd\n--- PASS: TestAdd (0.00s)\n" if cmd.startswith("go test") else ""
+        return hit or ExecResult(cmd=[cmd], exit_code=0, stdout=ok)
 
 
 Setup = tuple[Orchestrator, ScriptedSandbox, Path, FactoryConfig]
 
 
-@pytest.fixture
-def setup(tmp_path: Path) -> Iterator[Setup]:
+def make_setup(tmp_path: Path) -> Iterator[Setup]:
     cfg = make_config(tmp_path, plugins=["factory.verify"])
     repo = cfg.project("demo").repo_path
     sh(repo, "git", "init", "-q", "-b", "main")
@@ -162,9 +162,9 @@ def test_passing_checks_route_to_gate_code(setup: Setup) -> None:
     (vf,) = o.s.store.events.list(kind=ev.VERIFY_FINISHED)
     assert vf.data["passed"] is True
     assert [s["name"] for s in vf.data["steps"]] == ["build", "vet", "lint", "test"]
-    assert Path(vf.data["logs"]).parent == cfg.state_dir / "verify"
+    assert Path(vf.data["logs"]).parent == cfg.state_dir / "verify" / "runs"
     assert sandbox.cmds[:2] == ["go build ./...", "go vet ./..."]
-    assert "go test -count=1  ./calc" in sandbox.cmds
+    assert "go test -count=1 -v  ./calc" in sandbox.cmds
 
 
 def test_qa_failed_reaches_dev_and_qa_tests_are_only_compiled(setup: Setup) -> None:
@@ -186,7 +186,11 @@ def test_qa_failed_reaches_dev_and_qa_tests_are_only_compiled(setup: Setup) -> N
     sandbox.fail["go test -count=1 -run"] = ExecResult(
         cmd=[], exit_code=1, stderr="calc/accept_test.go:6:5: x\n"
     )
-    runner(o).add("qa", turn(ho(T1, "qa", "dev", "qa_failed"), lambda wt: None), subject=T1)
+
+    def edit_acceptance(wt: Path) -> None:
+        (wt / "calc/accept_test.go").write_text((wt / "calc/accept_test.go").read_text() + "\n// more\n")
+
+    runner(o).add("qa", turn(ho(T1, "qa", "dev", "qa_failed"), edit_acceptance), subject=T1)
     o.s.queue.enqueue(stage_job(T1, "qa", attempt_key="2"))
     work(o, once=True)
     assert routes(o)[-1] == "qa"  # QA's own tests do not compile: back to QA
@@ -217,7 +221,7 @@ def test_unpinned_base_fails_closed_and_pin_errors_deny(tmp_path: Path) -> None:
     assert make_plan_run(VerifyConfig())(gate_plan, ctx) is gate_plan
     gate_ctx = StageCtx(**{**ctx.__dict__, "plan": gate_plan})
     assert make_after_agent(VerifyConfig())(gate_ctx, AgentResult(status="ok"), None) is None
-    pinned = plan.model_copy(update={"labels": {BASE_LABEL: "abc"}})
+    pinned = plan.model_copy(update={"labels": {PIN_LABEL: "abc"}})
     assert make_plan_run(VerifyConfig())(pinned, ctx) is pinned  # a fix-up run keeps its pin
     no_stack = project.model_copy(update={"stack": ""})
     out = make_after_agent(VerifyConfig())(

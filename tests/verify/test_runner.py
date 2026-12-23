@@ -31,9 +31,9 @@ def gate(repo: Repo, profile: Profile, tmp_path: Path, **kw: Any) -> GateRun:
     proc = SubprocessProc()
     return verify_worktree(
         sandbox=LocalSandbox(proc),
-        proc=proc,
         worktree=repo.root,
-        base_sha=repo.sha(),
+        base=repo.manifest(),
+        store=repo.store,
         profile=profile,
         vcfg=VerifyConfig(),
         log_dir=tmp_path / "logs",
@@ -111,7 +111,7 @@ def test_cli_run_prints_digest_and_exit_code(
 ) -> None:
     monkeypatch.setenv("PATH", ENV["PATH"])
     py_repo(repo).write("calc.py", "def add(a, b):\n    return a - b\n")
-    args = ["run", str(repo.root), "--base", "main", "--logs", str(tmp_path / "logs")]
+    args = ["run", str(repo.root), "--base", "main", "--state", str(tmp_path / "state")]
     r = CliRunner().invoke(cli, args)
     assert r.exit_code == 1 and "test_calc.py:5" in r.output
     repo.write("calc.py", "def add(a, b):\n    return a + b\n")
@@ -129,7 +129,8 @@ class ScriptedSandbox:
     def exec(self, spec: ExecSpec) -> ExecResult:
         self.specs.append(spec)
         key = next((k for k in self.results if (spec.shell or "").startswith(k)), None)
-        return self.results[key] if key else ExecResult(cmd=[spec.shell or ""], exit_code=0)
+        ok = "--- PASS: TestX (0.00s)\n" if (spec.shell or "").startswith("go test") else ""
+        return self.results[key] if key else ExecResult(cmd=[spec.shell or ""], exit_code=0, stdout=ok)
 
 
 def test_when_skip_timeout_network_and_repo_contract(tmp_path: Path) -> None:
