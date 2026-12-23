@@ -214,7 +214,7 @@ def test_R6_replan_after_blocked_task_runs_dev_on_feature(tmp_path: Path) -> Non
 def test_max_visits_caps_ping_pong_without_repeated_ids(tmp_path: Path) -> None:
     o = _orch(tmp_path)
     r = _r(o)
-    for i in range(5):  # gate invents a new finding id every round; dev never claims anything
+    for i in range(6):  # gate invents a new finding id every round; dev never claims anything
         r.add(
             "gate_code",
             ho(T1, "gate_code", "dev", "changes_requested", findings=[{"sev": "major", "msg": f"issue {i}"}]),
@@ -222,13 +222,14 @@ def test_max_visits_caps_ping_pong_without_repeated_ids(tmp_path: Path) -> None:
         )
         r.add("dev", ho(T1, "dev", "gate_code", "ready_for_review", verify=V), subject=T1)
     nexts = []
-    for _ in range(5):
+    for _ in range(6):
         nexts.append(o.run_stage(stage_job(T1, "gate_code")).next_role)
         if nexts[-1] == "human":
             break
         o.run_stage(stage_job(T1, "dev"))
-    assert nexts == ["dev", "dev", "dev", "dev", "human"]
-    assert [c.role for c in r.calls].count("gate_code") == 4  # the 5th gate run never started
+    # dev's first ready_for_review is a milestone (resets once); later laps re-reach it, which is no progress
+    assert nexts == ["dev", "dev", "dev", "dev", "dev", "human"]
+    assert [c.role for c in r.calls].count("gate_code") == 5  # the 6th gate run never started
     reason = o.s.store.events.list(kind="escalated")[-1].data["reason"]
     assert "max_visits_without_progress 4" in reason
 

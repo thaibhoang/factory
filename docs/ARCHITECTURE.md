@@ -202,12 +202,18 @@ NullContext replay = ctxkit's, plus: a gate re-listing a not-closed id adds a ro
 the worst severity; a new finding never reuses an existing id; an approval closes the open findings its own
 role opened (`opened_by`).
 
-Loop cap (orchestrator, any context, one rule for every cycle): `max_visits_without_progress` (default 4). Count
-the `route.decided` stages of the role on the subject since the subject's last **progress**. Progress is a
-`handoff.accepted` with status `approved|done|spec_ready|plan_ready`, on the subject or (for a feature) on one
-of its tasks. An `escalated` event on the subject also resets the count, so a human resume gets a fresh
-budget. When the count is ≥ the cap, the stage escalates **before** running. Hub roles do not trip it, e.g. the
-pm join after qa `done`.
+Loop cap (orchestrator, any context, one rule for every cycle; `factory/progress.py`):
+`max_visits_without_progress` (default 4). Each subject has a monotonic high-water mark `(milestone,
+done_tasks)`. Task milestones: dev `ready_for_review` < gate_code `approved` < qa `done`. Feature milestones:
+spec approved (gate_spec `approved` / ba `spec_ready`) < tech `plan_ready` < plan approved (gate_plan `approved`
+/ pm `ready_for_dev`) < the same three code milestones when a feature is built without tasks. `done_tasks` is the
+number of distinct tasks of the feature that reached qa `done`. **Progress** means the mark strictly rises.
+Re-reaching a milestone is not progress: a gate approving again inside a qa_failed lap does not count.
+A role's `route.decided` stages on the subject are counted since the last progress; the stage that made the
+progress does not count. An `escalated` event on the subject also resets the count (a human resume gets a fresh
+budget), but it does not reset the mark. When the count is ≥ the cap, the stage escalates (`cause: max_visits`)
+**before** running. After a verify escalation, resume at the author role: only a passing run of that role closes
+its verify findings.
 
 Every `escalated` event has `data.cause` ∈ `needs_human | max_visits | rounds | denied | overflow |
 no_handoff | after_agent | submit`, plus a free-text `reason`. `feature.done` (data `tasks`) is emitted on the

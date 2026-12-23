@@ -33,6 +33,7 @@ from factory.models import (
     feature_of,
 )
 from factory.ports import HandoffError, StreamAction, StreamCallback
+from factory.progress import visits_without_progress
 from factory.routing import NEEDS_HUMAN
 from factory.services import Services
 
@@ -40,8 +41,6 @@ log = logging.getLogger(__name__)
 
 FIXUP_MAX_TURNS = 5
 NO_RETRY_STATUSES = frozenset({"killed", "timeout", "budget"})  # no handoff can come out of these
-# a handoff with one of these statuses moves its subject forward (resets the no-progress loop cap)
-PROGRESS_STATUSES = frozenset({"approved", "done", "spec_ready", "plan_ready"})
 ESCALATION_CAUSES = frozenset(
     {"needs_human", "max_visits", "rounds", "denied", "overflow", "no_handoff", "after_agent", "submit"}
 )
@@ -237,17 +236,9 @@ class Orchestrator:
         return StageResult(run_id=plan.run_id, handoff_id=handoff_id, next_role=HUMAN, status=status)
 
     def _visits_without_progress(self, project: str, subject: str, role: str) -> int:
-        """Stages of `role` on `subject` since the subject last moved forward: a progress handoff on it or on
-        one of its tasks (PROGRESS_STATUSES), or an escalation (a human resumes with a fresh budget)."""
         kinds = [ev.ROUTE_DECIDED, ev.HANDOFF_ACCEPTED, ev.ESCALATED]
-        n = 0
-        for e in self.s.store.events.subject_tree(project, subject, kinds):
-            progress = e.kind == ev.HANDOFF_ACCEPTED and e.data.get("status") in PROGRESS_STATUSES
-            if progress or (e.kind == ev.ESCALATED and e.subject == subject):
-                n = 0
-            elif e.kind == ev.ROUTE_DECIDED and e.subject == subject and e.role == role:
-                n += 1
-        return n
+        events = self.s.store.events.subject_tree(project, subject, kinds)
+        return visits_without_progress(events, subject, role)
 
     def _escalate(self, plan: RunPlan, job: Job, cause: str, reason: str, **data: Any) -> None:
         """`escalated` event; `cause` ∈ ESCALATION_CAUSES for metrics, `reason` for humans."""

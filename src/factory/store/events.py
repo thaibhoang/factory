@@ -39,8 +39,9 @@ class EventRepo:
         )
         params = [project, *kinds, subject]
         if subject.startswith("FEAT-"):
-            sql += " OR subject LIKE ?"
-            params.append("T-" + subject[len("FEAT-") :] + "-%")
+            sql += " OR subject LIKE ? ESCAPE '\\'"
+            num = subject[len("FEAT-") :].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params.append(f"T-{num}-%")
         return self._rows(sql + ") ORDER BY seq", tuple(params))
 
     def list(
