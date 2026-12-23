@@ -10,9 +10,12 @@ When a subject has protected test files, the test run is repeated in a **scoring
   forgery or a neutered runner makes it pass or vanish;
 - results are **structured and written outside the copy** (Go test binaries' framed `-test.v=test2json`
   lines, built in one exec and run in another; pytest `--junitxml` into the run dir).
-- test **support files** are the pinned ones: every path matching the profile's `proof_support` globs
-  (Go `*_test.go` helpers/TestMain, Python `conftest.py` and pytest config) is written with its bytes at the
-  pin, and deleted when it did not exist at the pin; agent-added or -changed support never runs. Python
+- Python test **support files** are the pinned ones: every path matching the profile's `proof_support`
+  globs (`conftest.py`, pytest config) is written with its bytes at the pin, and deleted when it did not
+  exist at the pin; agent-added or -changed support never runs. Go has no `proof_support`: the other
+  `_test.go` files of a protected package are the agent's current ones (an API change must be able to update
+  them); any file a static tamper rule flagged (TestMain/init in such a package, unsafe+reflect, linkname,
+  exits) is removed from the copy, and only the protected tests + canary run (`-test.run`). Python
   also drops `sitecustomize.py`/`usercustomize.py`/`*.pth`. A pinned helper that no longer fits the new
   code is an ordinary test failure (its output is in the digest).
 Go and Python only; other stacks report `evidence: unproven`.

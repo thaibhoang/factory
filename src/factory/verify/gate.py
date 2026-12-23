@@ -136,7 +136,7 @@ def verify_worktree(
         cache_root=cache_root,
         patch=write_patch(cs, patch_dir / "change.patch"),
         proof_files=proof,
-        proof_support=_support(cs, store, profile, proof),
+        proof_support=_support(cs, store, profile, proof, _flagged(ac)),
     )
     lines = [f"✗ anticheat [{f.sev}] {f.msg}" for f in ac]
     ran_tests = not collect_only and any(
@@ -165,11 +165,16 @@ def verify_worktree(
     return GateRun(outcome, report, ac, digest, globs, cs.head_manifest(), report.proven)
 
 
+def _flagged(ac: list[Finding]) -> set[str]:
+    return {f.at.rsplit(":", 1)[0] for f in ac if f.at and f.ref.startswith("anticheat:tamper")}
+
+
 def _support(
-    cs: ChangeSet, store: ObjectStore, profile: Profile, proof: dict[str, bytes]
+    cs: ChangeSet, store: ObjectStore, profile: Profile, proof: dict[str, bytes], flagged: set[str]
 ) -> dict[str, bytes | None]:
-    """Pinned bytes of the proof's support files (None: not at the pin → removed from the copy)."""
-    out: dict[str, bytes | None] = {}
+    """Pinned bytes of the proof's support files (None: not at the pin → removed from the copy). Files a
+    tamper rule flagged are removed from the copy too (the finding stays)."""
+    out: dict[str, bytes | None] = {p: None for p in flagged if p not in proof}
     for p in sorted(cs.base.files.keys() | cs.head.keys()):
         if p in proof or not match_any(p, profile.proof_support):
             continue

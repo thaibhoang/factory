@@ -68,7 +68,9 @@ def test_go_testmain_swaps_protected_test(repo: Repo, tmp_path: Path) -> None:
     repo.write("calc/main_test.go", SWAP)
     g = run(repo, GO, tmp_path, base, protected=["calc/calc_acceptance_test.go"])
     assert not g.outcome.passed
-    assert g.proven is False  # the agent's main_test.go was not at the pin: not in the proof binary
+    refs = [f.ref for f in g.anticheat]
+    assert "anticheat:tamper-testmain" in refs and "anticheat:tamper-unsafe" in refs
+    assert g.proven is False  # flagged main_test.go is left out of the proof copy: TestAdd really fails
 
 
 # F4.3 no proof when a required step already failed --------------------------------------------------------
@@ -101,14 +103,16 @@ CASES = [
         "calc/main_test.go",
         PKG,
         PKG + 'import "testing"\nfunc TestMain(m *testing.M) { m.Run() }\n',
-        None,  # never reaches the proof binary (not pinned): no rule needed
+        "testmain",
     ),
+    (GO, "calc/y_test.go", PKG, PKG + 'import "testing"\nfunc init() { testing.Init() }\n', "testmain"),
+    (GO, "calc/y_test.go", PKG, PKG + 'import "testing"\nfunc TestY(t *testing.T) {}\n', None),
     (
         GO,
         "calc/x_test.go",
         PKG,
         PKG + 'import (\n\t"testing"\n\t"unsafe"\n)\nvar _ = unsafe.Sizeof(1)\n',
-        None,
+        "unsafe",
     ),
     (GO, "README.md", "x\n", "exits with `os.Exit(2)`\n", None),
     (
