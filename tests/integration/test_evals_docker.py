@@ -61,6 +61,7 @@ def config(tmp_path: Path, image: str) -> Path:
         if os.geteuid() == 0
         else {"kind": "docker", "images": {"go": image}, "cpus": 1, "memory": "1g"},
         "queue": {"kind": "sqlite"},
+        "worker": {"kind": "durable"},  # the production worker: merge queue removes merged task worktrees
         "evals": {"max_steps": 30, "hidden_timeout_s": 300},  # golden_dir: the repo's golden/ by default
     }
     path = tmp_path / "factory.yaml"
@@ -77,7 +78,7 @@ def test_smoke_go_task_in_docker(tmp_path: Path, go_sh_image: str, solution: str
     res = subprocess.run([sys.executable, "-m", "factory.cli", *args], capture_output=True, text=True,
                          timeout=900, cwd=tmp_path)  # fmt: skip
     out = res.stdout
-    assert res.returncode == 0, out + res.stderr[-2000:]
+    assert res.returncode == (0 if passed else 1), out + res.stderr[-2000:]
     summary = json.loads(out.strip().splitlines()[-1])
     assert (summary["tasks"], summary["passed"]) == (1, passed), out
     assert out.startswith("PASS" if passed else "FAIL"), out

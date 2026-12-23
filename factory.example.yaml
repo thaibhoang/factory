@@ -24,6 +24,11 @@ context:
   kind: "null"
   pack_budget_tokens: 6000  # null context: token budget for the pack (est. chars/4)
 
+# Identity of the commits the factory makes (task/feature commits, merges); the server user needs no git config.
+git:
+  author_name: factory
+  author_email: factory@localhost
+
 # Worker loop provider. durable = the queue block's worker (sqlite queue, leases, worktrees, merge queue);
 # simple = core loop over the in-memory queue (tests, one-off runs).
 worker:

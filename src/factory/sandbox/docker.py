@@ -32,6 +32,7 @@ LABEL = "factory.sandbox"  # every sandbox container; `<LABEL>.owner` = host:pid
 DENY_MOUNTS: tuple[str, ...] = (
     "/run", "/var/run", "/var/lib/docker", "/proc", "/sys", "/dev", "/etc", "/boot", "/root"
 )  # fmt: skip
+PROFILE_STACKS = {"ts": "node", "rails": "ruby"}  # verify profiles whose image stack has another name
 STACK_MARKERS: tuple[tuple[str, str], ...] = (
     ("go.mod", "go"),
     ("Gemfile", "ruby"),
@@ -155,6 +156,7 @@ class DockerSandbox:
     def image_for(self, spec: ExecSpec) -> tuple[str, str | None]:
         """(image, stack). `spec.image` may be a stack name or an image reference."""
         stack = spec.image or detect_stack(spec.cwd) or self.cfg.default_stack
+        stack = PROFILE_STACKS.get(stack or "", stack)  # verify profile name → image stack
         if stack is None:
             raise SandboxError(f"no image: no stack given or detected in {spec.cwd}")
         if stack in self.cfg.images or stack in self.cfg.caches or ("/" not in stack and ":" not in stack):

@@ -30,7 +30,7 @@ from factory.models import AgentResult, Event, Finding, GateOutcome, Handoff, Pr
 from factory.plugins import Plugin
 from factory.ports import Proc, Sandbox
 from factory.services import Services
-from factory.system import LocalSandbox
+from factory.system import LocalSandbox, with_stack
 from factory.verify import changeset
 from factory.verify.changeset import ChangeSetError, Manifest
 from factory.verify.cli import cli
@@ -135,7 +135,7 @@ def make_after_agent(vcfg: VerifyConfig) -> AfterAgentHook:
             pristine = {p: d for p, d in pin.protected.items() if match_any(p, active)}
             done = handoff is not None and handoff.status == "done"
             g = verify_worktree(
-                sandbox=s.sandbox,
+                sandbox=with_stack(s.sandbox, ctx.project.stack),
                 worktree=ctx.worktree,
                 base=origin,
                 store=st.store,
@@ -232,7 +232,7 @@ def merge_verifier(
         try:
             manifest = changeset.pin_commit(proc, worktree, base, st.store, dangerous(profile))
             g = verify_worktree(
-                sandbox=sandbox,
+                sandbox=with_stack(sandbox, project.stack),
                 worktree=worktree,
                 base=manifest,
                 store=st.store,

@@ -51,6 +51,14 @@ class ContextConfig(_Strict):
         return "null" if v is None else v  # unquoted `kind: null` in YAML loads as None
 
 
+class GitConfig(_Strict):
+    """Identity of the commits the factory makes itself (task/feature commits, merges): passed as
+    `git -c user.name=… -c user.email=…` on those commands only; a fresh server user needs no git config."""
+
+    author_name: str = "factory"
+    author_email: str = "factory@localhost"
+
+
 class WorkerConfig(_Strict):
     kind: str = "simple"  # worker provider; the queue block registers a durable one
 
@@ -78,6 +86,7 @@ class FactoryConfig(_Strict):
     projects: dict[str, ProjectConfig] = Field(default_factory=dict)
     roles: dict[str, RoleConfig] = Field(default_factory=dict)
     worker: WorkerConfig = Field(default_factory=WorkerConfig)
+    git: GitConfig = Field(default_factory=GitConfig)
     # Loop cap: a role runs at most this many stages on one subject without progress (an approved/done/
     # spec_ready/plan_ready handoff on the subject or one of its tasks, or a human resume after escalation);
     # the next one escalates to a human instead of running. One rule for every cycle.

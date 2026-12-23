@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -81,3 +82,82 @@ def test_example_config_loads_as_shipped_with_every_block(tmp_path: Path) -> Non
     assert isinstance(s.queue, SqliteQueue) and isinstance(s.worker, DurableWorker)
     assert isinstance(s.sandbox, DockerSandbox)
     s.store.close()
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.seen: list[Any] = []
+
+    def exec(self, spec: Any) -> Any:
+        from factory.models import ExecResult
+
+        self.seen.append(spec)
+        return ExecResult(cmd=[], exit_code=0)
+
+
+def test_project_stack_picks_the_docker_image_over_marker_files(tmp_path: Path) -> None:
+    from factory.models import ExecSpec
+    from factory.sandbox.docker import DockerSandbox, SandboxConfig
+    from factory.system import StackSandbox, with_stack
+
+    (tmp_path / "go.mod").write_text("module x\n")  # tooling marker of another stack
+    sb = DockerSandbox(SubprocessProc(), SandboxConfig(kind="docker"))
+    argv = lambda spec: sb.command(spec, "n")[0]  # noqa: E731
+    plain = ExecSpec(argv=("true",), cwd=tmp_path)
+    assert "factory-go:latest" in argv(plain)  # detection is the fallback
+    for stack, img in (("python", "factory-python:latest"), ("ts", "factory-node:latest"),
+                       ("rails", "factory-ruby:latest")):  # fmt: skip
+        rec = Recorder()
+        StackSandbox(rec, stack).exec(plain)
+        assert rec.seen[0].image == stack and img in argv(rec.seen[0])
+    assert with_stack(LocalSandbox(SubprocessProc()), "go").__class__ is LocalSandbox
+    rec = Recorder()
+    StackSandbox(rec, "go").exec(plain.model_copy(update={"image": "python"}))
+    assert rec.seen[0].image == "python"  # an explicit image wins
+
+
+def test_verify_runs_checks_in_the_project_stack(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    from factory.models import ExecResult, ExecSpec, ProjectRef
+    from factory.verify import merge_verifier
+
+    if shutil.which("go") is None:
+        pytest.skip("needs go")
+    repo = tmp_path / "r"
+    repo.mkdir()
+    (repo / "go.mod").write_text("module x\n\ngo 1.21\n")
+    (repo / "x.go").write_text("package x\n")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@x"]
+    for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "b"]):
+        subprocess.run([*git, *cmd], cwd=repo, check=True, capture_output=True)
+    base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout
+    base = base.strip()
+    proc = SubprocessProc()
+    images: list[str | None] = []
+
+    class Rec:  # an isolating sandbox (not LocalSandbox) that runs locally
+        def exec(self, spec: ExecSpec) -> ExecResult:
+            images.append(spec.image)
+            return LocalSandbox(proc).exec(spec)
+
+    cfg = make_config(tmp_path, plugins=["factory.verify"])
+    verify = merge_verifier(cfg, Rec(), proc)
+    verify(ProjectRef(name="demo", repo_path=repo, stack="go"), repo, base)
+    assert images and set(images) == {"go"}, images
+
+
+def test_doctor_checks_the_factory_git_identity(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from factory.cli import app
+
+    cfg = tmp_path / "factory.yaml"
+    cfg.write_text(f"state_dir: {tmp_path / 'state'}\nprojects: {{}}\nrunner: {{kind: fake}}\n"
+                   "git: {author_name: bot, author_email: bot@example.com}\n")  # fmt: skip
+    res = CliRunner().invoke(app, ["--config", str(cfg), "doctor"])
+    assert "[ok] git identity: bot <bot@example.com>" in res.output, res.output
+    cfg.write_text(cfg.read_text().replace("bot@example.com", "nobody"))
+    res = CliRunner().invoke(app, ["--config", str(cfg), "doctor"])
+    assert "[FAIL] git identity" in res.output and res.exit_code == 1, res.output

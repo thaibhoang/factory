@@ -22,7 +22,7 @@ from factory.config import FactoryConfig
 from factory.models import ExecSpec, ProjectRef, feature_of
 from factory.ports import Git, Proc, Sandbox
 from factory.queue.worktrees import WorktreeManager, branch_of, commit_message
-from factory.system import GitError
+from factory.system import GitError, with_stack
 
 log = logging.getLogger(__name__)
 
@@ -106,8 +106,9 @@ class MergeQueue:
             if not holds():
                 return MergeOutcome(False, reason="fenced", detail="lease lost before the merge")
             msg = f"Merge {task} into {feature}"
+            ident: tuple[str, ...] = getattr(self.git, "identity_args", ())  # factory commit identity
             r = self.proc.run(  # merge_no_ff without the commit (the Git port always commits)
-                ["git", "merge", "--no-ff", "--no-commit", "-m", msg, branch_of(task)],
+                ["git", *ident, "merge", "--no-ff", "--no-commit", "-m", msg, branch_of(task)],
                 cwd=feat_wt,
                 timeout_s=120,
             )
@@ -126,7 +127,7 @@ class MergeQueue:
                 if not holds():
                     self._abort(feat_wt)
                     return MergeOutcome(False, reason="fenced", detail="lease lost during verify")
-                c = self.proc.run(["git", "commit", "-q", "--no-edit"], cwd=feat_wt, timeout_s=120)
+                c = self.proc.run(["git", *ident, "commit", "-q", "--no-edit"], cwd=feat_wt, timeout_s=120)
                 if c.exit_code != 0:
                     raise GitError(f"git commit (merge {task}): {c.stderr.strip()[:500]}")
             except BaseException:
@@ -168,7 +169,8 @@ class MergeQueue:
             return self.verifier(project, wt, base)
         if not self.fallback_verify or not (wt / "Makefile").is_file():
             return True, "verify skipped (no verify plugin, no Makefile)"
-        r = self.sandbox.exec(ExecSpec(argv=tuple(self.fallback_verify), cwd=wt, timeout_s=VERIFY_TIMEOUT_S))
+        spec = ExecSpec(argv=tuple(self.fallback_verify), cwd=wt, timeout_s=VERIFY_TIMEOUT_S)
+        r = with_stack(self.sandbox, project.stack).exec(spec)
         tail = (r.stdout + r.stderr).strip().splitlines()[-30:]
         return r.exit_code == 0 and not r.timed_out, "\n".join(tail)
 

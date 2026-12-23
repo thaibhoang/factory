@@ -24,7 +24,8 @@ Optional: ctxkit for context packs (`uv pip install -e /path/to/ctxkit`, then `c
 ```bash
 uv run factory init        # writes ./factory.yaml from factory.example.yaml, creates ./state
 $EDITOR factory.yaml       # projects, roles, plugins, block sections
-uv run factory doctor      # config, claude, git, state dir (prints no secrets)
+uv run factory doctor      # config, claude, git + commit identity, state dir (prints no secrets)
+uv run factory sandbox build-images && uv run factory sandbox doctor   # sandbox: docker (the default)
 ```
 
 Config path: `--config FILE`, else `$FACTORY_CONFIG`, else `./factory.yaml`. The example ships the production
@@ -44,6 +45,7 @@ Each block's section and its defaults are documented in `factory.example.yaml`. 
 uv run factory queue status                     # pause flag, job counts
 uv run factory run-stage --project demo --role ba --subject FEAT-001   # one stage, synchronous (debug)
 uv run factory worker                           # lease/run loop (--once: one job)
+uv run factory evals run --suite smoke --variant base --fake   # pre-flight check, no tokens (exit 1 = a failure)
 ```
 
 A feature starts as a `ba` stage job; the worker takes it from there. On a server run the worker under

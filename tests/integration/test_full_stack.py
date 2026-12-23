@@ -71,8 +71,6 @@ def sh(cwd: Path, *argv: str) -> str:
 def go_repo(repo: Path) -> None:
     repo.mkdir(parents=True)
     sh(repo, "git", "init", "-q", "-b", "main")
-    sh(repo, "git", "config", "user.email", "t@example.com")
-    sh(repo, "git", "config", "user.name", "t")
     (repo / "go.mod").write_text("module example.com/fx\n\ngo 1.21\n")
     (repo / "calc").mkdir()
     (repo / "calc/calc.go").write_text("package calc\n\nfunc Add(a, b int) int { return a + b }\n")
@@ -80,7 +78,7 @@ def go_repo(repo: Path) -> None:
     (repo / ".factory").mkdir()
     (repo / ".factory/protected.yaml").write_text("[calc/calc_test.go]\n")
     sh(repo, "git", "add", "-A")
-    sh(repo, "git", "commit", "-qm", "base")
+    sh(repo, "git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "base")
 
 
 def full_config(tmp_path: Path) -> Path:
@@ -105,11 +103,23 @@ def full_config(tmp_path: Path) -> Path:
     return path
 
 
+@pytest.fixture(autouse=True)
+def no_git_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fresh server user: no global/system git config, so no identity. Factory commits bring their own."""
+    empty = tmp_path / "empty.gitconfig"
+    empty.write_text("")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"):
+        monkeypatch.delenv(k, raising=False)
+
+
 def services(tmp_path: Path) -> tuple[FactoryConfig, Services]:
     go_repo(tmp_path / "repo")
     cfg = load_config(full_config(tmp_path))
     proc = SubprocessProc()
-    s = make_services(tmp_path, cfg, proc=proc, git=GitCli(proc))
+    git = GitCli(proc, identity=(cfg.git.author_name, cfg.git.author_email))  # as build_services makes it
+    s = make_services(tmp_path, cfg, proc=proc, git=git)
     assert isinstance(s.queue, SqliteQueue) and isinstance(s.worker, DurableWorker)
     assert isinstance(s.runner, FakeRunner)
     return cfg, s
@@ -212,6 +222,8 @@ def test_feature_through_every_block(tmp_path: Path) -> None:
     assert {"sub.go", "sub_test.go", "mul.go"} <= {p.name for p in (feat / "calc").iterdir()}
     assert sh(feat, "git", "status", "--porcelain") == ""
     sh(feat, "go", "test", "./...")
+    authors = set(sh(feat, "git", "log", "--format=%an <%ae>", "main..HEAD").splitlines())
+    assert authors == {"factory <factory@localhost>"}  # config `git:` defaults, no user git config needed
     # no duplicate jobs: one stage job per idempotency key and per (subject, role, handoff)
     jobs = s.queue.jobs()
     assert all(j.state == "done" for j in jobs), [(j.subject, j.role, j.state) for j in jobs]
