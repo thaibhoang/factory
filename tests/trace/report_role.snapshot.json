@@ -1,0 +1,75 @@
+{
+  "by": "role",
+  "metrics": {
+    "cache_read_ratio": 0.4615,
+    "cost_per_ac": 0.583333,
+    "escalation_rate": 0.2,
+    "escalations_by_cause": {
+      "denied": 1
+    },
+    "first_pass_approval": {
+      "gate_code": 0.5
+    },
+    "loop_kills": {
+      "same_call": 1
+    },
+    "mean_rounds_per_finding": 1.5,
+    "tokens_per_run": {
+      "p50": 1010,
+      "p90": 1100,
+      "p99": 1100
+    },
+    "verify_fail_rate": 0.3333
+  },
+  "rows": [
+    {
+      "cache_read_tokens": 1500,
+      "cache_write_tokens": 100,
+      "computed_usd": 0.1,
+      "cost_usd": 3.1,
+      "input_tokens": 1400,
+      "key": "dev",
+      "output_tokens": 140,
+      "reported_usd": 3.0,
+      "runs": 3,
+      "turns": 9
+    },
+    {
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "computed_usd": 0.0,
+      "cost_usd": 0.5,
+      "input_tokens": 200,
+      "key": "gate_code",
+      "output_tokens": 20,
+      "reported_usd": 0.5,
+      "runs": 1,
+      "turns": 3
+    },
+    {
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "computed_usd": 0.0,
+      "cost_usd": 0.25,
+      "input_tokens": 50,
+      "key": "pm",
+      "output_tokens": 5,
+      "reported_usd": 0.25,
+      "runs": 1,
+      "turns": 3
+    }
+  ],
+  "schema": 1,
+  "since": null,
+  "totals": {
+    "cache_read_tokens": 1500,
+    "cache_write_tokens": 100,
+    "computed_usd": 0.1,
+    "cost_usd": 3.85,
+    "input_tokens": 1650,
+    "output_tokens": 165,
+    "reported_usd": 3.75,
+    "runs": 5,
+    "turns": 15
+  }
+}
