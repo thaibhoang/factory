@@ -44,7 +44,7 @@ def test_payload_carry_and_labels(tmp_path: Path) -> None:
     res = o.run_stage(stage_job(T1, "dev", **payload))
     [nxt] = [j for j in o.s.queue.jobs() if j.id in res.enqueued]  # type: ignore[attr-defined]
     assert nxt.payload["protected"] == ["migrations/**"] and nxt.payload["allow_config"] is True
-    assert nxt.payload["labels"] == {"feature": "FEAT-012", "n": 3}
+    assert nxt.payload["labels"] == {"feature": "FEAT-012", "n": "3"}  # normalized to strings (core-3)
     [run] = o.s.store.runs.list()
     assert json.loads(run["labels"]) == {"feature": "FEAT-012", "n": "3", "job_id": f"J-dev-{T1}"}
 

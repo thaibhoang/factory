@@ -24,6 +24,7 @@ from factory.models import (
     AgentResult,
     Event,
     Finding,
+    GateOutcome,
     Handoff,
     Job,
     Pack,
@@ -54,6 +55,7 @@ ESCALATION_CAUSES = frozenset(
         "merge",
     }
 )
+CHECK_NOTES_MAX_CHARS = 1200  # ≈ 300 tokens of passing-check summaries handed to the next stage
 DISPATCHABLE = frozenset({"todo", "blocked"})  # task states a gate_plan approval (re)sends to dev
 # payload keys inherited by the next stage job (protected/allow_config: verify; labels: cost attribution)
 CARRY_PAYLOAD = ("worktree", "base", "protected", "allow_config", "labels")
@@ -73,9 +75,26 @@ def _finding_data(f: Finding) -> dict[str, Any]:
     return f.model_dump(include={"id", "sev", "ref", "at", "msg", "source"})
 
 
+def normalize_labels(raw: object) -> dict[str, str]:
+    """Labels as `{name: value}` strings. A list of tags (`[trivial]`) becomes `{trivial: "true"}`; a single
+    string is one tag; anything else (numbers, None, nested junk) is dropped."""
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items() if isinstance(v, str | int | float | bool)}
+    if isinstance(raw, str):
+        raw = [raw]
+    if isinstance(raw, list | tuple):
+        return {str(t): "true" for t in raw if isinstance(t, str | int) and str(t)}
+    return {}
+
+
 def _labels(payload: dict[str, Any]) -> dict[str, str]:
-    raw = payload.get("labels") or {}
-    return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+    return normalize_labels(payload.get("labels"))
+
+
+def check_notes(outcomes: list[GateOutcome]) -> str:
+    """Summaries of passing after_agent outcomes (e.g. `evidence: unproven`) for the next stage, ≤ 300 tok."""
+    text = "\n".join(f"- {o.summary.strip()}" for o in outcomes if o.passed and o.summary.strip())
+    return text if len(text) <= CHECK_NOTES_MAX_CHARS else text[: CHECK_NOTES_MAX_CHARS - 1] + "…"
 
 
 @cache
@@ -228,7 +247,7 @@ class Orchestrator:
             reason = f"routed to human after {handoff.status}"
             self._escalate(plan, job, cause, reason, handoff_id=handoff.id)
             return self._human(plan, handoff.id, "escalated")
-        enqueued = self._enqueue_next(job, plan, project, worktree, handoff, next_role)
+        enqueued = self._enqueue_next(job, plan, project, worktree, handoff, next_role, check_notes(outcomes))
         return StageResult(
             run_id=plan.run_id,
             handoff_id=handoff.id,
@@ -319,6 +338,9 @@ class Orchestrator:
             parts.append(pack.notes)
         if job.payload.get("instructions"):
             parts.append("## Instructions\n" + str(job.payload["instructions"]))
+        if job.payload.get("check_notes"):
+            notes = str(job.payload["check_notes"])[:CHECK_NOTES_MAX_CHARS]
+            parts.append("## Factory checks on the previous stage (passed, with notes)\n" + notes)
         parts.append(instructions(plan.role, plan.subject))
         return "\n".join(parts)
 
@@ -413,13 +435,24 @@ class Orchestrator:
         return len(acs) if isinstance(acs, list) else None
 
     def _enqueue_next(
-        self, job: Job, plan: RunPlan, project: ProjectRef, worktree: Path, h: Handoff, next_role: str
+        self,
+        job: Job,
+        plan: RunPlan,
+        project: ProjectRef,
+        worktree: Path,
+        h: Handoff,
+        next_role: str,
+        notes: str = "",
     ) -> list[str]:
         assert h.id is not None
         payload = {k: job.payload[k] for k in CARRY_PAYLOAD if k in job.payload}
         if "worktree" in payload or worktree != project.repo_path:
             payload["worktree"] = str(worktree)  # where this stage actually ran (plan_run may have moved it)
         payload["handoff_id"] = h.id
+        if "labels" in payload:  # never let a malformed `labels` crash fan-out or reach cost routing
+            payload["labels"] = normalize_labels(payload["labels"])
+        if notes:  # passing-check summaries go to the next stage only (not carried further)
+            payload["check_notes"] = notes
         subjects: list[tuple[str, str]] = []  # (subject, idempotency key)
         task_labels: dict[str, dict[str, Any]] = {}
         if plan.role == "gate_plan" and h.status == "approved" and FEATURE_RE.match(h.subject):
@@ -430,9 +463,9 @@ class Orchestrator:
                 ready = [t for t, st in tasks.items() if st in DISPATCHABLE]
                 subjects = [(t, f"{t}:{next_role}:{h.id}") for t in ready]
                 for t in ready:  # task card labels (e.g. trivial) join the inherited ones
-                    card = self.s.context.task_meta(project, worktree, t).get("labels")
-                    if isinstance(card, dict) and card:
-                        task_labels[t] = {**(payload.get("labels") or {}), **card}
+                    card = normalize_labels(self.s.context.task_meta(project, worktree, t).get("labels"))
+                    if card:
+                        task_labels[t] = {**payload.get("labels", {}), **card}
         elif plan.role == "qa" and h.status == "done" and TASK_RE.match(h.subject):
             feat = feature_of(h.subject)
             assert feat is not None

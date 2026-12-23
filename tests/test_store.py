@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 from factory.models import Event
@@ -51,11 +52,15 @@ def test_tx_rolls_back(tmp_path: Path) -> None:
 
 
 CHILD = textwrap.dedent("""
-    import sys
+    import sys, time
     from datetime import datetime, timezone
+    from pathlib import Path
     from factory.models import Event
     from factory.store import Store
-    s = Store.open(__import__("pathlib").Path(sys.argv[1]))
+    start = float(sys.argv[3])
+    while time.time() < start:  # barrier: every process opens the new database at the same instant
+        pass
+    s = Store.open(Path(sys.argv[1]))
     for i in range(50):
         s.events.insert(Event(id=f"{sys.argv[2]}-{i}", ts=datetime.now(timezone.utc), kind="x", project="p"))
     s.close()
@@ -63,15 +68,19 @@ CHILD = textwrap.dedent("""
 
 
 def test_concurrent_open_two_processes(tmp_path: Path) -> None:
+    """Simultaneous first opens of a new database (the WAL switch + migrations race, see Database.migrate)."""
     db = tmp_path / "shared.db"
+    start = str(time.time() + 0.6)  # after the interpreters have started
+    names = ("a", "b", "c", "d")
     procs = [
-        subprocess.Popen([sys.executable, "-c", CHILD, str(db), name], stderr=subprocess.PIPE, text=True)
-        for name in ("a", "b")
+        subprocess.Popen([sys.executable, "-c", CHILD, str(db), n, start], stderr=subprocess.PIPE, text=True)
+        for n in names
     ]
     for p in procs:
         _, err = p.communicate(timeout=30)
         assert p.returncode == 0, err
     s = Store.open(db)
-    assert len(s.events.list(kind="x")) == 100
+    assert len(s.events.list(kind="x")) == 50 * len(names)
+    assert s.db.query("PRAGMA journal_mode")[0][0] == "wal"
     assert len(s.db.query("SELECT * FROM schema_migrations")) == len(migration_files())
     s.close()
