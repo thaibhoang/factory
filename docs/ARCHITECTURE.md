@@ -78,7 +78,7 @@ class ContextProvider(Protocol):   # `project` scopes the store: subject IDs rep
     def findings(self, project, worktree, subject) -> list[Finding]: ...
     def checks_passed(self, project, worktree, subject, role) -> None: ...   # close verify findings sent to role
     def tasks(self, project, worktree, feature) -> dict[str, str]: ...       # task -> todo|doing|review|qa|done|blocked
-    def task_acs(self, project, worktree, task) -> list[str] | None: ...     # task's AC ids; None = unknown
+    def task_meta(self, project, worktree, task) -> dict: ...                # task card ({} unknown): acs, labels
 class Sandbox(Protocol):
     def exec(self, spec: ExecSpec) -> ExecResult: ...   # ExecSpec: argv|shell, cwd(worktree), env, timeout_s,
                                                         # network: "none"|"default", image?, mounts?
@@ -136,8 +136,8 @@ class Plugin:
 
 Plugin CLIs load the config with `factory.config.load_for_cli()`: it honours the global `factory --config`,
 then `$FACTORY_CONFIG`, then `./factory.yaml`, and exits 2 with a message on errors. `factory report [ARGS]`
-runs `factory trace report [ARGS]` when a plugin named `trace` with a CLI is loaded; otherwise it exits 2 with a
-hint. Core does not import trace.
+runs `factory trace report [ARGS]` when a plugin named `trace` with a CLI is loaded, with the plugin's exit code;
+otherwise it exits 2 with a hint. `factory.cli._cfg()` still honours `cli._state["config"]` (deprecated seam). Core does not import trace.
 
 Registration API: `reg.add_plan_run(fn)`, `reg.add_on_stream(fn)`, `reg.add_after_agent(fn)`,
 `reg.add_on_event(fn)`, `reg.provide(kind, name, fn)` with `fn(cfg, deps: Deps) -> impl` (`Deps` = clock,
@@ -194,10 +194,11 @@ repos `.runs`, `.events`, `.context`); blocks put their repos in their own `stor
    synthetic handoff is submitted just before it, so the failing findings and their rounds are recorded. On a non-author run (gates) a failed outcome escalates to `human`.
 8. `context.submit_handoff`, `context.route` → next role; `human` → event `escalated`. Otherwise enqueue the next
    `stage` job (idempotency key `"{subject}:{next_role}:{handoff_id}"`, payload carries `worktree`, `base`,
-   `protected`, `allow_config`, `labels` (CARRY_PAYLOAD) and `handoff_id`). Fan-out (gate_plan `approved` on a feature) enqueues one `dev` job per `todo`/`blocked`
+   `protected`, `allow_config`, `labels` (CARRY_PAYLOAD) and `handoff_id`; at fan-out a task card's `labels`
+   are merged over the inherited ones for that task's dev job). Fan-out (gate_plan `approved` on a feature) enqueues one `dev` job per `todo`/`blocked`
    task (feature without tasks → dev on the feature); ordering/parallelism belongs to the queue block. Join: qa
    `done` on a task emits `task.done` (data `task`, `pending`, `acs` = number of the task's ACs from payload `acs`
-   or `context.task_acs`, else null); when every task of the feature is done, one `pm` job on the feature is enqueued (key
+   or the task card's `acs`, else null); when every task of the feature is done, one `pm` job on the feature is enqueued (key
    `"{feature}:pm:tasks-done:<hash of the task ids>"`, so a later task wave joins again). NullContext learns a feature's tasks from task IDs in pm/tech `refs`.
 9. Return `StageResult(run_id, handoff_id, next_role, status)`.
 

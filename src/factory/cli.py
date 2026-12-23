@@ -47,8 +47,9 @@ def _main(
     )
 
 
-def _cfg() -> FactoryConfig:  # kept for compatibility; plugin CLIs use factory.config.load_for_cli
-    return load_for_cli()
+def _cfg() -> FactoryConfig:
+    """Kept for blocks that patch `cli._state` (compat until they use factory.config.load_for_cli)."""
+    return load_for_cli(_state["config"])
 
 
 def example_config_text() -> str:
@@ -123,7 +124,9 @@ def report(ctx: typer.Context) -> None:
         )
         raise typer.Exit(2)
     cmd = typer.main.get_command(trace.cli)
-    cmd.main(args=["report", *ctx.args], prog_name="factory report", standalone_mode=False)
+    rv = cmd.main(args=["report", *ctx.args], prog_name="factory report", standalone_mode=False)
+    if isinstance(rv, int) and rv:  # standalone_mode=False returns typer.Exit codes instead of exiting
+        raise typer.Exit(rv)
 
 
 @app.command()

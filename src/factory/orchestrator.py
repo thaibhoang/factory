@@ -405,10 +405,11 @@ class Orchestrator:
         return (None, False, errs) if errs else (h, False, [])
 
     def _task_acs(self, job: Job, project: ProjectRef, worktree: Path, task: str) -> int | None:
-        """Count of `task`'s acceptance criteria: payload `acs`, else the context provider's, else None."""
+        """Count of `task`'s ACs: payload `acs` (only a hand-enqueued job has it: `acs` is not carried, a
+        fan-out payload is shared by every task), else the task card's `acs`, else None."""
         acs = job.payload.get("acs")
         if acs is None:
-            acs = self.s.context.task_acs(project, worktree, task)
+            acs = self.s.context.task_meta(project, worktree, task).get("acs")
         return len(acs) if isinstance(acs, list) else None
 
     def _enqueue_next(
@@ -420,6 +421,7 @@ class Orchestrator:
             payload["worktree"] = str(worktree)  # where this stage actually ran (plan_run may have moved it)
         payload["handoff_id"] = h.id
         subjects: list[tuple[str, str]] = []  # (subject, idempotency key)
+        task_labels: dict[str, dict[str, Any]] = {}
         if plan.role == "gate_plan" and h.status == "approved" and FEATURE_RE.match(h.subject):
             tasks = self.s.context.tasks(project, worktree, h.subject)
             if not tasks:  # a feature without tasks is built as one unit
@@ -427,6 +429,10 @@ class Orchestrator:
             else:  # (re-)dispatch tasks not started or blocked; tasks in flight are left alone
                 ready = [t for t, st in tasks.items() if st in DISPATCHABLE]
                 subjects = [(t, f"{t}:{next_role}:{h.id}") for t in ready]
+                for t in ready:  # task card labels (e.g. trivial) join the inherited ones
+                    card = self.s.context.task_meta(project, worktree, t).get("labels")
+                    if isinstance(card, dict) and card:
+                        task_labels[t] = {**(payload.get("labels") or {}), **card}
         elif plan.role == "qa" and h.status == "done" and TASK_RE.match(h.subject):
             feat = feature_of(h.subject)
             assert feat is not None
@@ -444,6 +450,9 @@ class Orchestrator:
             subjects = [(h.subject, f"{h.subject}:{next_role}:{h.id}")]
         out = []
         for subject, key in subjects:
+            job_payload = dict(payload)
+            if subject in task_labels:
+                job_payload["labels"] = task_labels[subject]
             j = self.s.queue.enqueue(
                 Job(
                     id=new_id("J", self.s.clock.now()),
@@ -451,7 +460,7 @@ class Orchestrator:
                     project=project.name,
                     subject=subject,
                     role=next_role,
-                    payload=dict(payload),
+                    payload=job_payload,
                     idempotency_key=key,
                 )
             )

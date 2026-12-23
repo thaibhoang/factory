@@ -112,9 +112,9 @@ class CtxkitContext:
         ]
         return out + self.native.findings(project, worktree, subject)
 
-    def task_acs(self, project: ProjectRef, worktree: Path, task: str) -> list[str] | None:
-        acs = self._proj(worktree).task_meta(task).get("acs")
-        return [str(a) for a in acs] if isinstance(acs, list) else None
+    def task_meta(self, project: ProjectRef, worktree: Path, task: str) -> dict[str, Any]:
+        meta = self._proj(worktree).task_meta(task)
+        return dict(meta) if isinstance(meta, dict) else {}
 
     def tasks(self, project: ProjectRef, worktree: Path, feature: str) -> dict[str, str]:
         proj = self._proj(worktree)

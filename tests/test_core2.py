@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 import typer
@@ -75,14 +76,68 @@ def test_report_delegates_to_trace_plugin(tmp_path: Path) -> None:
     runner = CliRunner()
     plain = tmp_path / "plain.yaml"
     plain.write_text("state_dir: ./s\n")
-    r = runner.invoke(cli_mod.app, ["--config", str(plain), "report"])
-    assert r.exit_code == 2 and "needs the trace plugin" in r.output
     traced = tmp_path / "traced.yaml"
     traced.write_text("state_dir: ./s\nplugins: [tests.trace_stub_plugin]\n")
-    r = runner.invoke(cli_mod.app, ["--config", str(traced), "report", "--json"])
-    assert r.exit_code == 0, r.output
-    assert "trace report json=True state=s" in r.output
-    set_cli_config_path(None)
+    try:
+        r = runner.invoke(cli_mod.app, ["--config", str(plain), "report"])
+        assert r.exit_code == 2 and "needs the trace plugin" in r.output
+        r = runner.invoke(cli_mod.app, ["--config", str(traced), "report", "--json"])
+        assert r.exit_code == 0, r.output
+        assert "trace report json=True state=s" in r.output
+        r = runner.invoke(cli_mod.app, ["--config", str(traced), "report", "--by", "nope"])  # F1.1
+        assert r.exit_code == 2 and "--by must be one of" in r.output
+    finally:
+        set_cli_config_path(None)
+
+
+def test_legacy_cfg_honours_patched_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blocks that patch `cli._state["config"]` (before load_for_cli existed) keep working."""
+    path = tmp_path / "factory.yaml"
+    path.write_text("state_dir: ./legacy\n")
+    monkeypatch.setitem(cli_mod._state, "config", str(path))
+    assert cli_mod._cfg().state_dir.name == "legacy"
+
+
+class _MetaContext:
+    """Wraps a real context; task cards carry acs and labels."""
+
+    def __init__(self, inner: Any, meta: dict[str, dict[str, Any]]) -> None:
+        self.inner, self.meta = inner, meta
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def task_meta(self, project: Any, worktree: Any, task: str) -> dict[str, Any]:
+        return self.meta.get(task, {})
+
+
+def _meta_orch(tmp_path: Path, meta: dict[str, dict[str, Any]]) -> Orchestrator:
+    cfg = make_config(tmp_path)
+    base = make_services(tmp_path, cfg)
+    return Orchestrator(
+        cfg, make_services(tmp_path, cfg, store=base.store, context=_MetaContext(base.context, meta))
+    )
+
+
+def test_task_done_acs_from_task_card(tmp_path: Path) -> None:
+    o = _meta_orch(tmp_path, {T1: {"acs": ["A", "B", "C"]}})
+    _r(o).add("qa", ho(T1, "qa", "pm", "done", verify=V), subject=T1)
+    o.run_stage(stage_job(T1, "qa"))
+    [e] = o.s.store.events.list(kind="task.done")
+    assert e.data["acs"] == 3
+
+
+def test_fan_out_merges_task_card_labels(tmp_path: Path) -> None:
+    F, T2 = "FEAT-012", "T-012-02"
+    o = _meta_orch(tmp_path, {T1: {"labels": {"size": "trivial"}}})
+    r = _r(o)
+    r.add("tech", ho(F, "tech", "gate_plan", "needs_review", refs=[T1, T2]), subject=F)
+    r.add("gate_plan", ho(F, "gate_plan", "dev", "approved"), subject=F)
+    o.run_stage(stage_job(F, "tech", labels={"team": "a"}))
+    res = o.run_stage(stage_job(F, "gate_plan", labels={"team": "a"}))
+    jobs = {j.subject: j for j in o.s.queue.jobs() if j.id in res.enqueued}  # type: ignore[attr-defined]
+    assert jobs[T1].payload["labels"] == {"team": "a", "size": "trivial"}
+    assert jobs[T2].payload["labels"] == {"team": "a"}
 
 
 def test_merge_is_an_escalation_cause() -> None:

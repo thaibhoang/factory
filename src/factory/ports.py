@@ -86,11 +86,9 @@ class ContextProvider(Protocol):
     def checks_passed(self, project: ProjectRef, worktree: Path, subject: str, role: str) -> None: ...
     # `role`'s run got ≥1 after_agent outcome and all passed: close the verify/anticheat findings sent to it
     def tasks(self, project: ProjectRef, worktree: Path, feature: str) -> dict[str, str]: ...
-    def task_acs(
-        self, project: ProjectRef, worktree: Path, task: str
-    ) -> list[str] | None: ...  # None: unknown
-
     # task id -> effective status (todo, doing, review, qa, done, blocked)
+    def task_meta(self, project: ProjectRef, worktree: Path, task: str) -> dict[str, Any]: ...
+    # task card metadata ({} when unknown); core reads `acs` (list of AC ids) and `labels` (dict)
 
 
 class Sandbox(Protocol):

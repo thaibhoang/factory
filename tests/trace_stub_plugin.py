@@ -13,7 +13,12 @@ cli = typer.Typer()
 
 
 @cli.command("report")
-def report(json_out: Annotated[bool, typer.Option("--json")] = False) -> None:
+def report(
+    json_out: Annotated[bool, typer.Option("--json")] = False, by: Annotated[str, typer.Option()] = "role"
+) -> None:
+    if by != "role":
+        typer.echo("--by must be one of role", err=True)
+        raise typer.Exit(2)
     cfg = load_for_cli()  # the public loader sees the global --config
     typer.echo(f"trace report json={json_out} state={cfg.state_dir.name}")
 
