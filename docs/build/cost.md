@@ -39,3 +39,5 @@ every dollar is attributable. Two plugins in one group (they share usage data).
 - Cost computed vs reported mismatch > 5% → `cost.drift` event.
 - `factory report --json` schema stable and covered by a snapshot test; metrics correct on a seeded DB.
 - No metric query does a full scan per row in Python; SQL aggregates.
+- The per-feature budget is the backstop for core review F5.1 (a pm that opens a follow-up task at every join
+  never trips the no-progress cap): test that such a feature is denied and escalated once its budget is spent.
