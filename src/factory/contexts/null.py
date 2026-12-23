@@ -261,6 +261,9 @@ class NullContext:
     def findings(self, project: ProjectRef, worktree: Path, subject: str) -> list[Finding]:
         return [f for f, _ in self.repo.findings(project.name, subject)]
 
+    def task_meta(self, project: ProjectRef, worktree: Path, task: str) -> dict[str, Any]:
+        return {}  # native tasks have no card; a planner may put `acs`/`labels` in the job payload
+
     def tasks(self, project: ProjectRef, worktree: Path, feature: str) -> dict[str, str]:
         m = FEATURE_RE.match(feature)
         if not m:

@@ -195,6 +195,28 @@ def resolve_path(path: str | Path | None) -> Path:
     return Path(env) if env else Path("factory.yaml")
 
 
+_cli_path: str | None = None  # the global `factory --config` option, set by the CLI callback
+
+
+def set_cli_config_path(path: str | None) -> None:
+    global _cli_path
+    _cli_path = path
+
+
+def load_for_cli(path: str | Path | None = None) -> FactoryConfig:
+    """Config for a CLI command (core or plugin): `path`, else the global `--config`, else $FACTORY_CONFIG,
+    else ./factory.yaml. Errors are printed to stderr and exit with code 2."""
+    import typer
+
+    from factory.plugins import PluginError
+
+    try:
+        return load_config(path if path is not None else _cli_path)
+    except (ConfigError, PluginError) as e:
+        typer.echo(f"config error: {e}", err=True)
+        raise typer.Exit(2) from e
+
+
 def load_config(path: str | Path | None = None) -> FactoryConfig:
     p = resolve_path(path)
     if not p.is_file():
