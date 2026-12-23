@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import random
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -42,11 +43,12 @@ def is_merged(recorded_head: str | None, current_head: str | None, live: bool) -
 
 @dataclass(frozen=True)
 class HeadSnapshot:
-    """Task heads read before a DB transaction, per (project, feature), and when they were read. Inside the
-    transaction a task whose job changed state since `read_at` counts as live, so a stale head can only make a
-    task look unmerged, never merged."""
+    """Task heads read before a DB transaction, per (project, feature), and the settle sequence number seen
+    before the read (`seq`). Tasks live at the read get no head (unmerged). Inside the transaction a task with
+    a job settled, cancelled or reaped after `seq` counts as live. So a stale head can only make a task look
+    unmerged, never merged; it is re-read at the next lease."""
 
-    read_at: datetime
+    seq: int
     heads: dict[tuple[str, str], dict[str, str | None]]
 
 
@@ -95,6 +97,7 @@ class SqliteQueue:
         self.events = events
         self.task_meta: TaskMeta | None = None  # set by the plugin's register (ContextProvider.task_meta)
         self.task_heads: TaskHeads | None = None  # set by the plugin's register (Git port / Proc)
+        self._warned: dict[str, float] = {}
         self._staging = threading.local()  # per worker thread: jobs enqueued by the running stage
 
     # -- JobQueue port
@@ -125,6 +128,7 @@ class SqliteQueue:
 
     @contextmanager
     def staged(self, parent: Job, owner: str | None = None) -> Iterator[None]:
+        # fenced on (owner, parent.attempts): the lease token of the run that enqueues
         """Run a stage with its enqueues staged: on success they are written in ONE transaction (a fan-out
         batch appears at once, holds included), keyed by (subject, parent job), so a re-run of the same parent
         job after a crash enqueues nothing new. Nothing is written when the stage raises or when `owner` no
@@ -139,10 +143,7 @@ class SqliteQueue:
             self._staging.parent, self._staging.buffer = None, []
             if ok:
                 with self.repo.db.tx():
-                    cur = self.repo.get(parent.id)
-                    held = owner is None or (
-                        cur is not None and cur.state == "leased" and cur.lease_owner == owner
-                    )
+                    held = owner is None or self.repo.holds(parent.id, owner, parent.attempts)
                     if held:
                         for job in buffered:
                             self._insert(job)
@@ -307,10 +308,6 @@ class SqliteQueue:
         """Why a queued job may not be leased yet, or None. Join: a pm stage on a feature waits until every
         task of the feature that has a job is merged. Fan-out: a dev task waits for earlier batches.
         `snap`: task heads read before the caller's transaction (read here when not given)."""
-        if snap is None and self.task_heads is not None and self.repo.db.conn.in_transaction:
-            snap = HeadSnapshot(self.clock.now(), {})  # no git under a transaction: heads unknown → unmerged
-        elif snap is None:
-            snap = self._snapshot({(job.project, job.subject)})
         if job.kind != "stage":
             return None
         running = self.repo.leased_on(job.project, job.subject)
@@ -318,6 +315,12 @@ class SqliteQueue:
             return f"waits for {running} running on {job.subject}"
         if not self.cfg.worktrees:
             return None
+        if snap is None and self.task_heads is not None and self.repo.db.conn.in_transaction:
+            snap = HeadSnapshot(
+                self.repo.max_seq(), {}
+            )  # no git under a transaction: heads unknown → unmerged
+        elif snap is None:
+            snap = self._snapshot({(job.project, job.subject)})
         if job.role == "pm" and FEATURE_RE.match(job.subject):
             tasks = {j.subject for j in self._task_jobs(job.project, job.subject, role=None)}
             missing = sorted(tasks - self._merged_now(job.project, job.subject, snap))
@@ -343,7 +346,7 @@ class SqliteQueue:
         merged (recorded, nothing live)."""
         if self.task_heads is None or not self.cfg.worktrees:
             return None
-        read_at = self.clock.now()
+        seq = self.repo.max_seq()  # before anything is read: a settle after this has a higher number
         heads: dict[tuple[str, str], dict[str, str | None]] = {}
         for project, feature in {(p, feature_of(sj)) for p, sj in subjects}:
             m = FEATURE_RE.match(feature or "")
@@ -354,10 +357,23 @@ class SqliteQueue:
                 continue
             live = self.repo.live_subjects(project, f"T-{m.group(1)}-%")
             try:
-                heads[(project, feature)] = self.task_heads(project, feature, set(recorded) - live)
-            except Exception:
-                log.exception("reading task heads of %s failed; its tasks count as unmerged", feature)
-        return HeadSnapshot(read_at, heads)
+                got = self.task_heads(project, feature, set(recorded) - live)
+            except Exception as e:
+                self._warn_once(
+                    feature, f"reading task heads of {feature} failed ({e}); its tasks count as unmerged"
+                )
+                continue
+            heads[(project, feature)] = {
+                t: (None if t in live else h) for t, h in got.items()
+            }  # live: unchecked
+        return HeadSnapshot(seq, heads)
+
+    def _warn_once(self, key: str, msg: str, every_s: float = 300.0) -> None:
+        """A warning without traceback, at most once per `every_s` per key (lease polls repeat failures)."""
+        now = time.monotonic()
+        if now - self._warned.get(key, -every_s) >= every_s:
+            self._warned[key] = now
+            log.warning(msg)
 
     def _merged_now(self, project: str, feature: str, snap: HeadSnapshot | None) -> set[str]:
         """Tasks of the feature for which `is_merged` holds. DB reads only: heads come from `snap`."""
@@ -365,7 +381,7 @@ class SqliteQueue:
         assert m is not None
         like = f"T-{m.group(1)}-%"
         trust = self.task_heads is None  # no git (queue-only use): trust the record
-        live = self.repo.live_subjects(project, like, since=None if trust or snap is None else snap.read_at)
+        live = self.repo.live_subjects(project, like, after_seq=None if trust or snap is None else snap.seq)
         heads = snap.heads.get((project, feature), {}) if snap is not None else {}
         out = set()
         for task, recorded in self.repo.merge_heads(project, feature).items():

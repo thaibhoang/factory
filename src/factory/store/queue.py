@@ -12,6 +12,7 @@ from factory.models import Job
 from factory.store.db import Database
 
 _FMT = "%Y-%m-%dT%H:%M:%S.%fZ"
+_NEXT_SEQ = "seq=(SELECT COALESCE(MAX(seq), 0) + 1 FROM queue_jobs), "  # settle/cancel/reap: next number
 _COLS = (
     "id, kind, project, subject, role, payload, state, attempts, max_attempts, not_before, priority,"
     " idempotency_key, lease_owner, lease_until, last_error"
@@ -121,8 +122,9 @@ class QueueRepo:
         """Expired leases → queued again (or dead when out of attempts). Returns the reaped jobs."""
         with self.db.tx() as c:
             rows = c.execute(
-                "UPDATE queue_jobs SET"
-                " state = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,"
+                "UPDATE queue_jobs SET "
+                + _NEXT_SEQ
+                + " state = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,"
                 " last_error='lease expired (owner ' || COALESCE(lease_owner, '?') || ')',"
                 " lease_owner=NULL, lease_until=NULL, updated_at=?"
                 f" WHERE state='leased' AND lease_until <= ? RETURNING {_COLS}",
@@ -204,7 +206,9 @@ class QueueRepo:
         """Leased job → `state`. With `owner`, only if that owner still holds the lease."""
         with self.db.tx() as c:
             n = c.execute(
-                "UPDATE queue_jobs SET state=?, last_error=COALESCE(?, last_error), not_before=COALESCE(?,"
+                "UPDATE queue_jobs SET "
+                + _NEXT_SEQ
+                + "state=?, last_error=COALESCE(?, last_error), not_before=COALESCE(?,"
                 " not_before), lease_owner=NULL, lease_until=NULL, updated_at=?"
                 " WHERE id=? AND state='leased' AND (? IS NULL OR lease_owner=?)",
                 (
@@ -222,7 +226,9 @@ class QueueRepo:
     def cancel(self, job_id: str, now: datetime) -> bool:
         with self.db.tx() as c:
             n = c.execute(
-                "UPDATE queue_jobs SET state='cancelled', lease_owner=NULL, lease_until=NULL, updated_at=?"
+                "UPDATE queue_jobs SET "
+                + _NEXT_SEQ
+                + "state='cancelled', lease_owner=NULL, lease_until=NULL, updated_at=?"
                 " WHERE id=? AND state IN ('queued', 'leased')",
                 (ts(now), job_id),
             ).rowcount
@@ -266,15 +272,28 @@ class QueueRepo:
         )
         return (str(rows[0]["sha"]), rows[0]["task_head"]) if rows else None
 
-    def live_subjects(self, project: str, subject_like: str, since: datetime | None = None) -> set[str]:
-        """Subjects (LIKE pattern) with a queued or leased stage job, or (with `since`) one that changed state
-        at or after `since`."""
+    def live_subjects(self, project: str, subject_like: str, after_seq: int | None = None) -> set[str]:
+        """Subjects (LIKE pattern) with a queued or leased stage job, or (with `after_seq`) one settled,
+        cancelled or reaped after that settle sequence number."""
         rows = self.db.query(
             "SELECT DISTINCT subject FROM queue_jobs WHERE project=? AND subject LIKE ? AND kind='stage'"
-            " AND (state IN ('queued', 'leased') OR (? IS NOT NULL AND updated_at >= ?))",
-            (project, subject_like, ts(since) if since else None, ts(since) if since else None),
+            " AND (state IN ('queued', 'leased') OR (? IS NOT NULL AND seq > ?))",
+            (project, subject_like, after_seq, after_seq),
         )
         return {r["subject"] for r in rows}
+
+    def max_seq(self) -> int:
+        rows = self.db.query("SELECT COALESCE(MAX(seq), 0) AS m FROM queue_jobs")
+        return int(rows[0]["m"])
+
+    def holds(self, job_id: str, owner: str, attempts: int) -> bool:
+        """Fence: `owner` still holds the lease it took as attempt `attempts` (not cancelled, reaped or
+        re-leased since)."""
+        rows = self.db.query(
+            "SELECT 1 FROM queue_jobs WHERE id=? AND state='leased' AND lease_owner=? AND attempts=?",
+            (job_id, owner, attempts),
+        )
+        return bool(rows)
 
     def hold_features(self, kinds: list[str]) -> set[tuple[str, str]]:
         """(project, subject) of queued jobs a merge hold may apply to: dev on a task, pm on a feature."""

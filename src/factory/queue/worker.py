@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import signal
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
@@ -123,12 +123,16 @@ class DurableWorker:
         done, lost = threading.Event(), threading.Event()
         beat = threading.Thread(target=self._heartbeat, args=(q, job.id, owner, done, lost), daemon=True)
         beat.start()
+
+        def fence() -> bool:  # this run still holds the lease it took (same owner, same attempt)
+            return not lost.is_set() and q.repo.holds(job.id, owner, job.attempts)
+
         try:
             try:
                 project = orch.cfg.project(job.project)
                 mgr = self._worktrees(orch)
                 job = self._place(mgr, project, job)
-                res = self._run_stage(orch, mgr, project, job, owner)
+                res = self._run_stage(orch, mgr, project, job, owner, fence)
             except Exception as e:
                 log.exception("stage job %s crashed", job.id)
                 err = f"{type(e).__name__}: {e}"
@@ -136,7 +140,7 @@ class DurableWorker:
                 emit(ev.JOB_FAILED, **base, error=err[:500])
                 return None
             if mgr is not None and not lost.is_set():
-                self._after(orch, mgr, project, job, res)  # never raises: failures go to a human
+                self._after(orch, mgr, project, job, res, fence)  # never raises: failures go to a human
         finally:
             done.set()
             beat.join()
@@ -147,7 +151,13 @@ class DurableWorker:
         return res
 
     def _run_stage(
-        self, orch: Any, mgr: WorktreeManager | None, project: ProjectRef, job: Job, owner: str
+        self,
+        orch: Any,
+        mgr: WorktreeManager | None,
+        project: ProjectRef,
+        job: Job,
+        owner: str,
+        fence: Callable[[], bool],
     ) -> StageResult:
         q: SqliteQueue = orch.s.queue
         if mgr is None or not FEATURE_RE.match(job.subject):
@@ -156,19 +166,25 @@ class DurableWorker:
             if mgr is not None and TASK_RE.match(
                 job.subject
             ):  # the task head moves with each generation's work
-                self._commit(orch, mgr, project, job)
+                self._commit(orch, mgr, project, job, fence)
             return res
         with mgr.lock(project, job.subject):  # feature stages, task forks and merges never overlap
             mgr.abort_interrupted(mgr.path(project, job.subject))  # never run on (or commit) a half merge
             with q.staged(job, owner):  # fan-out: every dev job of the batch appears in one transaction
                 res = orch.run_stage(job)
-            self._commit(orch, mgr, project, job)  # the spec/plan becomes part of what tasks fork from
+            self._commit(orch, mgr, project, job, fence)  # the spec/plan becomes part of what tasks fork from
             return res
 
     @staticmethod
-    def _commit(orch: Any, mgr: WorktreeManager, project: ProjectRef, job: Job) -> None:
-        """Factory commit of the stage's output in its worktree. A failure is reported; the work stays
-        uncommitted, so the task counts as unmerged (dirty) and forks/merges fail closed."""
+    def _commit(
+        orch: Any, mgr: WorktreeManager, project: ProjectRef, job: Job, fence: Callable[[], bool]
+    ) -> None:
+        """Factory commit of the stage's output in its worktree, only while this run holds its lease (a
+        cancelled or expired job commits nothing). A failure is reported; the work stays uncommitted, so the
+        task counts as unmerged (dirty) and forks/merges fail closed."""
+        if not fence():
+            log.warning("job %s lost its lease: its output in %s is not committed", job.id, job.subject)
+            return
         try:
             mgr.git.commit_all(
                 mgr.path(project, job.subject), commit_message(job.subject, f"{job.role} output")
@@ -222,7 +238,13 @@ class DurableWorker:
         return job.model_copy(update={"payload": payload})
 
     def _after(
-        self, orch: Any, mgr: WorktreeManager, project: ProjectRef, job: Job, res: StageResult
+        self,
+        orch: Any,
+        mgr: WorktreeManager,
+        project: ProjectRef,
+        job: Job,
+        res: StageResult,
+        fence: Callable[[], bool],
     ) -> None:
         """qa `done` on a task (routed to pm) → merge it into the feature. The pm join is held by the queue
         until every task is merged, so a failure here only needs a human, not a cancel."""
@@ -249,7 +271,10 @@ class DurableWorker:
                 verifier=plugin_verifier(list(orch.cfg.plugins)),
                 fallback_verify=self.cfg.merge_verify,
             )
-            out = mq.merge_task(project, job.subject, recorded)
+            out = mq.merge_task(project, job.subject, recorded, fence=fence)
+            if out.reason == "fenced":  # the lease is gone: whoever holds the job now merges
+                log.warning("merge of %s skipped: %s", job.subject, out.detail)
+                return
             if out.ok and not out.already:
                 assert out.sha is not None
                 now = orch.s.clock.now()

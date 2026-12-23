@@ -87,3 +87,48 @@ def test_stale_head_never_makes_a_task_look_merged(tmp_path: Path) -> None:
     q.repo.record_merge("demo", "FEAT-001", t1, "m2", clock.now(), task_head="gen2")  # re-merge verified
     got = q.lease("w", ["stage"], 60)
     assert got is not None and got.id == "D3"
+
+
+def test_job_settled_after_the_snapshot_seq_counts_as_live(tmp_path: Path) -> None:
+    """A task not live at the read gets a job that is enqueued, leased and settled before the transaction:
+    its settle sequence number is above the snapshot's, so the stale head does not make it merged."""
+    clock = FakeClock()
+    q = make_queue(tmp_path, clock, max_concurrent=None)
+    t1, t3 = "T-001-01", "T-001-03"
+    q.repo.record_merge("demo", "FEAT-001", t1, "m1", clock.now(), task_head="gen1")
+    q.enqueue(qjob(id="D3", subject=t3, role="dev", payload={"files": ["api/x.go"]}))
+    q.enqueue(qjob(id="D1old", subject=t1, role="dev", payload={"files": ["api/**"]}, state="queued"))
+    q.cancel("D1old")  # T1 has a dev job on record (fan-out batch 0), nothing live
+    race = [True]
+
+    def task_heads(project: str, feature: str, check: set[str]) -> dict[str, str | None]:
+        assert check == {t1}  # not live at the read: checked, clean, head gen1
+        if race[0]:  # … meanwhile a new generation runs on T1 and ends (e.g. dev escalates)
+            race[0] = False
+            q.enqueue(qjob(id="D1b", subject=t1, role="gate_code"))
+            got = q.lease("other", ["stage"], 60)
+            assert got is not None and got.id == "D1b"
+            q.complete("D1b")
+        return {t1: "gen1"}
+
+    q.task_heads = task_heads
+    assert q.lease("w", ["stage"], 60) is None  # D1b settled after the snapshot: T1 unmerged
+    got = q.lease("w", ["stage"], 60)  # the next lease reads afresh (here: still gen1 = record)
+    assert got is not None and got.id == "D3"
+
+
+def test_failing_head_reader_warns_once_and_holds(tmp_path: Path, caplog: Any) -> None:
+    q = make_queue(tmp_path, max_concurrent=None)
+    q.repo.record_merge("demo", "FEAT-001", "T-001-01", "m1", q.clock.now(), task_head="gen1")
+    q.enqueue(qjob(id="JOIN", subject="FEAT-001", role="pm"))
+    q.enqueue(qjob(id="D1", subject="T-001-01", role="dev", state="queued"))
+    q.cancel("D1")
+
+    def broken(project: str, feature: str, check: set[str]) -> dict[str, str | None]:
+        raise RuntimeError("repo moved")
+
+    q.task_heads = broken
+    with caplog.at_level("WARNING"):
+        assert q.lease("w", ["stage"], 60) is None and q.lease("w", ["stage"], 60) is None
+    warnings = [r for r in caplog.records if "repo moved" in r.getMessage()]
+    assert len(warnings) == 1 and warnings[0].exc_info is None

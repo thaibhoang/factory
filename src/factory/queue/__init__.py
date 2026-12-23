@@ -51,10 +51,17 @@ def make_task_heads(cfg: FactoryConfig, proc: Proc, root: Path) -> TaskHeads:
     def task_heads(project: str, feature: str, check: set[str]) -> dict[str, str | None]:
         m = FEATURE_RE.match(feature)
         assert m is not None
-        repo = cfg.project(project).repo_path
+        dirty = set()
+        for task in sorted(check):  # BEFORE the refs: a commit landing in between moves the ref (mismatch)
+            wt = root / project / task
+            if not (wt / ".git").exists():
+                continue  # removed after its merge: nothing uncommitted can be there
+            st = proc.run(["git", "--no-optional-locks", "status", "--porcelain"], cwd=wt, timeout_s=60)
+            if st.exit_code != 0 or st.stdout.strip():
+                dirty.add(task)  # new work not committed (or unreadable): no record covers it
         r = proc.run(
             ["git", "for-each-ref", "--format=%(refname) %(objectname)", f"refs/heads/ctx/T-{m.group(1)}-*"],
-            cwd=repo,
+            cwd=cfg.project(project).repo_path,
             timeout_s=60,
         )
         if r.exit_code != 0:
@@ -64,14 +71,7 @@ def make_task_heads(cfg: FactoryConfig, proc: Proc, root: Path) -> TaskHeads:
             ref, _, sha = line.partition(" ")
             task = ref.rsplit("/", 1)[-1]
             if TASK_RE.match(task) and sha:
-                heads[task] = sha
-        for task in sorted(check & heads.keys()):
-            wt = root / project / task
-            if not (wt / ".git").exists():
-                continue  # removed after its merge: nothing uncommitted can be there
-            st = proc.run(["git", "--no-optional-locks", "status", "--porcelain"], cwd=wt, timeout_s=60)
-            if st.exit_code != 0 or st.stdout.strip():
-                heads[task] = None  # new work not committed (or unreadable): no record covers it
+                heads[task] = None if task in dirty else sha
         return heads
 
     return task_heads

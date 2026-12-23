@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -70,15 +71,23 @@ class MergeQueue:
         self.fallback_verify = fallback_verify if fallback_verify is not None else ["make", "verify"]
 
     def merge_task(
-        self, project: ProjectRef, task: str, recorded: tuple[str, str | None] | None = None
+        self,
+        project: ProjectRef,
+        task: str,
+        recorded: tuple[str, str | None] | None = None,
+        fence: Callable[[], bool] | None = None,
     ) -> MergeOutcome:
         """Merge and verify `task`. `ok` means verify passed for exactly `sha`, which contains the task branch
         at `task_head` (the caller records both). `recorded` = (sha, task head) of an earlier verified merge:
-        it stands only while the task head is unchanged (no new generation)."""
+        it stands only while the task head is unchanged (no new generation). `fence()` is checked before every
+        write (commits, the merge, the merge commit): False → abort, reason `fenced` (the lease is gone)."""
+        holds = fence or (lambda: True)
         feature = feature_of(task)
         if feature is None or feature == task:
             raise ValueError(f"not a task id: {task!r}")
         with self.worktrees.lock(project, feature):
+            if not holds():
+                return MergeOutcome(False, reason="fenced", detail="lease lost before the merge")
             try:
                 feat_wt = self.worktrees.ensure(project, feature)
                 self.worktrees.abort_interrupted(feat_wt)  # a merge cut short (crash mid-verify) restarts
@@ -93,6 +102,8 @@ class MergeQueue:
                     True, sha=recorded[0], detail="already merged and verified", already=True, task_head=tip
                 )
             before = self.git.rev_parse(feat_wt, "HEAD")
+            if not holds():
+                return MergeOutcome(False, reason="fenced", detail="lease lost before the merge")
             msg = f"Merge {task} into {feature}"
             r = self.proc.run(  # merge_no_ff without the commit (the Git port always commits)
                 ["git", "merge", "--no-ff", "--no-commit", "-m", msg, branch_of(task)],
@@ -111,6 +122,9 @@ class MergeQueue:
                 if not passed:
                     self._abort(feat_wt)
                     return MergeOutcome(False, reason="verify", detail=summary[-1000:])
+                if not holds():
+                    self._abort(feat_wt)
+                    return MergeOutcome(False, reason="fenced", detail="lease lost during verify")
                 c = self.proc.run(["git", "commit", "-q", "--no-edit"], cwd=feat_wt, timeout_s=120)
                 if c.exit_code != 0:
                     raise GitError(f"git commit (merge {task}): {c.stderr.strip()[:500]}")

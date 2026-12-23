@@ -10,7 +10,7 @@ import pytest
 
 from factory import events as ev
 from factory.config import FactoryConfig
-from factory.models import ExecResult, ProjectRef, StageResult
+from factory.models import ExecResult, Job, ProjectRef, StageResult
 from factory.queue.mergeq import MergeQueue
 from factory.queue.sqlite import SqliteQueue
 from factory.queue.worker import MERGE_FAILED, TASK_MERGED, DurableWorker
@@ -414,3 +414,48 @@ def test_plugin_task_head_reads_git_and_sees_uncommitted_work(tmp_path: Path, re
     git(task, "add", "-A")
     git(task, "commit", "-qm", "gen 2")
     assert head() not in (None, tip)
+
+
+def test_cancelled_job_commits_merges_and_enqueues_nothing(tmp_path: Path, repo: ProjectRef) -> None:
+    """Fencing: a job cancelled while its agent runs leaves no commit, no merge and no enqueued job."""
+    _, orch, q = _worker_env(tmp_path, repo)
+    w = orch.s.worker
+    assert isinstance(w, DurableWorker)
+    wt = tmp_path / "state" / "wt" / "demo" / "T-001-01"
+    feat = tmp_path / "state" / "wt" / "demo" / "FEAT-001"
+
+    def cancelled_mid_run(job: Job) -> StageResult:
+        (wt / "zombie.txt").write_text("z\n")
+        nxt = q.enqueue(Job(id="", project="demo", subject="FEAT-001", role="pm", idempotency_key="k"))
+        assert q.cancel(job.id)  # `factory queue cancel` while the agent runs
+        return StageResult(run_id="R", handoff_id="H", next_role="pm", status="routed", enqueued=[nxt.id])
+
+    orch.fn = cancelled_mid_run
+    q.enqueue(qjob(id="JQ", subject="T-001-01", role="qa"))
+    assert w.work(orch, once=True) == 1
+    tip = git(wt, "rev-parse", "HEAD")
+    assert "zombie.txt" in git(wt, "status", "--porcelain")  # not committed onto the task branch
+    assert git(repo.repo_path, "rev-parse", "ctx/T-001-01") == tip
+    assert not (feat / "zombie.txt").exists() and q.repo.merge_record("demo", "T-001-01") is None
+    assert [j.id for j in q.jobs()] == ["JQ"]  # the staged pm job was discarded
+    assert [e.data["parent"] for e in orch.s.store.events.list(kind="job.enqueue_discarded")] == ["JQ"]
+    assert "job.lease_lost" in orch.kinds()
+    assert TASK_MERGED not in orch.kinds() and MERGE_FAILED not in orch.kinds()
+
+
+def test_merge_is_fenced_before_its_commit(repo: ProjectRef, mgr: WorktreeManager) -> None:
+    task = mgr.ensure(repo, "T-001-01")
+    (task / "b.txt").write_text("b\n")
+    feat = mgr.path(repo, "FEAT-001")
+    before = git(feat, "rev-parse", "HEAD")
+    lease = [True]
+
+    def verify_then_lose_lease(project: ProjectRef, wt: Path, b: str) -> tuple[bool, str]:
+        lease[0] = False  # the lease expires during a long verify
+        return True, "ok"
+
+    out = mq(mgr, verifier=verify_then_lose_lease).merge_task(repo, "T-001-01", fence=lambda: lease[0])
+    assert not out.ok and out.reason == "fenced"
+    assert git(feat, "rev-parse", "HEAD") == before and git(feat, "status", "--porcelain") == ""
+    no_merge = subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=feat, check=False)
+    assert no_merge.returncode != 0
