@@ -145,3 +145,10 @@ def test_R9_agent_stored_handoff_closes_verify_findings(repo: Path, tmp_path: Pa
     assert res.next_role == "gate_code", res
     notes = ctx.pack(proj, repo, "gate_code", T, {}).notes
     assert notes == "", notes  # gate_code is told 'Factory checks failed — fix these first'
+
+
+def test_task_acs_from_ctxkit(repo: Path, tmp_path: Path) -> None:
+    store = Store.open(tmp_path / "f.db")
+    ctx = CtxkitContext(NullContext(store.context, FakeClock()))
+    proj = ProjectRef(name="demo", repo_path=repo)
+    assert ctx.task_acs(proj, repo, "T-001-01") == ["FEAT-001.AC1"]

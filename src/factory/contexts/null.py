@@ -261,6 +261,9 @@ class NullContext:
     def findings(self, project: ProjectRef, worktree: Path, subject: str) -> list[Finding]:
         return [f for f, _ in self.repo.findings(project.name, subject)]
 
+    def task_acs(self, project: ProjectRef, worktree: Path, task: str) -> list[str] | None:
+        return None  # native tasks carry no AC list; a planner may put `acs` in the job payload
+
     def tasks(self, project: ProjectRef, worktree: Path, feature: str) -> dict[str, str]:
         m = FEATURE_RE.match(feature)
         if not m:

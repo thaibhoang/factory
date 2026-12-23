@@ -13,7 +13,15 @@ from typing import Annotated
 
 import typer
 
-from factory.config import CONFIG_ENV, ConfigError, FactoryConfig, load_config, resolve_path
+from factory.config import (
+    CONFIG_ENV,
+    ConfigError,
+    FactoryConfig,
+    load_config,
+    load_for_cli,
+    resolve_path,
+    set_cli_config_path,
+)
 from factory.ids import new_id
 from factory.models import Job
 from factory.plugins import PluginError
@@ -32,18 +40,15 @@ def _main(
     verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
 ) -> None:
     _state["config"] = config
+    set_cli_config_path(config)
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
 
-def _cfg() -> FactoryConfig:
-    try:
-        return load_config(_state["config"])
-    except (ConfigError, PluginError) as e:
-        typer.echo(f"config error: {e}", err=True)
-        raise typer.Exit(2) from e
+def _cfg() -> FactoryConfig:  # kept for compatibility; plugin CLIs use factory.config.load_for_cli
+    return load_for_cli()
 
 
 def example_config_text() -> str:
@@ -105,6 +110,20 @@ def worker(once: Annotated[bool, typer.Option(help="Run at most one job, then ex
     services = build_services(cfg)
     n = services.worker.work(Orchestrator(cfg, services), once=once)
     typer.echo(json.dumps({"jobs": n}))
+
+
+@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def report(ctx: typer.Context) -> None:
+    """Usage/cost report: delegates to `factory trace report …` (needs the trace plugin)."""
+    cfg = _cfg()
+    trace = next((p for p in cfg.loaded_plugins if p.name == "trace"), None)
+    if trace is None or trace.cli is None:
+        typer.echo(
+            "factory report needs the trace plugin: add factory.trace to `plugins:` in the config", err=True
+        )
+        raise typer.Exit(2)
+    cmd = typer.main.get_command(trace.cli)
+    cmd.main(args=["report", *ctx.args], prog_name="factory report", standalone_mode=False)
 
 
 @app.command()

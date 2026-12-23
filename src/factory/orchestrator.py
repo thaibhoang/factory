@@ -42,10 +42,21 @@ log = logging.getLogger(__name__)
 FIXUP_MAX_TURNS = 5
 NO_RETRY_STATUSES = frozenset({"killed", "timeout", "budget"})  # no handoff can come out of these
 ESCALATION_CAUSES = frozenset(
-    {"needs_human", "max_visits", "rounds", "denied", "overflow", "no_handoff", "after_agent", "submit"}
+    {
+        "needs_human",
+        "max_visits",
+        "rounds",
+        "denied",
+        "overflow",
+        "no_handoff",
+        "after_agent",
+        "submit",
+        "merge",
+    }
 )
 DISPATCHABLE = frozenset({"todo", "blocked"})  # task states a gate_plan approval (re)sends to dev
-CARRY_PAYLOAD = ("worktree", "base")  # payload keys inherited by the next stage job
+# payload keys inherited by the next stage job (protected/allow_config: verify; labels: cost attribution)
+CARRY_PAYLOAD = ("worktree", "base", "protected", "allow_config", "labels")
 PLAN_OVERRIDES = ("model", "effort", "max_turns", "timeout_s", "max_cost_usd")
 
 
@@ -60,6 +71,11 @@ def _asks_for_help(h: Handoff) -> bool:
 
 def _finding_data(f: Finding) -> dict[str, Any]:
     return f.model_dump(include={"id", "sev", "ref", "at", "msg", "source"})
+
+
+def _labels(payload: dict[str, Any]) -> dict[str, str]:
+    raw = payload.get("labels") or {}
+    return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
 
 
 @cache
@@ -291,7 +307,7 @@ class Orchestrator:
             worktree=worktree,
             allowed_tools=tuple(rc.allowed_tools),
             attempt=max(job.attempts, 1),
-            labels={"job_id": job.id},
+            labels={**_labels(job.payload), "job_id": job.id},
             **values,
         )
 
@@ -388,6 +404,13 @@ class Orchestrator:
         errs += ctxp.validate(project, worktree, h)
         return (None, False, errs) if errs else (h, False, [])
 
+    def _task_acs(self, job: Job, project: ProjectRef, worktree: Path, task: str) -> int | None:
+        """Count of `task`'s acceptance criteria: payload `acs`, else the context provider's, else None."""
+        acs = job.payload.get("acs")
+        if acs is None:
+            acs = self.s.context.task_acs(project, worktree, task)
+        return len(acs) if isinstance(acs, list) else None
+
     def _enqueue_next(
         self, job: Job, plan: RunPlan, project: ProjectRef, worktree: Path, h: Handoff, next_role: str
     ) -> list[str]:
@@ -409,7 +432,8 @@ class Orchestrator:
             assert feat is not None
             tasks = self.s.context.tasks(project, worktree, feat)
             pending = sorted(t for t, st in tasks.items() if st != "done")
-            self._emit(ev.TASK_DONE, plan, job, task=h.subject, pending=pending)
+            acs = self._task_acs(job, project, worktree, h.subject)
+            self._emit(ev.TASK_DONE, plan, job, task=h.subject, pending=pending, acs=acs)
             if not pending:  # join: the feature goes back to pm once every task is done
                 self.emit(
                     ev.FEATURE_DONE, project=project.name, subject=feat, job_id=job.id, tasks=sorted(tasks)

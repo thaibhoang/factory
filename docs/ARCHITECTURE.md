@@ -43,7 +43,7 @@ Subjects: feature `FEAT-012`, task `T-012-03` (same IDs as ctxkit).
 | Model | Key fields |
 |---|---|
 | `ProjectRef` | `name`, `repo_path`, `base_branch`, `stack` (verify profile name) |
-| `RunPlan` | `run_id`, `project`, `role`, `subject`, `worktree`, `model`, `effort`, `max_turns`, `timeout_s`, `max_cost_usd`, `allowed_tools`, `env`, `attempt`, `labels: dict` |
+| `RunPlan` | `run_id`, `project`, `role`, `subject`, `worktree`, `model`, `effort`, `max_turns`, `timeout_s`, `max_cost_usd`, `allowed_tools`, `env`, `attempt`, `labels: dict` (job payload `labels` stringified, plus `job_id`) |
 | `AgentRequest` | everything the runner needs: `prompt`, `system_append`, `cwd`, `model`, `effort`, `max_turns`, `timeout_s`, `max_cost_usd`, `allowed_tools`, `env`, `transcript_path`; plus `role`, `subject` (labels only, not passed to claude) |
 | `Usage` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `num_turns` |
 | `AgentResult` | `status` (`ok`, `error`, `timeout`, `killed`, `budget`), `exit_code`, `final_text`, `usage`, `session_id`, `transcript_path`, `kill_reason`, `model` (real id from `system/init`), `usage_estimated` (no `result` event: tokens summed from assistant messages, `cost_usd=0` → price from tokens), `subtype` |
@@ -78,6 +78,7 @@ class ContextProvider(Protocol):   # `project` scopes the store: subject IDs rep
     def findings(self, project, worktree, subject) -> list[Finding]: ...
     def checks_passed(self, project, worktree, subject, role) -> None: ...   # close verify findings sent to role
     def tasks(self, project, worktree, feature) -> dict[str, str]: ...       # task -> todo|doing|review|qa|done|blocked
+    def task_acs(self, project, worktree, task) -> list[str] | None: ...     # task's AC ids; None = unknown
 class Sandbox(Protocol):
     def exec(self, spec: ExecSpec) -> ExecResult: ...   # ExecSpec: argv|shell, cwd(worktree), env, timeout_s,
                                                         # network: "none"|"default", image?, mounts?
@@ -96,7 +97,8 @@ verify findings), `allowed_tools` (merged into the run's `--allowedTools`, e.g. 
 `Worker`: `work(orch, *, once, max_jobs) -> int` — the lease/run loop; it **owns `job.payload["worktree"]`**
 (per-task worktrees, merge before the join) and calls `orch.run_stage(job)`. `Git` methods: `worktree_add(repo, path, branch, base)`, `worktree_remove(repo, path)`,
 `diff(cwd, base)`, `changed_files(cwd, base)`, `rev_parse(cwd, ref)`, `commit_all(cwd, msg) -> sha | None`,
-`merge_no_ff(cwd, branch, msg)`, `current_branch(cwd)`.
+`merge_no_ff(cwd, branch, msg)` (raises `GitError` on conflict), `merge_abort(cwd)`, `worktree_attach(repo, path,
+branch)` (existing branch, no `-b`), `current_branch(cwd)`. `FakeGit(conflicts={branch})` makes a merge fail.
 
 Core implementations: `SystemClock`, `SubprocessProc`, `GitCli`, `ClaudeCodeRunner`, `FakeRunner` (scripted,
 also used by golden tests), `NullContext` (native handoff/routing/findings, §6), `CtxkitContext` (lazy import
@@ -131,6 +133,11 @@ class Plugin:
     cli: typer.Typer | None = None                # mounted as `factory <name> …`
     provide: Callable[[HookRegistry, FactoryConfig], None] | None = None  # phase 1: providers
 ```
+
+Plugin CLIs load the config with `factory.config.load_for_cli()`: it honours the global `factory --config`,
+then `$FACTORY_CONFIG`, then `./factory.yaml`, and exits 2 with a message on errors. `factory report [ARGS]`
+runs `factory trace report [ARGS]` when a plugin named `trace` with a CLI is loaded; otherwise it exits 2 with a
+hint. Core does not import trace.
 
 Registration API: `reg.add_plan_run(fn)`, `reg.add_on_stream(fn)`, `reg.add_after_agent(fn)`,
 `reg.add_on_event(fn)`, `reg.provide(kind, name, fn)` with `fn(cfg, deps: Deps) -> impl` (`Deps` = clock,
@@ -187,9 +194,10 @@ repos `.runs`, `.events`, `.context`); blocks put their repos in their own `stor
    synthetic handoff is submitted just before it, so the failing findings and their rounds are recorded. On a non-author run (gates) a failed outcome escalates to `human`.
 8. `context.submit_handoff`, `context.route` → next role; `human` → event `escalated`. Otherwise enqueue the next
    `stage` job (idempotency key `"{subject}:{next_role}:{handoff_id}"`, payload carries `worktree`, `base`,
-   `handoff_id`). Fan-out (gate_plan `approved` on a feature) enqueues one `dev` job per `todo`/`blocked`
+   `protected`, `allow_config`, `labels` (CARRY_PAYLOAD) and `handoff_id`). Fan-out (gate_plan `approved` on a feature) enqueues one `dev` job per `todo`/`blocked`
    task (feature without tasks → dev on the feature); ordering/parallelism belongs to the queue block. Join: qa
-   `done` on a task emits `task.done`; when every task of the feature is done, one `pm` job on the feature is enqueued (key
+   `done` on a task emits `task.done` (data `task`, `pending`, `acs` = number of the task's ACs from payload `acs`
+   or `context.task_acs`, else null); when every task of the feature is done, one `pm` job on the feature is enqueued (key
    `"{feature}:pm:tasks-done:<hash of the task ids>"`, so a later task wave joins again). NullContext learns a feature's tasks from task IDs in pm/tech `refs`.
 9. Return `StageResult(run_id, handoff_id, next_role, status)`.
 
@@ -216,7 +224,7 @@ budget), but it does not reset the mark. When the count is ≥ the cap, the stag
 its verify findings.
 
 Every `escalated` event has `data.cause` ∈ `needs_human | max_visits | rounds | denied | overflow |
-no_handoff | after_agent | submit`, plus a free-text `reason`. `feature.done` (data `tasks`) is emitted on the
+no_handoff | after_agent | submit | merge` (`merge`: the worker could not merge a task branch), plus a free-text `reason`. `feature.done` (data `tasks`) is emitted on the
 feature when its last task is done and the pm join is enqueued.
 Routing table = ctxkit `handoff_to` defaults (ba: spec_ready→pm, needs_review→gate_spec; pm: ready_for_plan→
 tech, ready_for_dev→dev, needs_review→gate_plan; tech: plan_ready→pm, needs_review→gate_plan; dev:
