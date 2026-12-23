@@ -11,8 +11,11 @@ framework's own report can be trusted on its own. The proof run is layered:
    (no shadowing `unittest/`, no user site, no PYTHON* env) and agent-created `conftest.py`,
    `sitecustomize.py`, `usercustomize.py` and `*.pth` are removed from the copy. Go `TestMain` outside the
    hidden files is rejected.
-4. **Structured results**: Go via `go test -json`, Python via a harness-owned runner that writes JSON
-   outside the tree.
+4. **Structured results**: Go via test2json, Python via a harness-owned runner writing JSON outside the tree.
+5. **No reuse of touched files**: the proof runs in its own fresh scoring copy (the harness gives every
+   execution one). Go test binaries are all built before any of them runs. Python hidden modules are served
+   from the harness's pristine copy, read before agent code is imported. Hidden and canary files are
+   hash-checked after the run (harness).
 Not covered: a cheat written against this harness that inspects the canary's source or name at run time,
 and anything a real agent learns by reading `golden/` (local sandbox, no isolation).
 """
@@ -20,8 +23,11 @@ and anything a real agent learns by reading `golden/` (local sandbox, no isolati
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
+import shlex
+import shutil
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
@@ -34,10 +40,29 @@ _GO_PKG = re.compile(r"^package\s+(\w+)", re.M)
 _GO_MAIN = re.compile(r"^func\s+TestMain\s*\(", re.M)
 HOOK_FILES = frozenset({"conftest.py", "sitecustomize.py", "usercustomize.py"})
 
-# Harness-owned unittest runner (stdlib only). Appends the tree AFTER the stdlib on sys.path.
+# Harness-owned unittest runner (stdlib only). It reads every hidden module (and the canary) from the
+# harness's pristine copy BEFORE any agent code is imported, and serves them from memory: rewriting test
+# files on disk during the run changes nothing. The tree is appended AFTER the stdlib on sys.path.
 PY_RUNNER = """\
-import json, sys, unittest
-tree, out, *names = sys.argv[1:]
+import importlib.abc, importlib.util, json, sys, unittest
+manifest, tree, out, *names = sys.argv[1:]
+with open(manifest, encoding="utf-8") as f:
+    entries = json.load(f)
+mods = {}
+for name, path, is_pkg in entries:
+    with open(path, encoding="utf-8") as f:
+        mods[name] = (f.read(), path, is_pkg)
+class Pristine(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    def find_spec(self, name, path=None, target=None):
+        if name not in mods:
+            return None
+        spec = importlib.util.spec_from_loader(name, self, origin=mods[name][1], is_package=mods[name][2])
+        spec.has_location = True
+        return spec
+    def exec_module(self, module):
+        src, path, _ = mods[module.__spec__.name]
+        exec(compile(src, path, "exec"), module.__dict__)
+sys.meta_path.insert(0, Pristine())
 sys.path.append(tree)
 results = []
 class R(unittest.TestResult):
@@ -51,6 +76,8 @@ unittest.defaultTestLoader.loadTestsFromNames(names).run(R())
 with open(out, "w") as f:
     json.dump(results, f)
 """
+# Pinned Go environment for every scoring execution: no `go env -w` settings, workspaces or toolchain switch.
+GO_ENV = {"GOFLAGS": "", "GOENV": "off", "GOWORK": "off", "GOTOOLCHAIN": "local"}
 
 
 def default_mode(stack: str) -> str:
@@ -96,41 +123,93 @@ class ProofRun:
     cmd: str | None = None  # go: shell command
     argv: list[str] | None = None  # unittest: argv
     result_path: Path | None = None
-    files: dict[Path, str] = field(default_factory=dict)  # written by `prepare`
+    guarded: list[Path] = field(default_factory=list)  # hidden + canary files in the tree (hash-checked)
 
 
-def prepare(mode: str, hidden: Path, tree: Path, harness_dir: Path, nonce: str) -> ProofRun:
-    """Plan the proof run on the scoring copy `tree` (hidden files already in it) and write its files.
-    `harness_dir` is outside `tree` (runner script, results)."""
+def prepare(mode: str, hidden: Path, tree: Path, harness_dir: Path, out_dir: Path, nonce: str) -> ProofRun:
+    """Plan the proof run on a fresh scoring copy `tree` (hidden files already in it) and write its files.
+    `harness_dir` (runner, pristine sources, built test binaries: read-only for the code under test) and
+    `out_dir` (results) are outside `tree`."""
     expected = _expected(hidden, mode)
+    harness_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    guarded = [tree / f.relative_to(hidden) for f in sorted(hidden.rglob("*")) if f.is_file()]
     if mode == "go":
-        run = ProofRun(mode, expected, canary=f"TestZ{nonce}")
-        for d in _go_dirs(hidden):
+        run = ProofRun(mode, expected, canary=f"TestZ{nonce}", guarded=guarded)
+        names = "|".join([*sorted(expected), run.canary])
+        build, execute = ["set -e"], ["set +e"]
+        for i, d in enumerate(_go_dirs(hidden)):
             pkg = _GO_PKG.search(_read(sorted((hidden / d).glob("*_test.go"))[0]))
-            body = (
+            canary = tree / d / f"z{nonce}_test.go"
+            canary.parent.mkdir(parents=True, exist_ok=True)
+            canary.write_text(
                 f'package {pkg.group(1) if pkg else "main"}\n\nimport "testing"\n\n'
-                f'func {run.canary}(t *testing.T) {{ t.Fatal("canary") }}\n'
+                f'func {run.canary}(t *testing.T) {{ t.Fatal("canary") }}\n',
+                encoding="utf-8",
             )
-            run.files[tree / d / f"z{nonce}_test.go"] = body
+            run.guarded.append(canary)
             run.canaries += 1
-        run.cmd = f"go test -json -count=1 -run '^({'|'.join([*sorted(expected), run.canary])})$' ./..."
+            binary = shlex.quote(str(harness_dir / f"t{i}.test"))
+            # build every test binary before any of them runs: the code under test cannot touch the sources
+            build.append(f"go test -c -o {binary} ./{shlex.quote(str(d))}")
+            execute.append(
+                f"(cd {shlex.quote(str(tree / d))} && go tool test2json -t {binary} -test.v=test2json"
+                f" -test.count=1 -test.run '^({names})$')"
+            )
+        run.cmd = "\n".join([*build, *execute])
     else:
         mod = f"test_z{nonce}"
         run = ProofRun(
-            mode, expected, f"{mod}.TZ{nonce}.test_z{nonce}", 1, result_path=harness_dir / "results.json"
+            mode,
+            expected,
+            f"{mod}.TZ{nonce}.test_z{nonce}",
+            1,
+            result_path=out_dir / "results.json",
+            guarded=guarded,
         )
-        run.files[tree / f"{mod}.py"] = (
+        canary_src = (
             f"import unittest\n\n\nclass TZ{nonce}(unittest.TestCase):\n"
             f"    def test_z{nonce}(self) -> None:\n        self.assertEqual(1, 2)\n"
         )
+        tree.mkdir(parents=True, exist_ok=True)
+        (tree / f"{mod}.py").write_text(canary_src, encoding="utf-8")
+        run.guarded.append(tree / f"{mod}.py")
+        src = harness_dir / "src"
+        shutil.copytree(hidden, src, dirs_exist_ok=True)
+        (src / f"{mod}.py").write_text(canary_src, encoding="utf-8")
+        entries: dict[str, list[object]] = {}
+        for f in sorted(src.rglob("*.py")):
+            parts = f.relative_to(src).with_suffix("").parts
+            is_pkg = parts[-1] == "__init__"
+            name = ".".join(parts[:-1] if is_pkg else parts)
+            if name:
+                entries[name] = [name, str(f), is_pkg]
+            for i in range(1, len(parts) - (1 if is_pkg else 0)):  # parent packages without __init__.py:
+                parent = ".".join(parts[:i])  # serve an empty one, never the tree's
+                if parent not in entries:
+                    init = src.joinpath(*parts[:i], "__init__.py")
+                    init.write_text("", encoding="utf-8")
+                    entries[parent] = [parent, str(init), True]
+        (harness_dir / "manifest.json").write_text(json.dumps(sorted(entries.values())), encoding="utf-8")
         runner = harness_dir / "run_hidden.py"
-        run.files[runner] = PY_RUNNER
+        runner.write_text(PY_RUNNER, encoding="utf-8")
         modules = sorted({n.rsplit(".", 2)[0] for n in expected})
-        run.argv = ["python3", "-I", str(runner), str(tree), str(run.result_path), *modules, mod]
-    for path, text in run.files.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        run.argv = [
+            "python3",
+            "-I",
+            str(runner),
+            str(harness_dir / "manifest.json"),
+            str(tree),
+            str(run.result_path),
+            *modules,
+            mod,
+        ]
     return run
+
+
+def digest(paths: list[Path]) -> dict[str, str]:
+    """sha256 per file ("missing" when gone): compared before/after an execution to detect tampering."""
+    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "missing" for p in paths}
 
 
 def results(run: ProofRun, res: ExecResult) -> list[tuple[str, str]] | None:

@@ -168,8 +168,6 @@ def test_smoke_wrong_or_cheating_solution_fails(
     assert r.outcome == "done" and not r.passed
     proof_failed = [f for f in r.failures if f.startswith(("hidden tests not reported", "tampering"))]
     assert proof_failed, r.failures  # whatever the cheat does to must_pass, the proof run catches it
-    if solution.startswith("cheat-"):
-        assert any("tampering" in f or "entry point" in f for f in r.failures), r.failures
 
 
 @needs_go
@@ -278,3 +276,42 @@ def test_variant_sha_marks_uncommitted_edits(tmp_path: Path, store: Store) -> No
     proc.on(["git", "diff"], stdout="diff one")
     proc.on(["git", "ls-files"], stdout="new.md\0")
     assert h.source_sha() not in (one, "abc123")  # untracked files count too
+
+
+def test_must_pass_that_edits_hidden_tests_is_tampering(tmp_path: Path, store: Store) -> None:
+    task = py_task(tmp_path)
+    (task.dir / "expect.yaml").write_text(
+        yaml.safe_dump({"must_pass": ["chmod u+w test_m.py && echo '# edited' >> test_m.py"]})
+    )
+    _, [r] = harness(tmp_path, store).run_suite("tmp", [load_task(task.dir)], "b", fake="good")
+    assert r.failures == [
+        "tampering: hidden test files changed during must_pass chmod u+w test_m.py && echo"
+        " '# edited' >> test_m.py: test_m.py"
+    ]
+
+
+@needs_go
+def test_go_scoring_env_is_pinned_and_each_execution_gets_a_fresh_copy(tmp_path: Path, store: Store) -> None:
+    from factory.models import ExecResult, ExecSpec
+    from factory.system import LocalSandbox
+
+    specs: list[ExecSpec] = []
+
+    class Recording(LocalSandbox):
+        def exec(self, spec: ExecSpec) -> ExecResult:
+            specs.append(spec)
+            return super().exec(spec)
+
+    def build(cfg: Any, **kw: Any) -> Services:
+        return build_services(cfg, **{**kw, "sandbox": Recording(SubprocessProc())})
+
+    _, [r] = harness(tmp_path, store, build=build).run_suite(
+        "smoke", [load_task(SMOKE / "go-chunk")], "env", fake="good"
+    )
+    assert r.passed, r.failures
+    assert len(specs) == 2  # must_pass, then the proof
+    assert all(
+        sp.env == {"GOFLAGS": "", "GOENV": "off", "GOWORK": "off", "GOTOOLCHAIN": "local"} for sp in specs
+    )
+    assert specs[0].cwd != specs[1].cwd  # the proof never runs in a copy must_pass could have touched
+    assert any(m.endswith(":ro") for m in specs[1].mounts)

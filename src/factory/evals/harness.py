@@ -20,7 +20,8 @@ import re
 import secrets
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -236,41 +237,62 @@ class Harness:
             s.store.close()
 
     def _score(self, s: Services, task: GoldenTask, tree: Path) -> list[str]:
-        """Run the hidden tests in a throwaway copy of `tree` outside every worktree; delete it after."""
-        failures = []
+        """Each scoring execution (every must_pass command, then the proof run) gets its own fresh copy of
+        `tree` + pristine `hidden/`, outside every worktree, deleted afterwards. Hidden (and canary) files are
+        hash-checked after each execution: the code under test may not touch them."""
+        failures: list[str] = []
         mode = task.expect.prove if task.expect.prove != "auto" else proof.default_mode(task.spec.stack)
         provable = mode != "none" and bool(proof.hidden_tests(task.hidden_dir, mode))
         if mode != "none" and not provable:
             failures.append(f"no hidden tests found for prove mode {mode}")
-        score = Path(tempfile.mkdtemp(prefix="factory-eval-score-", dir=self.score_root))
-        try:
-            dst, hdir = score / "repo", score / "harness"
-            shutil.copytree(tree, dst, ignore=shutil.ignore_patterns(".git"), symlinks=True)
-            proof.neutralize(dst)  # agent hooks (conftest, sitecustomize, .pth) never run in scoring
-            shutil.copytree(task.hidden_dir, dst, dirs_exist_ok=True)
-            for cmd in task.expect.must_pass:
-                res = s.sandbox.exec(ExecSpec(shell=cmd, cwd=dst, timeout_s=self.hidden_timeout_s))
+        env = dict(proof.GO_ENV) if task.spec.stack == "go" or mode == "go" else {}
+        for cmd in task.expect.must_pass:
+            with self._scoring_copy(task, tree) as (dst, _hdir, _odir, guarded):
+                before = proof.digest(guarded)
+                res = s.sandbox.exec(ExecSpec(shell=cmd, cwd=dst, env=env, timeout_s=self.hidden_timeout_s))
                 if res.exit_code != 0:
                     tail = (res.stdout + res.stderr).strip()[-TAIL:]
                     failures.append(f"must_pass failed (exit {res.exit_code}): {cmd}\n{tail}")
+                failures += _tampered(before, proof.digest(guarded), f"must_pass {cmd}")
+        if not provable:
+            return failures
+        with self._scoring_copy(task, tree) as (dst, hdir, odir, _guarded):
             if mode == "go":
                 failures += [
                     f"TestMain outside the hidden tests: {p}"
                     for p in proof.go_test_main(dst, task.hidden_dir)
                 ]
-            if provable:
-                run = proof.prepare(mode, task.hidden_dir, dst, hdir, secrets.token_hex(6))
-                spec = ExecSpec(
-                    shell=run.cmd,
-                    argv=tuple(run.argv) if run.argv else None,
-                    cwd=dst,
-                    timeout_s=self.hidden_timeout_s,
-                    mounts=(str(hdir),),
-                )
-                failures += proof.judge(run, s.sandbox.exec(spec))
+            run = proof.prepare(mode, task.hidden_dir, dst, hdir, odir, secrets.token_hex(6))
+            before = proof.digest(run.guarded)
+            _read_only([*run.guarded, *(p for p in hdir.rglob("*") if p.is_file())])
+            spec = ExecSpec(
+                shell=run.cmd,
+                argv=tuple(run.argv) if run.argv else None,
+                cwd=dst,
+                env=env,
+                timeout_s=self.hidden_timeout_s,
+                mounts=(f"{hdir}:{hdir}:ro", f"{odir}:{odir}"),
+            )
+            failures += proof.judge(run, s.sandbox.exec(spec))
+            failures += _tampered(before, proof.digest(run.guarded), "the proof run")
+        return failures
+
+    @contextmanager
+    def _scoring_copy(self, task: GoldenTask, tree: Path) -> Iterator[tuple[Path, Path, Path, list[Path]]]:
+        """(copy, harness dir, results dir, hidden files in the copy); all removed on exit."""
+        score = Path(tempfile.mkdtemp(prefix="factory-eval-score-", dir=self.score_root))
+        try:
+            dst = score / "repo"
+            shutil.copytree(tree, dst, ignore=shutil.ignore_patterns(".git"), symlinks=True)
+            proof.neutralize(dst)  # agent hooks (conftest, sitecustomize, .pth) never run in scoring
+            shutil.copytree(task.hidden_dir, dst, dirs_exist_ok=True)
+            guarded = [
+                dst / f.relative_to(task.hidden_dir) for f in task.hidden_dir.rglob("*") if f.is_file()
+            ]
+            _read_only(guarded)  # defence in depth under the local sandbox; the hash check is the guard
+            yield dst, score / "harness", score / "out", sorted(guarded)
         finally:
             shutil.rmtree(score, ignore_errors=True)
-        return failures
 
     def _git(self, repo: Path, *args: str) -> str:
         r = self.proc.run(["git", *GIT_ID, *args], cwd=repo, timeout_s=60)
@@ -377,6 +399,21 @@ def check_isolated(base: dict[str, Any]) -> None:
     for key, sec in base.items():
         if key not in CORE_KEYS:
             walk(key, sec)
+
+
+def _read_only(paths: list[Path]) -> None:
+    for p in paths:
+        if p.is_file():
+            p.chmod(0o444)
+
+
+def _tampered(before: dict[str, str], after: dict[str, str], during: str) -> list[str]:
+    changed = sorted(Path(p).name for p in before if after.get(p) != before[p])
+    return (
+        [f"tampering: hidden test files changed during {during}: {', '.join(changed[:10])}"]
+        if changed
+        else []
+    )
 
 
 def _cost(s: Services) -> float:
