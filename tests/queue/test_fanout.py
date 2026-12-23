@@ -102,9 +102,12 @@ def test_queue_holds_later_batches_until_merged(tmp_path: Path) -> None:
     q.enqueue(qjob(id="JZ", subject="T-001-02", role="gate_code"))  # gating applies to dev jobs only
     leased = [j.subject + ":" + str(j.role) for j in iter(lambda: q.lease("w", ["stage"], 60), None)]
     assert leased == ["T-001-01:dev", "T-001-03:dev", "T-001-02:gate_code"]
+    q.complete("JT-001-01")
     q.repo.record_merge("demo", "FEAT-001", "T-001-01", "abc", clock.now())
     assert q.lease("w", ["stage"], 60) is None  # T-001-03 (batch 0) is not merged yet
     q.repo.record_merge("demo", "FEAT-001", "T-001-03", "def", clock.now())
+    assert q.lease("w", ["stage"], 60) is None  # recorded, but T-001-03's job is still live: not merged yet
+    q.complete("JT-001-03")
     assert q.lease("w", ["stage"], 60) is None  # one job per subject: JZ still runs on T-001-02
     q.complete("JZ")
     nxt = q.lease("w", ["stage"], 60)

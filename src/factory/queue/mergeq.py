@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -68,9 +69,17 @@ class MergeQueue:
         self.verifier = verifier
         self.fallback_verify = fallback_verify if fallback_verify is not None else ["make", "verify"]
 
-    def merge_task(self, project: ProjectRef, task: str, recorded: str | None = None) -> MergeOutcome:
+    def merge_task(
+        self,
+        project: ProjectRef,
+        task: str,
+        recorded: str | None = None,
+        unrecord: Callable[[], None] | None = None,
+    ) -> MergeOutcome:
         """Merge and verify `task`. `ok` means verify passed for exactly `sha` (the caller records that).
-        `recorded`: SHA of an earlier verified merge of `task`; it stands only if the task has no new work."""
+        `recorded`: SHA of an earlier verified merge of `task`; it stands only if the task tip is in it.
+        Else the task has new work (a new generation): `unrecord` drops the old record under the lock before
+        merging, so holds wait for the new merge and a failure leaves the task unmerged."""
         feature = feature_of(task)
         if feature is None or feature == task:
             raise ValueError(f"not a task id: {task!r}")
@@ -83,8 +92,13 @@ class MergeQueue:
                 self.git.commit_all(feat_wt, commit_message(feature, "before merging " + task))
             except GitError as e:
                 return MergeOutcome(False, reason="dirty", detail=str(e)[:1000])
-            if recorded is not None and self._is_ancestor(feat_wt, branch_of(task), "HEAD"):
-                return MergeOutcome(True, sha=recorded, detail="already merged and verified", already=True)
+            if recorded is not None:
+                if self._is_ancestor(feat_wt, branch_of(task), recorded):
+                    return MergeOutcome(
+                        True, sha=recorded, detail="already merged and verified", already=True
+                    )
+                if unrecord is not None:
+                    unrecord()
             before = self.git.rev_parse(feat_wt, "HEAD")
             msg = f"Merge {task} into {feature}"
             r = self.proc.run(  # merge_no_ff without the commit (the Git port always commits)

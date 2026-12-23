@@ -237,7 +237,12 @@ class DurableWorker:
                 verifier=plugin_verifier(list(orch.cfg.plugins)),
                 fallback_verify=self.cfg.merge_verify,
             )
-            out = mq.merge_task(project, job.subject, recorded)
+            out = mq.merge_task(
+                project,
+                job.subject,
+                recorded,
+                unrecord=lambda: q.repo.unrecord_merge(job.project, job.subject),
+            )
             if out.ok and not out.already:
                 assert out.sha is not None
                 q.repo.record_merge(job.project, feature, job.subject, out.sha, orch.s.clock.now())

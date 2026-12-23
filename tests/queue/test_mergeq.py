@@ -360,3 +360,32 @@ def test_cleanup_removes_links_not_targets_and_keeps_dirs(tmp_path: Path) -> Non
     WorktreeManager.remove_files(wt, ["dlink/keep", "link", "dlink", "out/x", "../secret", "d"])
     assert (wt / "a.txt").exists() and (wt / "d" / "keep").exists() and outside.exists()
     assert not (wt / "link").is_symlink() and not (wt / "dlink").is_symlink() and not (wt / "out").exists()
+
+
+def test_recorded_task_without_new_work_is_already_merged(tmp_path: Path, repo: ProjectRef) -> None:
+    """qa re-run after a crash between record_merge and complete(): nothing is verified or reported again."""
+    _, orch, q = _worker_env(tmp_path, repo)
+    w = orch.s.worker
+    assert isinstance(w, DurableWorker)
+    q.enqueue(qjob(id="JQ1", subject="T-001-01", role="qa"))
+    assert w.work(orch, once=True) == 1
+    sha = q.repo.merge_sha("demo", "T-001-01")
+    assert sha is not None and orch.kinds().count(TASK_MERGED) == 1
+    calls: list[str] = []
+
+    def spy(project: ProjectRef, wt: Path, b: str) -> tuple[bool, str]:
+        calls.append(b)
+        return True, "ok"
+
+    feat = tmp_path / "state" / "wt" / "demo" / "FEAT-001"
+    proc = SubprocessProc()
+    m = MergeQueue(
+        GitCli(proc), proc, LocalSandbox(proc), WorktreeManager(GitCli(proc), proc, feat.parent.parent)
+    )
+    m.verifier = spy
+    out = m.merge_task(repo, "T-001-01", recorded=sha, unrecord=lambda: calls.append("unrecord"))
+    assert out.ok and out.already and out.sha == sha and calls == []
+    q.enqueue(qjob(id="JQ2", subject="T-001-01", role="qa"))  # the worker path: no second task.merged
+    orch.events.clear()
+    assert w.work(orch, once=True) == 1
+    assert TASK_MERGED not in orch.kinds() and q.repo.merge_sha("demo", "T-001-01") == sha

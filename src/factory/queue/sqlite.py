@@ -289,7 +289,7 @@ class SqliteQueue:
             return None
         if job.role == "pm" and FEATURE_RE.match(job.subject):
             tasks = {j.subject for j in self._task_jobs(job.project, job.subject, role=None)}
-            missing = sorted(tasks - self.repo.merged_tasks(job.project, job.subject))
+            missing = sorted(tasks - self._merged_now(job.project, job.subject))
             return f"join waits for merge of {', '.join(missing)}" if missing else None
         if job.role != "dev" or not TASK_RE.match(job.subject) or not self.cfg.fanout:
             return None
@@ -300,11 +300,19 @@ class SqliteQueue:
             return f"waits for {fanning} running on {feature}"
         decls = self._task_decls(job.project, feature)
         try:
-            missing = waiting_for(job.subject, decls.values(), self.repo.merged_tasks(job.project, feature))
+            missing = waiting_for(job.subject, decls.values(), self._merged_now(job.project, feature))
         except FanoutError as e:  # a cycle would hold every task forever: run in id order instead
             log.warning("fan-out of %s: %s", feature, e)
             return None
         return f"fan-out waits for merge of {', '.join(missing)}" if missing else None
+
+    def _merged_now(self, project: str, feature: str) -> set[str]:
+        """Tasks whose current generation is merged: a verify-pass record and no queued/leased job on the task
+        (a reopened task is unmerged until its new work is merged and recorded again)."""
+        m = FEATURE_RE.match(feature)
+        assert m is not None
+        live = self.repo.live_subjects(project, f"T-{m.group(1)}-%")
+        return self.repo.merged_tasks(project, feature) - live
 
     def _task_jobs(self, project: str, feature: str, *, role: str | None) -> list[Job]:
         m = FEATURE_RE.match(feature)

@@ -254,6 +254,19 @@ class QueueRepo:
                 (project, task, feature, sha, ts(now)),
             )
 
+    def unrecord_merge(self, project: str, task: str) -> None:
+        with self.db.tx() as c:
+            c.execute("DELETE FROM queue_merges WHERE project=? AND task=?", (project, task))
+
+    def live_subjects(self, project: str, subject_like: str) -> set[str]:
+        """Subjects (LIKE pattern) with a queued or leased stage job."""
+        rows = self.db.query(
+            "SELECT DISTINCT subject FROM queue_jobs WHERE project=? AND subject LIKE ? AND kind='stage'"
+            " AND state IN ('queued', 'leased')",
+            (project, subject_like),
+        )
+        return {r["subject"] for r in rows}
+
     def merge_sha(self, project: str, task: str) -> str | None:
         rows = self.db.query("SELECT sha FROM queue_merges WHERE project=? AND task=?", (project, task))
         return str(rows[0]["sha"]) if rows else None
