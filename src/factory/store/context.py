@@ -54,10 +54,11 @@ class ContextRepo:
         with self.db.tx() as c:
             c.execute(
                 "INSERT INTO findings(project, id, subject, sev, ref, at, msg, state, rounds, source, claim,"
-                " updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project, id) DO UPDATE SET"
+                " updated, opened_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(project, id) DO UPDATE SET"
                 " subject=excluded.subject, sev=excluded.sev, ref=excluded.ref, at=excluded.at,"
                 " msg=excluded.msg, state=excluded.state, rounds=excluded.rounds, source=excluded.source,"
-                " claim=excluded.claim, updated=excluded.updated",
+                " claim=excluded.claim, updated=excluded.updated, opened_by=excluded.opened_by",
                 (
                     project,
                     f.id,
@@ -71,6 +72,7 @@ class ContextRepo:
                     f.source,
                     claim,
                     now.isoformat(),
+                    f.opened_by,
                 ),
             )
 

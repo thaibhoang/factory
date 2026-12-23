@@ -117,6 +117,9 @@ class Finding(BaseModel):
     state: FindingState = "open"
     rounds: int = 0
     source: FindingSource = "gate"
+    opened_by: str | None = (
+        None  # role that opened it (gate_spec, qa, system, …); approvals close only their own
+    )
 
 
 class Handoff(BaseModel):
@@ -144,7 +147,7 @@ class Handoff(BaseModel):
         """Plain dict in ctxkit form (`from`/`to`, empty fields dropped)."""
         d = self.model_dump(mode="json", by_alias=True, exclude_none=True)
         for f in d.get("findings", []):
-            for k in ("subject", "state", "rounds", "source"):
+            for k in ("subject", "state", "rounds", "source", "opened_by"):
                 f.pop(k, None)
         return {k: v for k, v in d.items() if v not in ([], {})}
 

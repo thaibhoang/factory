@@ -12,7 +12,6 @@ from typing import Any
 
 from factory.handoff import est_tokens, note_text, qualify, validate_native
 from factory.models import (
-    AUTHOR_ROLES,
     FEATURE_RE,
     GATE_ROLES,
     HUMAN,
@@ -125,48 +124,58 @@ class NullContext:
         return errs
 
     def submit_handoff(self, project: ProjectRef, worktree: Path, h: Handoff) -> Handoff:
+        """Stores `h` and replays its findings. Returns it with id, created and the *stored* finding ids,
+        sources and openers (qualified `closed`/`resolves` too), so events match the store."""
         errs = self.validate(project, worktree, h)
         if errs:
             raise HandoffError(errs)
         with self.repo.db.tx():  # number + insert in one write tx: parallel submits cannot collide
             n = self.repo.count_handoffs(project.name, h.subject) + 1
             h = h.model_copy(update={"id": f"H-{h.subject}-{n:02d}", "created": self.clock.now()})
+            findings = self._apply(project.name, h)
+            h = h.model_copy(
+                update={
+                    "findings": findings,
+                    "closed": [qualify(x, h.subject) for x in h.closed],
+                    "resolves": [qualify(x, h.subject) for x in h.resolves],
+                }
+            )
             self.repo.add_handoff(project.name, h)
-            self._apply(project.name, h)
         return h
 
-    def _apply(self, project: str, h: Handoff) -> None:
+    def _apply(self, project: str, h: Handoff) -> list[Finding]:
         now, subj = self.clock.now(), h.subject
         if h.from_role == SYSTEM:
+            out = []
             for f in h.findings:
                 prev = self.repo.finding(project, f.id)
                 rounds = prev[0].rounds + 1 if prev and prev[0].state != "closed" else 0
-                self.repo.put_finding(
-                    project, f.model_copy(update={"state": "open", "rounds": rounds}), claim=None, now=now
-                )
-            return
-        if h.from_role in AUTHOR_ROLES:  # incl. qa: it passed the deterministic checks
-            self.close_deterministic(project, subj)
+                f = f.model_copy(update={"state": "open", "rounds": rounds, "opened_by": SYSTEM})
+                self.repo.put_finding(project, f, claim=None, now=now)
+                out.append(f)
+            return out
         if h.from_role in GATE_ROLES:
-            self._apply_gate(project, h, now)
-            return
+            return self._apply_gate(project, h, now)
         for x in h.resolves:
             got = self.repo.finding(project, qualify(x, subj))
             if got and got[0].state != "closed":
                 self.repo.put_finding(
                     project, got[0].model_copy(update={"state": "claimed"}), claim=subj, now=now
                 )
+        return []
 
-    def _apply_gate(self, project: str, h: Handoff, now: datetime) -> None:
+    def _apply_gate(self, project: str, h: Handoff, now: datetime) -> list[Finding]:
         """ctxkit replay semantics, plus: re-listing a not-closed id is another round of the same finding
-        (never a reset), and a new finding never overwrites an existing id."""
-        subj = h.subject
-        source = "qa" if h.from_role == "qa" else "gate"
+        (never a reset); a new finding never overwrites an existing id; an approval closes only the open
+        findings its own role opened."""
+        subj, role = h.subject, h.from_role
+        source = "qa" if role == "qa" else "gate"
         known = {f.id: (f, claim) for f, claim in self.repo.findings(project, subj)}
         closed = {qualify(x, subj) for x in h.closed}
         nums = [int(m.group(1)) for fid in known if (m := re.fullmatch(rf"{re.escape(subj)}\.F(\d+)", fid))]
         next_n = max(nums, default=0) + 1
         relisted: set[str] = set()
+        out: list[Finding] = []
         for f in h.findings:
             fid = qualify(f.id, subj) if f.id else None
             prev = known.get(fid) if fid else None
@@ -174,15 +183,25 @@ class NullContext:
                 old = prev[0]
                 sev = min(old.sev, f.sev, key=SEV_ORDER.index)
                 upd = {"state": "open", "rounds": old.rounds + 1, "sev": sev}
-                self.repo.put_finding(project, old.model_copy(update=upd), claim=None, now=now)
+                kept = old.model_copy(update=upd)
+                self.repo.put_finding(project, kept, claim=None, now=now)
                 relisted.add(fid)
+                out.append(kept)
                 continue
             if fid is None or prev is not None:  # no id, or the id belongs to a closed finding
                 fid, next_n = f"{subj}.F{next_n}", next_n + 1
             new = f.model_copy(
-                update={"id": fid, "subject": subj, "state": "open", "rounds": 0, "source": source}
+                update={
+                    "id": fid,
+                    "subject": subj,
+                    "state": "open",
+                    "rounds": 0,
+                    "source": source,
+                    "opened_by": role,
+                }
             )
             self.repo.put_finding(project, new, claim=None, now=now)
+            out.append(new)
         approving = h.status in APPROVING
         for fid, (f, claim) in known.items():
             if fid in relisted or f.state == "closed":
@@ -194,8 +213,9 @@ class NullContext:
                     {"state": "closed"} if approving else {"state": "open", "rounds": f.rounds + 1}
                 )
                 self.repo.put_finding(project, f.model_copy(update=upd2), claim=claim, now=now)
-            elif approving and f.source in ("gate", "qa"):  # approval means no review finding is left open
+            elif approving and f.opened_by == role:
                 self.repo.put_finding(project, f.model_copy(update={"state": "closed"}), claim=claim, now=now)
+        return out
 
     def verify_notes(self, project: str, subject: str) -> str:
         """Open verify/anticheat findings of `subject` as prompt text ('' when none)."""
@@ -208,6 +228,9 @@ class NullContext:
             return ""
         lines = [f"- {f.id} [{f.sev}] {f.ref} {f.msg} (rounds {f.rounds})" for f in open_f]
         return "## Factory checks failed — fix these first\n" + "\n".join(lines) + "\n"
+
+    def checks_passed(self, project: ProjectRef, worktree: Path, subject: str) -> None:
+        self.close_deterministic(project.name, subject)
 
     def close_deterministic(self, project: str, subject: str) -> None:
         """Close open verify/anticheat findings of `subject` (the author's last run passed the checks)."""

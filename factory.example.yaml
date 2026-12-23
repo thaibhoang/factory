@@ -27,8 +27,8 @@ context:
 worker:
   kind: simple
 
-# A subject goes to a human after this many changes_requested/qa_failed/verify_failed since its last approval.
-max_rounds: 3
+# Loop cap: a role runs at most this many stages per subject; the next one goes to a human instead.
+max_visits: 4
 
 # Projects the factory works on (repo_path may be relative to this file). stack = verify profile name.
 projects:

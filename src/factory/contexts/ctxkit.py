@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from factory.contexts.null import NullContext, escalation_due
-from factory.handoff import handoff_from_dict
+from factory.handoff import handoff_from_dict, qualify
 from factory.models import HUMAN, SYSTEM, Finding, Handoff, Pack, ProjectRef
 from factory.ports import HandoffError
 
@@ -69,7 +69,8 @@ class CtxkitContext:
         h, _errs = handoff_from_dict(notes[-1])
         if h is None:
             return None
-        return h.model_copy(update={"id": notes[-1].get("id")})
+        ids = [qualify(f.id, subject) if f.id else "" for f in h.findings]
+        return _finalize(h.model_copy(update={"id": notes[-1].get("id")}), ids)
 
     def validate(self, project: ProjectRef, worktree: Path, h: Handoff) -> list[str]:
         if h.from_role == SYSTEM:
@@ -82,8 +83,11 @@ class CtxkitContext:
         res = self._proj(worktree).handoff(h.to_note())
         if not res.ok:
             raise HandoffError(list(res.errors))
-        self.native.close_deterministic(project.name, h.subject)
-        return h.model_copy(update={"id": res.id, "created": self.native.clock.now()})
+        h = h.model_copy(update={"id": res.id, "created": self.native.clock.now()})
+        return _finalize(h, list(res.finding_ids))  # ctxkit numbers findings itself
+
+    def checks_passed(self, project: ProjectRef, worktree: Path, subject: str) -> None:
+        self.native.checks_passed(project, worktree, subject)
 
     def route(self, project: ProjectRef, worktree: Path, h: Handoff) -> str:
         if h.from_role == SYSTEM:
@@ -114,3 +118,21 @@ class CtxkitContext:
             tid: proj.handoffs.effective_status(tid, st) or st or "todo"
             for tid, _path, st in proj.tasks_of_feature(feature)
         }
+
+
+def _finalize(h: Handoff, ids: list[str]) -> Handoff:
+    """Handoff with qualified finding ids (as ctxkit stored them), sources and qualified closed/resolves."""
+    source = "qa" if h.from_role == "qa" else "gate"
+    findings = [
+        f.model_copy(
+            update={"id": fid or f.id, "subject": h.subject, "source": source, "opened_by": h.from_role}
+        )
+        for f, fid in zip(h.findings, ids + [""] * len(h.findings), strict=False)
+    ]
+    return h.model_copy(
+        update={
+            "findings": findings,
+            "closed": [qualify(x, h.subject) for x in h.closed],
+            "resolves": [qualify(x, h.subject) for x in h.resolves],
+        }
+    )

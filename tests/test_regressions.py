@@ -211,10 +211,10 @@ def test_R6_replan_after_blocked_task_runs_dev_on_feature(tmp_path: Path) -> Non
 # -- round 2: seams and loop caps
 
 
-def test_max_rounds_caps_ping_pong_without_repeated_ids(tmp_path: Path) -> None:
+def test_max_visits_caps_ping_pong_without_repeated_ids(tmp_path: Path) -> None:
     o = _orch(tmp_path)
     r = _r(o)
-    for i in range(3):  # gate invents a new finding id every round; dev never claims anything
+    for i in range(5):  # gate invents a new finding id every round; dev never claims anything
         r.add(
             "gate_code",
             ho(T1, "gate_code", "dev", "changes_requested", findings=[{"sev": "major", "msg": f"issue {i}"}]),
@@ -222,14 +222,15 @@ def test_max_rounds_caps_ping_pong_without_repeated_ids(tmp_path: Path) -> None:
         )
         r.add("dev", ho(T1, "dev", "gate_code", "ready_for_review", verify=V), subject=T1)
     nexts = []
-    for _ in range(3):
+    for _ in range(5):
         nexts.append(o.run_stage(stage_job(T1, "gate_code")).next_role)
         if nexts[-1] == "human":
             break
         o.run_stage(stage_job(T1, "dev"))
-    assert nexts == ["dev", "dev", "human"]
+    assert nexts == ["dev", "dev", "dev", "dev", "human"]
+    assert [c.role for c in r.calls].count("gate_code") == 4  # the 5th gate run never started
     reason = o.s.store.events.list(kind="escalated")[-1].data["reason"]
-    assert "max_rounds" in reason
+    assert "max_visits 4" in reason
 
 
 def test_handoff_accepted_event_carries_findings(tmp_path: Path) -> None:
@@ -239,7 +240,14 @@ def test_handoff_accepted_event_carries_findings(tmp_path: Path) -> None:
     o.run_stage(stage_job(T1, "gate_code"))
     [e] = o.s.store.events.list(kind="handoff.accepted")
     assert e.data["findings"] == [
-        {"id": "F1", "sev": "major", "ref": "AC1", "at": "a.go:3", "msg": "nil deref", "source": "gate"}
+        {
+            "id": "T-012-01.F1",
+            "sev": "major",
+            "ref": "AC1",
+            "at": "a.go:3",
+            "msg": "nil deref",
+            "source": "gate",
+        }
     ]
     assert e.data["closed"] == [] and e.data["resolves"] == []
 
@@ -362,3 +370,97 @@ def test_model_from_init_event(tmp_path: Path) -> None:
     )
     r = ClaudeCodeRunner(spawner=S(lines)).run(req)
     assert r.model == "claude-opus-5-5" and not r.usage_estimated and r.usage.cost_usd == 0.1
+
+
+# -- round 3 (reviewer repros R7-R10)
+
+
+def test_R7_qa_fail_loop_never_escalates(tmp_path: Path) -> None:
+    """dev -> gate_code approved -> qa qa_failed (same major F1) forever. gate_code's approval resets the
+    max_rounds counter AND closes qa's F1, so qa's re-listed F1 becomes a fresh F<n> with rounds 0."""
+    o = _orch(tmp_path)
+    r = _r(o)
+    qf = [{"id": "F1", "sev": "major", "ref": "AC1", "msg": "OTP is not re-sent on retry"}]
+    for _ in range(6):
+        r.add("dev", ho(T1, "dev", "gate_code", "ready_for_review", verify=V), subject=T1)
+        r.add("gate_code", ho(T1, "gate_code", "qa", "approved"), subject=T1)
+        r.add("qa", ho(T1, "qa", "dev", "qa_failed", findings=qf), subject=T1)
+    nexts = []
+    for _ in range(6):
+        o.run_stage(stage_job(T1, "dev"))
+        o.run_stage(stage_job(T1, "gate_code"))
+        nexts.append(o.run_stage(stage_job(T1, "qa")).next_role)
+        if nexts[-1] == "human":
+            break
+    p = o.cfg.project("demo")
+    fs = [(f.id, f.state, f.rounds) for f in o.s.context.findings(p, p.repo_path, T1)]
+    assert "human" in nexts, (nexts, fs)
+
+
+def test_R8_blocked_pm_loop_never_escalates(tmp_path: Path) -> None:
+    """dev blocked -> pm ready_for_dev -> dev blocked ... is not a 'bounce', so nothing caps it."""
+    o = _orch(tmp_path)
+    r = _r(o)
+    for _ in range(6):
+        r.add("dev", ho(T1, "dev", "pm", "blocked"), subject=T1)
+        r.add("pm", ho(T1, "pm", "dev", "ready_for_dev"), subject=T1)
+    nexts = []
+    for _ in range(6):
+        nexts.append(o.run_stage(stage_job(T1, "dev")).next_role)
+        if nexts[-1] == "human":
+            break
+        nexts.append(o.run_stage(stage_job(T1, "pm")).next_role)
+        if nexts[-1] == "human":
+            break
+    assert "human" in nexts, nexts
+
+
+def test_R8b_kept_help_handoff_closes_still_failing_verify_findings(tmp_path: Path) -> None:
+    """Verify fails twice on the same stable id; on the 2nd run dev says blocked, so its handoff is kept.
+    submit -> _apply -> close_deterministic closes T.V-build although the check just failed again."""
+    o = _orch(tmp_path)
+    bad = GateOutcome(
+        passed=False, summary="build red", findings=[Finding(id="V-build", sev="major", msg="undefined: H")]
+    )
+    o.s.hooks.add_after_agent(lambda c, r, h: bad)
+    r = _r(o)
+    r.add("dev", ho(T1, "dev", "gate_code", "ready_for_review", verify=V), subject=T1)
+    r.add("dev", ho(T1, "dev", "pm", "blocked"), subject=T1)
+    assert o.run_stage(stage_job(T1, "dev")).status == "verify_failed"
+    o.run_stage(stage_job(T1, "dev"))
+    p = o.cfg.project("demo")
+    [f] = o.s.context.findings(p, p.repo_path, T1)
+    assert f.state != "closed", (f.id, f.state, f.rounds)
+
+
+def test_R10_event_finding_ids_match_store(tmp_path: Path) -> None:
+    """handoff.accepted carries the agent's ids, not the ids the context assigned (id-less -> '',
+    reused closed id -> renumbered). trace/learning cannot join `closed`/`resolves` to opened findings."""
+    o = _orch(tmp_path)
+    r = _r(o)
+    r.add(
+        "gate_code",
+        ho(T1, "gate_code", "dev", "changes_requested", findings=[{"sev": "major", "msg": "nil deref"}]),
+        subject=T1,
+    )
+    o.run_stage(stage_job(T1, "gate_code"))
+    [e] = o.s.store.events.list(kind="handoff.accepted")
+    p = o.cfg.project("demo")
+    store_ids = [f.id for f in o.s.context.findings(p, p.repo_path, T1)]
+    assert [f["id"] for f in e.data["findings"]] == store_ids  # [''] != ['T-012-01.F1']
+
+
+def test_join_key_changes_with_a_new_task_wave(tmp_path: Path) -> None:
+    F, T2 = "FEAT-012", "T-012-02"
+    o = _orch(tmp_path)
+    r = _r(o)
+    r.add("tech", ho(F, "tech", "gate_plan", "needs_review", refs=[T1]), subject=F)
+    r.add("pm", ho(F, "pm", "gate_plan", "needs_review", refs=[T1, T2]), subject=F)
+    for t in (T1, T2):
+        r.add("qa", ho(t, "qa", "pm", "done", verify=V), subject=t)
+    o.run_stage(stage_job(F, "tech"))
+    first = o.run_stage(stage_job(T1, "qa"))
+    o.run_stage(stage_job(F, "pm"))  # second wave adds T2
+    second = o.run_stage(stage_job(T2, "qa"))
+    keys = {j.idempotency_key for j in o.s.queue.jobs() if j.id in first.enqueued + second.enqueued}  # type: ignore[attr-defined]
+    assert len(first.enqueued) == 1 and len(second.enqueued) == 1 and len(keys) == 2
