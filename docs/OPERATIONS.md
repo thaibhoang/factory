@@ -6,8 +6,8 @@
    `uv`, Docker (add `factory` to the `docker` group), and the `claude` CLI; log it in **as `factory`**
    (`sudo -iu factory claude` once, finish the login). `factory doctor` checks it is on PATH.
 2. `git clone … /srv/factory && cd /srv/factory && uv sync --python 3.12` (owned by `factory`).
-3. `uv run factory init`, then edit `factory.yaml`: all `plugins:`, `worker: {kind: durable}`,
-   `queue: {kind: sqlite}`, `sandbox: {kind: docker}`, your `projects:` (repo clones owned by `factory`).
+3. `uv run factory init`, then edit `factory.yaml` (it already has every block, the durable worker, the
+   sqlite queue and the docker sandbox): your `projects:` (repo clones owned by `factory`).
    Keep `state_dir` outside `/root`, `/etc`, `/run`: the docker sandbox refuses to mount from there.
 4. `uv run factory sandbox build-images` (needs registry access once), then `factory sandbox doctor`.
 5. `sudo cp deploy/factory-worker.service /etc/systemd/system/`, adjust `User`, `WorkingDirectory`,
