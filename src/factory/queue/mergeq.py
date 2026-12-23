@@ -4,9 +4,9 @@ is committed.
 Under the feature lock: commit the task worktree and the feature worktree (factory commits; a tree that cannot
 be committed fails closed, reason `dirty`), `git merge --no-ff --no-commit`, verify, then commit the merge.
 Conflict, red verify or any error → `merge --abort` only (never reset/clean: no work is lost).
-Verify goes through an optional `MergeVerifier` (the verify plugin may expose one as
-`factory.verify.verify_worktree`); without it, `merge_verify` (default `make verify`) runs in the sandbox
-when the worktree has a Makefile.
+Verify goes through an optional `MergeVerifier` (the verify plugin exposes a factory for one,
+`factory.verify.merge_verifier(cfg, sandbox, proc)`); without it, `merge_verify` (default `make verify`)
+runs in the sandbox when the worktree has a Makefile.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from factory.config import FactoryConfig
 from factory.models import ExecSpec, ProjectRef, feature_of
 from factory.ports import Git, Proc, Sandbox
 from factory.queue.worktrees import WorktreeManager, branch_of, commit_message
@@ -44,12 +45,12 @@ class MergeOutcome:
     task_head: str | None = None  # task branch head the verified merge contains (recorded with `sha`)
 
 
-def plugin_verifier(plugins: list[str]) -> MergeVerifier | None:
-    """The verify plugin's worktree verifier, if that plugin is loaded and exposes one."""
-    if "factory.verify" not in plugins:
+def plugin_verifier(cfg: FactoryConfig, sandbox: Sandbox, proc: Proc) -> MergeVerifier | None:
+    """The verify plugin's merge verifier, if that plugin is loaded and exposes one."""
+    if "factory.verify" not in cfg.plugins:
         return None
-    fn = getattr(importlib.import_module("factory.verify"), "verify_worktree", None)
-    return fn if callable(fn) else None
+    make = getattr(importlib.import_module("factory.verify"), "merge_verifier", None)
+    return make(cfg, sandbox, proc) if callable(make) else None
 
 
 class MergeQueue:

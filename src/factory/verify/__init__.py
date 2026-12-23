@@ -18,6 +18,7 @@ reviewing the diff is the backstop; a pass shows `evidence: proven|unproven` in 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +26,9 @@ from factory import events as ev
 from factory.config import FactoryConfig
 from factory.hooks import AfterAgentHook, HookRegistry, PlanRunHook, RunDenied, StageCtx
 from factory.ids import new_id
-from factory.models import AgentResult, Event, Finding, GateOutcome, Handoff, RunPlan
+from factory.models import AgentResult, Event, Finding, GateOutcome, Handoff, ProjectRef, RunPlan
 from factory.plugins import Plugin
+from factory.ports import Proc, Sandbox
 from factory.services import Services
 from factory.system import LocalSandbox
 from factory.verify import changeset
@@ -214,6 +216,47 @@ def register(reg: HookRegistry, services: Services, cfg: FactoryConfig) -> None:
     reg.add_after_agent(make_after_agent(vcfg))
 
 
+def merge_verifier(
+    cfg: FactoryConfig, sandbox: Sandbox, proc: Proc
+) -> Callable[[ProjectRef, Path, str], tuple[bool, str]]:
+    """The merge queue's verifier: anti-cheat + verify of a merged feature worktree against the feature head
+    before the merge (`base`, a sha), with the repo's `.factory/protected.yaml` at that commit."""
+    section = cfg.section("verify")
+    vcfg = section if isinstance(section, VerifyConfig) else VerifyConfig()
+    st = VerifyState(cfg.state_dir)
+
+    def verify_merge(project: ProjectRef, worktree: Path, base: str) -> tuple[bool, str]:
+        if not project.stack:
+            return False, f"project {project.name} has no `stack` (a verify profile name)"
+        profile = load_profile(project.stack)
+        try:
+            manifest = changeset.pin_commit(proc, worktree, base, st.store, dangerous(profile))
+            g = verify_worktree(
+                sandbox=sandbox,
+                worktree=worktree,
+                base=manifest,
+                store=st.store,
+                profile=profile,
+                vcfg=vcfg,
+                log_dir=st.root / "merges" / new_id("V"),
+                deps_root=st.deps,
+                cache_root=st.cache / project.stack,
+            )
+        except ChangeSetError as e:
+            return False, f"verify could not trust its baseline: {e}"[:300]
+        return g.outcome.passed, g.digest
+
+    return verify_merge
+
+
 PLUGIN = Plugin(name="verify", register=register, config_model=VerifyConfig, cli=cli)
 
-__all__ = ["BASE_LABEL", "PIN_LABEL", "PLUGIN", "VerifyConfig", "make_after_agent", "make_plan_run"]
+__all__ = [
+    "BASE_LABEL",
+    "PIN_LABEL",
+    "PLUGIN",
+    "VerifyConfig",
+    "make_after_agent",
+    "make_plan_run",
+    "merge_verifier",
+]
