@@ -108,6 +108,9 @@ class GitCli:
     def worktree_add(self, repo: Path, path: Path, branch: str, base: str) -> None:
         self._git(repo, "worktree", "add", "-b", branch, str(path), base)
 
+    def worktree_attach(self, repo: Path, path: Path, branch: str) -> None:
+        self._git(repo, "worktree", "add", str(path), branch)
+
     def worktree_remove(self, repo: Path, path: Path) -> None:
         self._git(repo, "worktree", "remove", "--force", str(path))
 
@@ -140,6 +143,9 @@ class GitCli:
     def merge_no_ff(self, cwd: Path, branch: str, message: str) -> str:
         self._git(cwd, "merge", "--no-ff", "-m", message, branch)
         return self.rev_parse(cwd, "HEAD")
+
+    def merge_abort(self, cwd: Path) -> None:
+        self._git(cwd, "merge", "--abort")
 
     def current_branch(self, cwd: Path) -> str:
         return self._git(cwd, "rev-parse", "--abbrev-ref", "HEAD").strip()
