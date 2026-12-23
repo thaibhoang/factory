@@ -140,10 +140,16 @@ def drain(s: Services, orch: Orchestrator, limit: int = 60) -> None:
     raise AssertionError("worker did not drain the queue")
 
 
-CARDS: dict[str, dict[str, Any]] = {  # pm's task cards (NullContext has none: see the patch below)
-    T1: {"code": ["calc/sub.go", "calc/sub_test.go"], "labels": ["backend"], "acs": 1},
-    T2: {"code": ["calc/mul.go"], "after": [T1], "labels": ["trivial"], "acs": 1},
-}
+CARDS: list[dict[str, Any]] = [  # pm's task cards, declared in its handoff (`tasks:`, stored by NullContext)
+    {
+        "id": T1,
+        "title": "Sub",
+        "code": ["calc/sub.go", "calc/sub_test.go"],
+        "labels": ["backend"],
+        "acs": ["AC1"],
+    },
+    {"id": T2, "title": "Mul", "code": ["calc/mul.go"], "after": [T1], "labels": ["trivial"], "acs": ["AC2"]},
+]
 
 
 def test_feature_through_every_block(tmp_path: Path) -> None:
@@ -152,7 +158,7 @@ def test_feature_through_every_block(tmp_path: Path) -> None:
     assert isinstance(r, FakeRunner)
     r.add("ba", turn(ho(F, "ba", "gate_spec", "needs_review"), files({"SPEC.md": "spec\n"})), subject=F)
     r.add("gate_spec", turn(ho(F, "gate_spec", "pm", "approved")), subject=F)
-    r.add("pm", turn(ho(F, "pm", "tech", "ready_for_plan", refs=[T1, T2])), subject=F)
+    r.add("pm", turn(ho(F, "pm", "tech", "ready_for_plan", refs=[T1, T2], tasks=CARDS)), subject=F)
     r.add("tech", turn(ho(F, "tech", "gate_plan", "needs_review", refs=[T1, T2])), subject=F)
     r.add("gate_plan", turn(ho(F, "gate_plan", "dev", "approved")), subject=F)
     ready = {t: ho(t, "dev", "gate_code", "ready_for_review", verify=VERIFY) for t in (T1, T2)}
@@ -171,7 +177,6 @@ def test_feature_through_every_block(tmp_path: Path) -> None:
         r.add("gate_code", turn(ho(t, "gate_code", "qa", "approved")), subject=t)
         r.add("qa", turn(ho(t, "qa", "pm", "done", verify=VERIFY)), subject=t)
     r.add("pm", turn(ho(F, "pm", "human", "needs_human", next="open the feature PR")), subject=F)
-    object.__setattr__(s.context, "task_meta", lambda project, wt, task: CARDS.get(task, {}))
     orch = Orchestrator(cfg, s)
     s.queue.enqueue(Job(id="J0", project="demo", subject=F, role="ba"))
     drain(s, orch)
@@ -194,12 +199,15 @@ def test_feature_through_every_block(tmp_path: Path) -> None:
     assert calls.index(("dev", T2)) > calls.index(("qa", T1))
     t2_dev = next(j for j in s.queue.jobs() if j.subject == T2 and j.role == "dev")
     assert t2_dev.payload["labels"].get("trivial") == "true"
+    assert [e.data["acs"] for e in s.store.events.list(kind=ev.TASK_DONE)] == [1, 1]
     # merge queue: both tasks merged into the feature branch, feature done after both
     merged = [e.subject for e in s.store.events.list(kind=TASK_MERGED)]
     assert sorted(merged) == [T1, T2]
     assert isinstance(s.queue, SqliteQueue) and s.queue.repo.merged_tasks("demo", F) == {T1, T2}
     done = s.store.events.list(kind=ev.FEATURE_DONE)
     assert [e.subject for e in done] == [F]
+    order = [e.kind for e in s.store.events.list() if e.kind in (TASK_MERGED, ev.FEATURE_DONE)]
+    assert order == [TASK_MERGED, TASK_MERGED, ev.FEATURE_DONE]  # done means merged
     feat = cfg.state_dir / "wt" / "demo" / F
     assert {"sub.go", "sub_test.go", "mul.go"} <= {p.name for p in (feat / "calc").iterdir()}
     assert sh(feat, "git", "status", "--porcelain") == ""

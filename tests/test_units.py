@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -224,3 +225,56 @@ def test_ids_sortable_and_unique() -> None:
     clock = FakeClock()
     a, b = new_id("R", clock.now()), new_id("R", clock.now().replace(year=2027))
     assert a < b and len(a) == 27 and len({new_id() for _ in range(1000)}) == 1000
+
+
+def _plan(subject: str, frm: str = "pm", **extra: Any) -> Handoff:
+    h, errs = parse_handoff(ho(subject, frm, "tech" if frm == "pm" else "pm",
+                               "ready_for_plan" if frm == "pm" else "plan_ready", **extra))  # fmt: skip
+    assert h is not None, errs
+    return h
+
+
+def test_null_context_task_cards_from_the_pm_handoff(
+    nctx: tuple[NullContext, ProjectRef], tmp_path: Path
+) -> None:
+    ctx, proj = nctx
+    cards = [
+        {"id": "T-012-01", "title": "a", "acs": ["AC1"], "code": ["a.go"], "labels": ["trivial"]},
+        {"id": "T-012-02", "code": ["b.go"], "after": ["T-012-01"], "unknown_key": 1},
+    ]
+    h = _plan("FEAT-012", tasks=cards)
+    assert ctx.validate(proj, tmp_path, h) == []
+    ctx.submit_handoff(proj, tmp_path, h)
+    assert ctx.task_meta(proj, tmp_path, "T-012-01") == {
+        "title": "a", "acs": ["AC1"], "code": ["a.go"], "after": [], "labels": ["trivial"]
+    }
+    assert ctx.task_meta(proj, tmp_path, "T-012-02")["after"] == ["T-012-01"]
+    assert ctx.task_meta(proj, tmp_path, "T-012-09") == {}
+    assert ctx.tasks(proj, tmp_path, "FEAT-012") == {"T-012-01": "todo", "T-012-02": "todo"}
+    # a later card for the same task wins
+    later = _plan("FEAT-012", "tech", tasks=[{"id": "T-012-01", "code": ["c.go"]}])
+    ctx.submit_handoff(proj, tmp_path, later)
+    assert ctx.task_meta(proj, tmp_path, "T-012-01")["code"] == ["c.go"]
+
+
+@pytest.mark.parametrize(
+    ("subject", "frm", "cards", "err"),
+    [
+        ("FEAT-012", "pm", [{"id": "T-013-01"}], "not a task of FEAT-012"),
+        ("FEAT-012", "pm", [{"id": "T-012-01"}, {"id": "T-012-01"}], "duplicate ids"),
+        ("FEAT-012", "pm", [{"id": "T-012-01", "after": ["T-012-07"]}], "after unknown task"),
+        ("FEAT-012", "pm", [{"id": "T-012-01", "after": ["T-012-01"]}], "waits for itself"),
+        ("T-012-01", "pm", [{"id": "T-012-02"}], "only on a feature"),
+    ],
+)
+def test_null_context_rejects_bad_task_cards(
+    nctx: tuple[NullContext, ProjectRef], tmp_path: Path, subject: str, frm: str, cards: Any, err: str
+) -> None:
+    ctx, proj = nctx
+    errs = ctx.validate(proj, tmp_path, _plan(subject, frm, tasks=cards))
+    assert any(err in e for e in errs), errs
+
+
+def test_task_cards_only_from_pm_or_tech() -> None:
+    h, _ = parse_handoff(ho("FEAT-012", "ba", "gate_spec", "needs_review", tasks=[{"id": "T-012-01"}]))
+    assert h is not None and "tasks only from pm or tech" in validate_native(h)

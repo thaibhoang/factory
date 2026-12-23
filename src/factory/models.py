@@ -122,6 +122,23 @@ class Finding(BaseModel):
     )
 
 
+class TaskCard(BaseModel):
+    """A task declared natively in a pm/tech handoff (`tasks:`), for contexts without task files (null)."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    id: str
+    title: str = ""
+    acs: list[str] = Field(default_factory=list)  # AC ids
+    code: list[str] = Field(default_factory=list)  # files/globs it touches (fan-out batches)
+    after: list[str] = Field(default_factory=list)  # task ids it waits for (merged first)
+    labels: list[str] = Field(default_factory=list)  # e.g. [trivial]
+
+    def meta(self) -> dict[str, Any]:
+        """The `task_meta` card (ctxkit's shape)."""
+        return self.model_dump(exclude={"id"})
+
+
 class Handoff(BaseModel):
     """ctxkit handoff schema. YAML keys `from`/`to` map to `from_role`/`to_role`."""
 
@@ -140,6 +157,7 @@ class Handoff(BaseModel):
     resolves: list[str] = Field(default_factory=list)
     open: list[str] = Field(default_factory=list)
     next: str | None = None
+    tasks: list[TaskCard] = Field(default_factory=list)  # pm/tech: task cards (NullContext stores them)
     id: str | None = None
     created: datetime | None = None
 
