@@ -99,6 +99,10 @@ class QueueRepo:
         rows = self.db.query(f"SELECT {_COLS} FROM queue_jobs WHERE id=?", (job_id,))
         return _job(rows[0]) if rows else None
 
+    def get_by_key(self, key: str) -> Job | None:
+        rows = self.db.query(f"SELECT {_COLS} FROM queue_jobs WHERE idempotency_key=?", (key,))
+        return _job(rows[0]) if rows else None
+
     def jobs(self, *, state: str | None = None, project: str | None = None, limit: int = 1000) -> list[Job]:
         sql = f"SELECT {_COLS} FROM queue_jobs WHERE (? IS NULL OR state=?) AND (? IS NULL OR project=?)"
         rows = self.db.query(sql + " ORDER BY id LIMIT ?", (state, state, project, project, limit))
@@ -249,6 +253,10 @@ class QueueRepo:
                 " ON CONFLICT(project, task) DO UPDATE SET sha=excluded.sha, merged_at=excluded.merged_at",
                 (project, task, feature, sha, ts(now)),
             )
+
+    def merge_sha(self, project: str, task: str) -> str | None:
+        rows = self.db.query("SELECT sha FROM queue_merges WHERE project=? AND task=?", (project, task))
+        return str(rows[0]["sha"]) if rows else None
 
     def merged_tasks(self, project: str, feature: str) -> set[str]:
         rows = self.db.query(

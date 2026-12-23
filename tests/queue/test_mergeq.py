@@ -329,3 +329,34 @@ def test_merged_task_cleanup_failure_is_not_a_merge_failure(
     assert (
         TASK_MERGED in orch.kinds() and MERGE_FAILED not in orch.kinds() and ev.ESCALATED not in orch.kinds()
     )
+
+
+def test_verify_rewrites_of_tracked_files_are_undone(repo: ProjectRef, mgr: WorktreeManager) -> None:
+    task = mgr.ensure(repo, "T-001-01")
+    (task / "b.txt").write_text("b\n")
+
+    def fmt(project: ProjectRef, wt: Path, b: str) -> tuple[bool, str]:
+        (wt / "a.txt").write_text("reformatted\n")  # e.g. a formatter with -w
+        (wt / "b.txt").write_text("rewritten\n")
+        return True, "ok"
+
+    assert mq(mgr, verifier=fmt).merge_task(repo, "T-001-01").ok
+    feat = mgr.path(repo, "FEAT-001")
+    assert git(feat, "status", "--porcelain") == ""
+    assert (feat / "a.txt").read_text() == "one\n" and (feat / "b.txt").read_text() == "b\n"
+
+
+def test_cleanup_removes_links_not_targets_and_keeps_dirs(tmp_path: Path) -> None:
+    wt = tmp_path / "w"
+    (wt / "d").mkdir(parents=True)
+    (wt / "a.txt").write_text("a")
+    (wt / "d" / "keep").write_text("k")
+    (wt / "out").mkdir()
+    (wt / "out" / "x").write_text("x")
+    (wt / "link").symlink_to("a.txt")
+    (wt / "dlink").symlink_to("d")
+    outside = tmp_path / "secret"
+    outside.write_text("s")
+    WorktreeManager.remove_files(wt, ["dlink/keep", "link", "dlink", "out/x", "../secret", "d"])
+    assert (wt / "a.txt").exists() and (wt / "d" / "keep").exists() and outside.exists()
+    assert not (wt / "link").is_symlink() and not (wt / "dlink").is_symlink() and not (wt / "out").exists()

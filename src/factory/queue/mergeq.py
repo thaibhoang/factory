@@ -39,6 +39,7 @@ class MergeOutcome:
     sha: str | None = None
     reason: str = ""  # "" | "dirty" | "conflict" | "verify"; detail in `detail`
     detail: str = ""
+    already: bool = False  # nothing new: the recorded, verified merge still covers the task
 
 
 def plugin_verifier(plugins: list[str]) -> MergeVerifier | None:
@@ -67,8 +68,9 @@ class MergeQueue:
         self.verifier = verifier
         self.fallback_verify = fallback_verify if fallback_verify is not None else ["make", "verify"]
 
-    def merge_task(self, project: ProjectRef, task: str) -> MergeOutcome:
-        """Merge and verify `task`. `ok` means verify passed for exactly `sha` (the caller records that)."""
+    def merge_task(self, project: ProjectRef, task: str, recorded: str | None = None) -> MergeOutcome:
+        """Merge and verify `task`. `ok` means verify passed for exactly `sha` (the caller records that).
+        `recorded`: SHA of an earlier verified merge of `task`; it stands only if the task has no new work."""
         feature = feature_of(task)
         if feature is None or feature == task:
             raise ValueError(f"not a task id: {task!r}")
@@ -81,6 +83,8 @@ class MergeQueue:
                 self.git.commit_all(feat_wt, commit_message(feature, "before merging " + task))
             except GitError as e:
                 return MergeOutcome(False, reason="dirty", detail=str(e)[:1000])
+            if recorded is not None and self._is_ancestor(feat_wt, branch_of(task), "HEAD"):
+                return MergeOutcome(True, sha=recorded, detail="already merged and verified", already=True)
             before = self.git.rev_parse(feat_wt, "HEAD")
             msg = f"Merge {task} into {feature}"
             r = self.proc.run(  # merge_no_ff without the commit (the Git port always commits)
@@ -125,12 +129,14 @@ class MergeQueue:
         return MergeOutcome(True, sha=head, detail=("merged earlier, verified now: " + summary)[-1000:])
 
     def _verify(self, project: ProjectRef, wt: Path, base: str) -> tuple[bool, str]:
-        """Verify on the (clean but for the merge) tree; files verify leaves behind are removed, so a later
-        factory commit does not pick them up."""
+        """Verify on the (clean but for the merge) tree. Afterwards the tree is put back as verify found it:
+        tracked files from the index (the merge result), new untracked files removed, so a later factory
+        commit picks up nothing verify wrote."""
         before = set(self.worktrees.untracked(wt))
         try:
             return self._run_verify(project, wt, base)
         finally:
+            self.worktrees.restore_tracked(wt)
             self.worktrees.remove_files(wt, sorted(set(self.worktrees.untracked(wt)) - before))
 
     def _run_verify(self, project: ProjectRef, wt: Path, base: str) -> tuple[bool, str]:
@@ -141,6 +147,12 @@ class MergeQueue:
         r = self.sandbox.exec(ExecSpec(argv=tuple(self.fallback_verify), cwd=wt, timeout_s=VERIFY_TIMEOUT_S))
         tail = (r.stdout + r.stderr).strip().splitlines()[-30:]
         return r.exit_code == 0 and not r.timed_out, "\n".join(tail)
+
+    def _is_ancestor(self, wt: Path, ref: str, of: str) -> bool:
+        r = self.proc.run(["git", "merge-base", "--is-ancestor", ref, of], cwd=wt, timeout_s=60)
+        if r.exit_code not in (0, 1):
+            raise GitError(f"git merge-base --is-ancestor {ref} {of}: {r.stderr.strip()[:500]}")
+        return r.exit_code == 0
 
     def _abort(self, wt: Path) -> None:
         if self.worktrees.in_merge(wt):

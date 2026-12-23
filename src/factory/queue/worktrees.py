@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import fcntl
 import logging
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,6 +16,10 @@ from factory.ports import Git, Proc
 from factory.system import GitError
 
 log = logging.getLogger(__name__)
+
+
+def _within(p: str, root: str) -> bool:
+    return p == root or p.startswith(root.rstrip("/") + "/")
 
 
 def branch_of(subject: str) -> str:
@@ -104,19 +109,32 @@ class WorktreeManager:
         out = self._git(wt, "ls-files", "--others", "--exclude-standard", "-z")
         return [p for p in out.split("\0") if p]
 
+    def restore_tracked(self, wt: Path) -> None:
+        """Tracked files back to the index (undo what a verify step rewrote: formatters, go mod tidy)."""
+        self._git(wt, "restore", "--worktree", "--", ".")
+
     @staticmethod
     def remove_files(wt: Path, rel: list[str]) -> None:
-        """Delete files (left by verify) and the directories they leave empty, never outside `wt`."""
-        root = wt.resolve()
+        """Delete files (or symlinks — never their targets) left by verify, then the directories they leave
+        empty; never anything outside `wt`, never a directory with content."""
+        root = os.path.normpath(wt.absolute())
+        real_root = os.path.realpath(root)
         for r in rel:
-            p = (wt / r).resolve()
-            if not p.is_relative_to(root) or p == root:
+            p = os.path.normpath(os.path.join(root, r))
+            parent = os.path.dirname(p)
+            if not _within(p, root) or p == root:
                 continue
-            p.unlink(missing_ok=True)
-            for parent in p.parents:
-                if parent == root or not parent.is_relative_to(root) or any(parent.iterdir()):
-                    break
-                parent.rmdir()
+            if os.path.realpath(parent) != os.path.normpath(
+                os.path.join(real_root, os.path.relpath(parent, root))
+            ):
+                continue  # a symlinked directory on the way: the file is somewhere else
+            if os.path.islink(p) or os.path.isfile(p):
+                os.unlink(p)  # a symlink is removed itself; its target is untouched
+            while (
+                parent != root and _within(parent, root) and os.path.isdir(parent) and not os.listdir(parent)
+            ):
+                os.rmdir(parent)
+                parent = os.path.dirname(parent)
 
     def in_merge(self, wt: Path) -> bool:
         r = self.proc.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=wt, timeout_s=60)

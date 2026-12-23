@@ -25,6 +25,7 @@ PAUSED = "paused"
 SCAN = 200  # candidates per page while looking for an admissible job
 JOIN_MARK = ":tasks-done:"  # in the key of the orchestrator's pm join on a feature
 TaskMeta = Callable[[str, str], Mapping[str, Any]]  # (project, task) -> task card ({} unknown)
+ENQUEUE_DISCARDED = "job.enqueue_discarded"  # a staged job was not written (stage raised or lease lost)
 JOB_DEAD = "job.dead"  # data: error, attempts (out of attempts: reaped lease or failed retry)
 
 
@@ -80,28 +81,53 @@ class SqliteQueue:
         if not job.id:
             job = job.model_copy(update={"id": new_id("J", self.clock.now())})
         parent: Job | None = getattr(self._staging, "parent", None)
-        if parent is not None:  # inside `staged`: buffered, written at the end in one transaction
-            key = job.idempotency_key or ""
-            if JOIN_MARK not in key:  # the join keeps its key: two qa stages may both trigger it
-                job = job.model_copy(update={"idempotency_key": f"{job.subject}:{job.role}:from:{parent.id}"})
-            self._staging.buffer.append(job)
-            return job
-        return self._insert(job)
+        if parent is None:
+            return self._insert(job)
+        # inside `staged`: buffered, written at the end in one transaction
+        if JOIN_MARK not in (
+            job.idempotency_key or ""
+        ):  # the join keeps its key: two qa stages may trigger it
+            # one child per subject and parent job: a re-run of the parent (crash before complete) adds
+            # nothing, even if it routes elsewhere — the first decision wins
+            job = job.model_copy(update={"idempotency_key": f"{job.subject}:from:{parent.id}"})
+        key = job.idempotency_key
+        known = self.repo.get_by_key(key) if key else None
+        if known is not None:  # written by an earlier run of the parent: report the real job
+            return known
+        buffer: list[Job] = self._staging.buffer
+        for b in buffer:
+            if key and b.idempotency_key == key:
+                return b
+        buffer.append(job)
+        return job
 
     @contextmanager
-    def staged(self, parent: Job) -> Iterator[None]:
+    def staged(self, parent: Job, owner: str | None = None) -> Iterator[None]:
         """Run a stage with its enqueues staged: on success they are written in ONE transaction (a fan-out
-        batch appears at once, holds included), keyed by (subject, role, parent job) — a re-run of the same
-        parent job after a crash enqueues nothing new. On an exception nothing is enqueued (it retries)."""
+        batch appears at once, holds included), keyed by (subject, parent job), so a re-run of the same parent
+        job after a crash enqueues nothing new. Nothing is written when the stage raises or when `owner` no
+        longer holds the parent's lease; `job.enqueue_discarded` then names the ids already reported."""
         self._staging.parent, self._staging.buffer = parent, []
+        ok = False
         try:
             yield
-            buffered: list[Job] = self._staging.buffer
+            ok = True
         finally:
+            buffered: list[Job] = self._staging.buffer
             self._staging.parent, self._staging.buffer = None, []
-        with self.repo.db.tx():
-            for job in buffered:
-                self._insert(job)
+            if ok:
+                with self.repo.db.tx():
+                    cur = self.repo.get(parent.id)
+                    held = owner is None or (
+                        cur is not None and cur.state == "leased" and cur.lease_owner == owner
+                    )
+                    if held:
+                        for job in buffered:
+                            self._insert(job)
+                ok = held
+            if not ok:
+                for job in buffered:
+                    self._emit(ENQUEUE_DISCARDED, job, parent=parent.id)
 
     def _insert(self, job: Job) -> Job:
         for _ in range(3):

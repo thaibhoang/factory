@@ -292,27 +292,50 @@ def test_enqueue_takes_fanout_declarations_from_task_card(queue: SqliteQueue) ->
     }
 
 
-def test_staged_enqueue_is_atomic_and_keyed_by_parent(queue: SqliteQueue) -> None:
+def test_staged_enqueue_is_atomic_and_keyed_by_parent(tmp_path: Path, clock: FakeClock) -> None:
+    from factory.store import Store
+    from factory.store.queue import QueueRepo
+    from tests.fakes import RecordingSink
+
+    sink = RecordingSink()
+    queue = SqliteQueue(QueueRepo(Store.open(tmp_path / "s.db").db), clock, events=sink)
     parent = qjob(id="GP", subject="FEAT-001", role="gate_plan")
     with queue.staged(parent):
         a = queue.enqueue(qjob(subject="T-001-01", idempotency_key="T-001-01:dev:H1"))
         queue.enqueue(qjob(subject="T-001-02", idempotency_key="T-001-02:dev:H1"))
         join = queue.enqueue(qjob(subject="FEAT-001", role="pm", idempotency_key="FEAT-001:pm:tasks-done:ab"))
         assert queue.jobs() == []  # nothing visible until the stage returns
-    assert a.idempotency_key == "T-001-01:dev:from:GP" and join.idempotency_key == "FEAT-001:pm:tasks-done:ab"
-    assert len(queue.jobs()) == 3
-    with queue.staged(parent):  # the same gate_plan job re-run after a crash: a new handoff id, same jobs
-        queue.enqueue(qjob(subject="T-001-01", idempotency_key="T-001-01:dev:H2"))
-    assert len(queue.jobs()) == 3
+    assert a.idempotency_key == "T-001-01:from:GP" and join.idempotency_key == "FEAT-001:pm:tasks-done:ab"
+    assert len(queue.jobs()) == 3 and queue.get(a.id) is not None  # the reported id is the stored one
+    with queue.staged(parent):  # the same parent re-run after a crash, now routing elsewhere: nothing new
+        again = queue.enqueue(qjob(subject="T-001-01", role="pm", idempotency_key="T-001-01:pm:H2"))
+    assert len(queue.jobs()) == 3 and again.id == a.id and again.role == "dev"  # the first decision wins
 
     try:
         with queue.staged(qjob(id="X", subject="FEAT-002")):
-            queue.enqueue(qjob(subject="T-002-01"))
+            lost = queue.enqueue(qjob(subject="T-002-01"))
             raise RuntimeError("stage crashed")
     except RuntimeError:
         pass
-    assert len(queue.jobs()) == 3  # a crashed stage enqueues nothing
+    assert len(queue.jobs()) == 3  # a crashed stage enqueues nothing …
+    assert [(e.kind, e.job_id) for e in sink.events] == [("job.enqueue_discarded", lost.id)]  # … and says so
     assert queue.enqueue(qjob(id="Y", subject="FEAT-003")).id == "Y"  # staging is over
+
+
+def test_staged_enqueue_needs_the_parent_lease(queue: SqliteQueue, clock: FakeClock) -> None:
+    queue.enqueue(qjob(id="P", subject="T-001-01", role="gate_code"))
+    p = queue.lease("w1", ["stage"], 10)
+    assert p is not None
+    clock.advance(11)
+    queue.reap()  # w1 lost the lease (e.g. paused machine); someone else may run P now
+    with queue.staged(p, owner="w1"):
+        queue.enqueue(qjob(subject="T-001-01", role="qa"))
+    assert [j.id for j in queue.jobs()] == ["P"]
+    q2 = queue.lease("w2", ["stage"], 10)
+    assert q2 is not None
+    with queue.staged(q2, owner="w2"):
+        queue.enqueue(qjob(subject="T-001-01", role="qa"))
+    assert len(queue.jobs()) == 2
 
 
 def test_unknown_after_dependency_waits(queue: SqliteQueue, clock: FakeClock) -> None:

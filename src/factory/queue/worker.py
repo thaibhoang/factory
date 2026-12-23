@@ -128,7 +128,7 @@ class DurableWorker:
                 project = orch.cfg.project(job.project)
                 mgr = self._worktrees(orch)
                 job = self._place(mgr, project, job)
-                res = self._run_stage(orch, mgr, project, job)
+                res = self._run_stage(orch, mgr, project, job, owner)
             except Exception as e:
                 log.exception("stage job %s crashed", job.id)
                 err = f"{type(e).__name__}: {e}"
@@ -147,16 +147,16 @@ class DurableWorker:
         return res
 
     def _run_stage(
-        self, orch: Any, mgr: WorktreeManager | None, project: ProjectRef, job: Job
+        self, orch: Any, mgr: WorktreeManager | None, project: ProjectRef, job: Job, owner: str
     ) -> StageResult:
         q: SqliteQueue = orch.s.queue
         if mgr is None or not FEATURE_RE.match(job.subject):
-            with q.staged(job):  # the jobs this stage enqueues land together, keyed by this job
+            with q.staged(job, owner):  # the jobs this stage enqueues land together, keyed by this job
                 res: StageResult = orch.run_stage(job)
             return res
         with mgr.lock(project, job.subject):  # feature stages, task forks and merges never overlap
             mgr.abort_interrupted(mgr.path(project, job.subject))  # never run on (or commit) a half merge
-            with q.staged(job):  # fan-out: every dev job of the batch appears in one transaction
+            with q.staged(job, owner):  # fan-out: every dev job of the batch appears in one transaction
                 res = orch.run_stage(job)
             try:  # the stage's output (spec, plan) becomes part of the feature branch tasks fork from
                 mgr.git.commit_all(
@@ -227,8 +227,7 @@ class DurableWorker:
         assert feature is not None
         data = {"project": job.project, "subject": job.subject, "role": job.role, "job_id": job.id}
         q: SqliteQueue = orch.s.queue
-        if job.subject in q.repo.merged_tasks(job.project, feature):  # verified and recorded before a crash
-            return
+        recorded = q.repo.merge_sha(job.project, job.subject)  # a verified merge stands only without new work
         try:
             mq = MergeQueue(
                 orch.s.git,
@@ -238,8 +237,8 @@ class DurableWorker:
                 verifier=plugin_verifier(list(orch.cfg.plugins)),
                 fallback_verify=self.cfg.merge_verify,
             )
-            out = mq.merge_task(project, job.subject)
-            if out.ok:
+            out = mq.merge_task(project, job.subject, recorded)
+            if out.ok and not out.already:
                 assert out.sha is not None
                 q.repo.record_merge(job.project, feature, job.subject, out.sha, orch.s.clock.now())
                 orch.emit(TASK_MERGED, **data, task=job.subject, feature=feature, sha=out.sha)
