@@ -64,9 +64,16 @@ def rel_path(path: str, project: str, cwd: str | None = None) -> str | None:
     return rel.replace(os.sep, "/")
 
 
-def denied_path(path: str, cwd: str | None, cfg: dict[str, Any]) -> str | None:
-    """The deny path (factory state dir) `path` lies in, if any."""
+def _inside(full: str, d: str) -> bool:
+    return full == d or full.startswith(d.rstrip(os.sep) + os.sep)
+
+
+def denied_path(path: str, cwd: str | None, cfg: dict[str, Any], allow: str | None = None) -> str | None:
+    """The deny path (factory state dir) `path` lies in, if any. `allow`: the agent's own worktree, which
+    lives under the state dir (`<state_dir>/wt/...`) and stays writable."""
     full = os.path.realpath(os.path.join(cwd or os.getcwd(), os.path.expanduser(path)))
+    if allow and _inside(full, os.path.realpath(allow)):
+        return None
     for d in cfg.get("deny_paths") or []:
         d = os.path.realpath(str(d))
         if full == d or full.startswith(d.rstrip(os.sep) + os.sep):

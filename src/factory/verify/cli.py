@@ -82,7 +82,7 @@ def install_cmd(
     profile: ProfileOpt = None,
     protect: ProtectOpt = None,
 ) -> None:
-    """Merge the factory hooks into <worktree>/.claude/settings.json (idempotent)."""
+    """Merge the factory hooks into <worktree>/.claude/settings.local.json (idempotent)."""
     worktree = worktree.resolve()
     prof = _profile(worktree, profile)
     pf = worktree / PROTECTED_FILE

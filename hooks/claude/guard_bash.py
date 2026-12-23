@@ -62,9 +62,14 @@ def _git_rule(tok: list[str]) -> str | None:
 
 def decide(event: dict[str, Any], cfg: dict[str, Any], project: str) -> str | None:
     cmd = str((event.get("tool_input") or {}).get("command") or "")
+    # the agent's own worktree lives under the state dir: its absolute path is allowed (not with `/..`)
+    seen = cmd
+    for p in {project.rstrip("/"), os.path.realpath(project)}:
+        if p and p != "/":
+            seen = re.sub(re.escape(p) + r"(?![^/\s'\"])(?!/\.\.)", "", seen)
     for d in cfg.get("deny_paths") or []:  # any mention of the factory state dir (read or write)
         d = str(d).rstrip("/")
-        if d and d in cmd:
+        if d and d in seen:
             return "the factory's state dir is off limits"
     protected = list(cfg.get("protected") or [])
     cwd: str | None = str(event.get("cwd") or project)

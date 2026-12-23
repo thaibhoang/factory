@@ -128,10 +128,12 @@ def test_installed_hook_files_pass_only_as_rendered(repo: Repo) -> None:
     repo.write(".claude/factory-hooks.json", conf.replace('"acceptance/**"', '"x/**"'))  # glob dropped
     assert rules(repo.ac(GO, protected=["acceptance/**"])) == [("config", "major")]
     install_hooks(repo.root, GO, ["acceptance/**"])
-    settings = (repo.root / ".claude/settings.json").read_text()
-    repo.write(".claude/settings.json", settings.replace('"hooks": {', '"disableAllHooks": true, "hooks": {'))
+    settings = (repo.root / ".claude/settings.local.json").read_text()
+    repo.write(
+        ".claude/settings.local.json", settings.replace('"hooks": {', '"disableAllHooks": true, "hooks": {')
+    )
     assert rules(repo.ac(GO)) == [("config", "major")]
-    repo.rm(".claude/settings.json").write(".claude/other.json", "{}")
+    repo.rm(".claude/settings.local.json").write(".claude/other.json", "{}")
     assert rules(repo.ac(GO)) == [("config", "major")]
 
 

@@ -154,12 +154,15 @@ def test_install_hooks_merges_idempotently(tmp_path: Path) -> None:
     (tmp_path / ".claude").mkdir()
     mine = {"matcher": "Bash", "hooks": [{"type": "command", "command": "mine.sh"}]}
     user = {"permissions": {"allow": ["Bash(ls)"]}, "hooks": {"PreToolUse": [mine]}}
-    (tmp_path / ".claude/settings.json").write_text(json.dumps(user))
+    (tmp_path / ".claude/settings.local.json").write_text(json.dumps(user))
+    shared = '{"hooks": {}}\n'  # the repo's committed settings: never touched (machine paths stay local)
+    (tmp_path / ".claude/settings.json").write_text(shared)
     go = load_profile("go")
     install_hooks(tmp_path, go, ["acceptance/**"])
-    first = json.loads((tmp_path / ".claude/settings.json").read_text())
+    first = json.loads((tmp_path / ".claude/settings.local.json").read_text())
     install_hooks(tmp_path, go, ["acceptance/**"])
-    second = json.loads((tmp_path / ".claude/settings.json").read_text())
+    second = json.loads((tmp_path / ".claude/settings.local.json").read_text())
+    assert (tmp_path / ".claude/settings.json").read_text() == shared
     assert first == second
     assert second["permissions"] == user["permissions"]
     pre = second["hooks"]["PreToolUse"]

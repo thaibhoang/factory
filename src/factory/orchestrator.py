@@ -469,7 +469,12 @@ class Orchestrator:
         subjects: list[tuple[str, str]] = []  # (subject, idempotency key)
         task_labels: dict[str, dict[str, Any]] = {}
         join_tasks: dict[str, list[str]] = {}
-        if plan.role == "gate_plan" and h.status == "approved" and FEATURE_RE.match(h.subject):
+        # tasks go out on a plan approval, and when pm/tech send a feature with (new) task cards straight to
+        # dev (e.g. a follow-up task found at the join)
+        fan_out = (plan.role == "gate_plan" and h.status == "approved") or (
+            plan.role in ("pm", "tech") and h.status == "ready_for_dev"
+        )
+        if fan_out and FEATURE_RE.match(h.subject):
             tasks = self.s.context.tasks(project, worktree, h.subject)
             if not tasks:  # a feature without tasks is built as one unit
                 subjects = [(h.subject, f"{h.subject}:{next_role}:{h.id}")]

@@ -12,12 +12,13 @@ from typing import Any
 
 from factory.contexts.null import NullContext, escalation_due
 from factory.handoff import handoff_from_dict, qualify
-from factory.models import HUMAN, SYSTEM, Finding, Handoff, Pack, ProjectRef
+from factory.models import HUMAN, SYSTEM, Finding, Handoff, Pack, ProjectRef, TaskCard, feature_of
 from factory.ports import HandoffError
 
 HOOK_MARK = "hook session-start"
 # dontAsk denies tools outside --allowedTools; agents need ctx_get/ctx_find/ctx_handoff (MCP server ctxkit)
 CTXKIT_TOOLS = ("mcp__ctxkit",)
+CARD_ROLES = ("pm", "tech")  # roles whose handoffs may declare task cards
 
 
 def ctxkit_hooks_installed(worktree: Path) -> bool:
@@ -47,7 +48,19 @@ class CtxkitContext:
     def pack(
         self, project: ProjectRef, worktree: Path, role: str, subject: str, payload: Mapping[str, Any]
     ) -> Pack:
-        pk = self._proj(worktree).pack(role, subject)
+        proj = self._proj(worktree)
+        # ba gets the request as the search query (ctxkit: subject_kind any). A feature the BA has not
+        # written yet is unknown to ctxkit: pack without a subject; the SessionStart hook cannot build that
+        # pack either, so it is pushed in the prompt.
+        q = str(payload.get("instructions") or "")[:2000] or None if role == "ba" else None
+        fresh_feature = False
+        try:
+            pk = proj.pack(role, subject, q=q)
+        except Exception as e:
+            if role != "ba" or type(e).__name__ != "PackError" or "unknown" not in str(e):
+                raise
+            pk = proj.pack(role, None, q=q)
+            fresh_feature = True
         env = {"CTX_ROLE": role, "CTX_SUBJECT": subject}
         if payload.get("base"):
             env["CTX_BASE"] = str(payload["base"])
@@ -56,7 +69,7 @@ class CtxkitContext:
             tokens=int(pk.tokens),
             hash=str(pk.hash),
             overflow=bool(pk.overflow),
-            push=not ctxkit_hooks_installed(worktree),
+            push=fresh_feature or not ctxkit_hooks_installed(worktree),
             env=env,
             notes=self.native.verify_notes(project.name, subject),
             allowed_tools=CTXKIT_TOOLS,
@@ -113,15 +126,49 @@ class CtxkitContext:
         return out + self.native.findings(project, worktree, subject)
 
     def task_meta(self, project: ProjectRef, worktree: Path, task: str) -> dict[str, Any]:
-        meta = self._proj(worktree).task_meta(task)
-        return dict(meta) if isinstance(meta, dict) else {}
+        """ctxkit's card meta; `after`/`labels` (no ctxkit meta keys) come from the pm/tech handoff card."""
+        proj = self._proj(worktree)
+        meta = proj.task_meta(task)
+        out = dict(meta) if isinstance(meta, dict) else {}
+        feature = feature_of(task)
+        if feature and feature != task:
+            card = self._declared_cards(proj, feature).get(task)
+            if card is not None:
+                out = {**card.meta(), **out}
+        return out
 
     def tasks(self, project: ProjectRef, worktree: Path, feature: str) -> dict[str, str]:
         proj = self._proj(worktree)
-        return {
-            tid: proj.handoffs.effective_status(tid, st) or st or "todo"
-            for tid, _path, st in proj.tasks_of_feature(feature)
-        }
+        self._materialize_cards(proj, feature)
+        # ctxkit 0.4: TaskInfo(id, path, status=effective, fm_status=frontmatter)
+        return {t.id: t.status or t.fm_status or "todo" for t in proj.tasks_of_feature(feature)}
+
+    def _declared_cards(self, proj: Any, feature: str) -> dict[str, TaskCard]:
+        """Task cards declared in the feature's pm/tech handoffs (`tasks:`), newest card per id."""
+        cards: dict[str, TaskCard] = {}
+        for note in proj.handoffs.notes(feature):
+            if note.get("from") not in CARD_ROLES:
+                continue
+            h, _errs = handoff_from_dict(note)
+            for card in h.tasks if h is not None else []:
+                cards[card.id] = card
+        return cards
+
+    def _materialize_cards(self, proj: Any, feature: str) -> None:
+        """A pm/tech agent may declare its tasks in the handoff instead of writing ctxkit task files; ctxkit
+        packs and fan-out need the files. Missing ones are created (in id order) in the feature worktree,
+        which is committed before any task forks from it."""
+        cards = self._declared_cards(proj, feature)
+        known = {t.id for t in proj.tasks_of_feature(feature)}
+        for tid in sorted(set(cards) - known):
+            card = cards[tid]
+            acs = [a if "." in a else f"{feature}.{a}" for a in card.acs]
+            meta: dict[str, Any] = {"title": card.title or tid, "acs": acs, "code": list(card.code)}
+            goal = f"## Goal\n{card.title or tid}\n"
+            res = proj.write("pm", "create", f"task:{feature}", text=goal, meta=meta)
+            created = str(getattr(res, "ref", "") or "")
+            if getattr(res, "status", "") != "ok" or created.split("@")[0] != tid:
+                raise HandoffError([f"could not create ctxkit task card {tid}: {res}"])
 
 
 def _finalize(h: Handoff, ids: list[str]) -> Handoff:

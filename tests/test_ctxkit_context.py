@@ -153,3 +153,57 @@ def test_task_meta_from_ctxkit(repo: Path, tmp_path: Path) -> None:
     proj = ProjectRef(name="demo", repo_path=repo)
     assert ctx.task_meta(proj, repo, "T-001-01")["acs"] == ["FEAT-001.AC1"]
     assert ctx.task_meta(proj, repo, "T-001-99") == {}
+
+
+def test_ba_pack_for_a_feature_not_written_yet(repo: Path, tmp_path: Path) -> None:
+    """The first ba stage of a new feature: ctxkit does not know the subject yet; the pack is built from the
+    request (q) without a subject and pushed in the prompt."""
+    store = Store.open(tmp_path / "f.db")
+    ctx = CtxkitContext(NullContext(store.context, FakeClock()))
+    proj = ProjectRef(name="demo", repo_path=repo)
+    pk = ctx.pack(proj, repo, "ba", "FEAT-002", {"instructions": "Owners reset their password via OTP"})
+    assert pk.text and pk.push is True
+    assert pk.env["CTX_SUBJECT"] == "FEAT-002"
+    with pytest.raises(Exception, match="unknown"):
+        ctx.pack(proj, repo, "dev", "T-009-01", {})
+
+
+def test_task_cards_declared_in_the_pm_handoff_become_ctxkit_tasks(tmp_path: Path) -> None:
+    """pm may declare its cards in `tasks:` instead of writing ctxkit task files: fan-out materializes them
+    (ids in order), packs for the tasks work, and `after`/`labels` come from the handoff card."""
+    r = tmp_path / "repo2"
+    r.mkdir()
+    _run(r, "git", "init", "-q", "-b", "main")
+    _run(r, CTXKIT, "init", "--no-hooks")
+    spec = "## Context\nx\n## Acceptance criteria\n- **AC1**: a\n- **AC2**: b\n"
+    _run(r, CTXKIT, "write", "create", "feature", "--role", "ba", "--meta", '{"title": "F"}', stdin=spec)
+    store = Store.open(tmp_path / "f.db")
+    ctx = CtxkitContext(NullContext(store.context, FakeClock()))
+    proj = ProjectRef(name="demo", repo_path=r)
+    h = Handoff.model_validate(
+        {
+            "subject": "FEAT-001",
+            "from": "pm",
+            "to": "gate_plan",
+            "status": "needs_review",
+            "did": ["split"],
+            "tasks": [
+                {"id": "T-001-01", "title": "one", "acs": ["AC1"], "code": ["a.rb"]},
+                {
+                    "id": "T-001-02",
+                    "title": "two",
+                    "acs": ["AC2"],
+                    "code": ["b.rb"],
+                    "after": ["T-001-01"],
+                    "labels": ["trivial"],
+                },
+            ],
+        }
+    )
+    ctx.submit_handoff(proj, r, h)
+    assert ctx.tasks(proj, r, "FEAT-001") == {"T-001-01": "todo", "T-001-02": "todo"}
+    assert ctx.tasks(proj, r, "FEAT-001") == {"T-001-01": "todo", "T-001-02": "todo"}  # idempotent
+    meta = ctx.task_meta(proj, r, "T-001-02")
+    assert meta["after"] == ["T-001-01"] and meta["labels"] == ["trivial"]
+    assert meta["acs"] == ["FEAT-001.AC2"]
+    assert ctx.pack(proj, r, "dev", "T-001-02", {}).tokens > 0
