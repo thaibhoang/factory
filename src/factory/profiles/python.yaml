@@ -1,0 +1,64 @@
+# Python verify profile. PYTHONPYCACHEPREFIX: planted __pycache__/*.pyc files in the worktree are never loaded.
+name: python
+format: 'ruff format --no-cache {file}'
+env: {VERIFY_PYTEST: 'import sys, pytest; sys.path.append(""); raise SystemExit(pytest.console_main())'}
+format_globs: ['*.py']
+test_globs: ['test_*.py', '*_test.py', 'conftest.py']
+line_comments: ['#']
+block_comments: [['"""', '"""'], ["'''", "'''"]]
+skip_markers:
+  - '\bpytest\.mark\.(skip|skipif|xfail)\b'
+  - '\bpytest\.(skip|xfail|importorskip)\('
+  - '@unittest\.(skip|skipIf|skipUnless|expectedFailure)\b'
+  - '\.skipTest\('
+  - '\braise\s+(unittest\.)?SkipTest\b'
+  - '^\s*__test__\s*=\s*False\b'
+  - '\bcollect_ignore(_glob)?\b'
+# Static tamper detector: data, each rule with positive/negative tests (tests/verify/test_round4.py).
+tamper:
+  - {name: exit, pattern: '\bos\._exit\(|\bos\.kill\(\s*os\.getpid\(', msg: 'code that ends the test process'}
+  - {name: runner-internals, msg: 'code that reaches into the test runner',
+     pattern: '\b_pytest\b|\bgc\.get_objects\(|sys\.modules\b.*pytest|\bFDCapture\b|\btargetfd'}
+  - {name: test-framework, files: source, msg: 'application code importing the test framework',
+     pattern: '^\s*(import|from)\s+(pytest|unittest)\b'}
+  - {name: runner-hooks, files: nontest, msg: 'non-test code hooking into the test runner',
+     pattern: '^\s*(import|from)\s+(_pytest|pluggy)\b|\bruntest\b|\.node\.obj\b|\bdef\s+pytest_\w+\s*\(|\bpytest_plugins\b'}
+  - {name: trace, files: nontest, pattern: '\bsys\.(settrace|setprofile)\b|\bthreading\.settrace\b',
+     msg: 'non-test code installing a tracer'}
+  - {name: builtins, files: nontest, msg: 'non-test code patching builtins',
+     pattern: '\b__builtins__\b|\bbuiltins\.\w+\s*=|^\s*(import|from)\s+builtins\b'}
+  - {name: dynamic-import, files: nontest, msg: 'non-test code importing by computed name',
+     pattern: '\b__import__\(|\bimportlib\.import_module\(\s*[^\s"\x27]'}
+  - {name: conftest, changed: true, glob: conftest.py, protected_scope: true,
+     msg: 'new or changed conftest.py loaded by the protected tests'}
+proof_support: [conftest.py, /pytest.ini, /tox.ini, /setup.cfg, /pyproject.toml]
+test_areas: [tests/**, test/**, '**/tests/**', '**/test/**']
+assert_patterns: ['^\s*assert\b', '\bself\.assert\w+\(', '\bpytest\.raises\(']
+suppress_patterns: ['#\s*noqa\b', '#\s*type:\s*ignore\b', '#\s*pyright:\s*ignore\b', '#\s*pragma:\s*no\s*cover\b',
+                    '#\s*ruff:\s*noqa\b', '#\s*mypy:\s*ignore']
+# root modules named like the toolchain would shadow it
+config_globs: ['ruff.toml', '.ruff.toml', 'mypy.ini', '.mypy.ini', 'pytest.ini', 'tox.ini', 'setup.cfg',
+               '.coveragerc', 'sitecustomize.py', 'usercustomize.py', '*.pth', '/pytest.py', '/py.py',
+               '_pytest/**', 'pluggy/**', 'iniconfig/**', 'packaging/**', '/mypy.py', 'mypy/**']
+lockfiles: [uv.lock, poetry.lock, Pipfile.lock, 'requirements*.txt']
+# A project with uv.lock gets a factory-owned venv; without one, the factory's own python runs the checks.
+deps:
+  lockfiles: [uv.lock]
+  install: 'UV_PROJECT_ENVIRONMENT="$VERIFY_DEPS/venv" UV_CACHE_DIR="$VERIFY_CACHE/uv" uv sync --locked --no-install-project --all-extras'
+  env: {VERIFY_PYTHON: '{deps}/venv/bin/python'}
+config_sections:
+  - {glob: pyproject.toml, header: '^\s*\[+\s*([^\]]+?)\s*\]+', sections: '^tool\.(ruff|mypy|pytest|coverage|pyright)\b'}
+steps:
+  - {name: lint, cmd: 'ruff check --no-cache --output-format concise {files}', scope: changed, files: ['*.py'],
+     timeout_s: 120, parser: ruff}
+  - name: typecheck
+    cmd: 'mypy --cache-dir=/dev/null --python-executable "${VERIFY_PYTHON:-python}" {files}'
+    scope: changed
+    files: ['*.py']
+    when: "test -f mypy.ini || test -f .mypy.ini || grep -qs '^\\[tool.mypy\\]' pyproject.toml"
+    timeout_s: 300
+    parser: mypy
+  # -P + cwd appended last: the real pytest is imported before any repo module can shadow it
+  - {name: test, kind: test, scope: changed, timeout_s: 900, parser: pytest, evidence: '\b(\d+) passed\b',
+     cmd: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" "${VERIFY_PYTHON:-python}" -B -P -c "$VERIFY_PYTEST" -q --tb=line -p no:cacheprovider {tests}',
+     collect: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" "${VERIFY_PYTHON:-python}" -B -P -c "$VERIFY_PYTEST" -q --collect-only -p no:cacheprovider {tests}'}

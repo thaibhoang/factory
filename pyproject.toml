@@ -29,6 +29,7 @@ packages = ["src/factory"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "factory.example.yaml" = "factory/factory.example.yaml"
+"hooks/claude" = "factory/hooks/claude"
 
 [tool.ruff]
 line-length = 110

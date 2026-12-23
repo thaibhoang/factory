@@ -1,0 +1,34 @@
+# Rails verify profile.
+name: rails
+format: 'bundle exec rubocop -a --format quiet {file}'
+format_globs: ['*.rb']
+test_globs: ['*_spec.rb', '*_test.rb']
+line_comments: ['#']
+block_comments: [['=begin', '=end']]
+skip_markers:
+  - '^\s*x(it|describe|context|specify|scenario|feature|example)\b'
+  - '^\s*f(it|describe|context)\b'
+  - '^\s*(skip|pending)\b'
+  - '\b(skip|pending|focus):'
+  - ':(skip|pending|focus)\b'
+tamper:
+  - {name: exit, pattern: '\bexit!|\bProcess\.(exit!|kill)\b', msg: 'code that ends the test process'}
+  - {name: runner-internals, pattern: '\bRSpec\.world\b|\bRSpec::Core::(Runner|Example)\b',
+     msg: 'code that reaches into the test runner'}
+test_areas: [spec/**, test/**]
+assert_patterns: ['\bexpect\b', '\bis_expected\b', '\.should\b', '\bassert\w*\b']
+suppress_patterns: ['#\s*rubocop:\s*(disable|todo)\b', '#\s*standard:\s*disable\b']
+lockfiles: [Gemfile.lock]
+deps:
+  lockfiles: [Gemfile.lock]
+  requires: [Gemfile]
+  install: 'BUNDLE_PATH="$VERIFY_DEPS/bundle" BUNDLE_APP_CONFIG="$VERIFY_DEPS/cfg" BUNDLE_FROZEN=true bundle install'
+  env: {BUNDLE_PATH: '{deps}/bundle', BUNDLE_APP_CONFIG: '{deps}/cfg', BUNDLE_FROZEN: 'true'}
+config_globs: ['.rubocop.yml', '.bundle/**', '.rubocop_todo.yml', '.rspec', 'spec/spec_helper.rb', 'spec/rails_helper.rb',
+               'test/test_helper.rb']
+steps:
+  - {name: lint, cmd: 'bundle exec rubocop --cache false --format emacs {files}', scope: changed, files: ['*.rb'],
+     timeout_s: 300, parser: rubocop}
+  - {name: zeitwerk, cmd: 'ruby bin/rails zeitwerk:check', when: 'test -f bin/rails', timeout_s: 300}
+  - {name: test, kind: test, cmd: 'bundle exec rspec {tests}', collect: 'bundle exec rspec --dry-run {tests}',
+     scope: changed, timeout_s: 900, parser: rspec, evidence: '\b([1-9]\d*) examples?, 0 failures'}
