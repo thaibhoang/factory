@@ -144,7 +144,8 @@ class TraceRepo:
             p,
         )[0]
         per_ac = q(
-            "WITH acs AS (SELECT project, subject, MAX(CAST(json_extract(data, '$.acs') AS INTEGER)) AS acs"
+            "WITH acs AS (SELECT project, COALESCE(json_extract(data, '$.task'), subject) AS subject,"
+            " MAX(CAST(json_extract(data, '$.acs') AS INTEGER)) AS acs"
             " FROM events WHERE kind = 'task.done' AND json_extract(data, '$.acs') > 0 GROUP BY 1, 2),"
             f" spend AS (SELECT r.project, r.subject, SUM({_COST}) AS cost {_RUNS} GROUP BY 1, 2)"
             " SELECT ROUND(SUM(spend.cost) / SUM(acs.acs), 6) AS v"

@@ -22,10 +22,9 @@ def asst(*tools: tuple[str, dict[str, Any]], mid: str | None = None) -> dict[str
 
 
 def result(text: str, error: bool = False) -> dict[str, Any]:
-    return {
-        "type": "user",
-        "message": {"content": [{"type": "tool_result", "content": text, "is_error": error}]},
-    }
+    """The result of the latest tool call."""
+    block = {"type": "tool_result", "tool_use_id": f"t{_n}", "content": text, "is_error": error}
+    return {"type": "user", "message": {"content": [block]}}
 
 
 def feed(events: list[dict[str, Any]], cap: int = 100, **cfg: Any) -> Loop | None:
@@ -43,6 +42,11 @@ TEST = ("Bash", {"command": "go test ./..."})
 
 def edit(n: int) -> tuple[str, dict[str, Any]]:
     return ("Edit", {"file_path": "a.go", "old_string": "x", "new_string": f"y{n}"})
+
+
+def edited(n: int, ok: bool = True) -> list[dict[str, Any]]:
+    """An Edit call and its result (a change counts only once it succeeded)."""
+    return [asst(edit(n)), result("ok" if ok else "<tool_use_error>String to replace not found", not ok)]
 
 
 def test_same_call_repeated_kills() -> None:
@@ -97,7 +101,7 @@ def test_same_failure_means_stuck(outputs: list[str], edit_between: bool, killed
     events: list[dict[str, Any]] = []
     for i, out in enumerate(outputs):
         if edit_between:
-            events.append(asst(edit(i)))
+            events += edited(i)
         events += [asst(("Bash", {"command": f"go test ./... -count={i}"})), result(out, error=True)]
     loop = feed(events)
     assert (loop is not None and loop.rule == "same_failure") is killed, loop
@@ -147,9 +151,51 @@ def test_different_failures_or_successes_do_not_kill() -> None:
 def test_no_edit_turns_after_first_edit() -> None:
     reads = [asst(("Read", {"file_path": f"f{i}.go"})) for i in range(15)]
     assert feed(reads) is None  # never edited: exploring is fine
-    loop = feed([asst(edit(0)), *reads])
+    loop = feed([*edited(0), *reads])
     assert loop is not None and loop.rule == "no_edit"
-    assert feed([asst(edit(0)), *reads[:14], asst(edit(1)), *reads[:14]]) is None
+    assert feed([*edited(0), *reads[:14], *edited(1), *reads[:14]]) is None
+    loop = feed([*edited(0), *reads[:13], *edited(1, ok=False), *reads[:2]])  # a failed Edit changed nothing
+    assert loop is not None and loop.rule == "no_edit"
+
+
+@pytest.mark.parametrize(
+    ("change", "resets"),
+    [
+        (("Bash", {"command": "sed -i 's/a/b/' store.go"}), True),
+        (("Bash", {"command": "cat > store.go <<'EOF'\npackage a\nEOF"}), True),
+        (("Bash", {"command": "go get example.com/x@v1"}), True),
+        (("Bash", {"command": "echo x | tee -a notes.md"}), True),
+        (("Bash", {"command": "go test ./... 2>&1"}), False),
+        (("Bash", {"command": "go vet ./... >/dev/null"}), False),
+        (("Bash", {"command": "grep -rn x ."}), False),
+    ],
+)
+def test_bash_writes_reset_same_failure(change: tuple[str, dict[str, Any]], resets: bool) -> None:
+    events: list[dict[str, Any]] = []
+    for i in range(3):
+        c = (change[0], {"command": change[1]["command"] + f" #{i}"})
+        events += [asst(c), result(""), asst(TEST), result(go_fail(GOT), error=True)]
+    loop = feed(events)
+    assert (loop is None) is resets, loop
+
+
+def test_failed_edit_does_not_reset_same_failure() -> None:
+    events: list[dict[str, Any]] = []
+    for i in range(3):
+        events += [*edited(i, ok=False), asst(TEST), result(go_fail(GOT), error=True)]
+    loop = feed(events)
+    assert loop is not None and loop.rule == "same_failure"
+
+
+def test_path_masking_is_linear_and_keeps_pytest_ids() -> None:
+    import time
+
+    t = time.perf_counter()
+    failure_lines("E   " + "x" * 50_000)
+    assert time.perf_counter() - t < 0.2
+    assert failure_lines("FAILED tests/test_r.py::test_route[/api/users] - assert 404 == 200") == [
+        "test_r.py::test_route[/api/users] assert # == #"
+    ]
 
 
 def test_turn_cap_counts_distinct_messages() -> None:

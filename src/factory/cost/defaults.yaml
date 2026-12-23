@@ -19,6 +19,6 @@ routing:
     set: {model: opus}
   - when: {role: dev, verify_fails_gte: 2}
     set: {model: opus, effort: high}
-  # reads RunPlan.labels; core does not yet copy job payload `labels` into the plan (CORE-REQUEST in build-2)
+  # reads RunPlan.labels (job payload `labels`, carried to the next job, plus task card labels at fan-out)
   - when: {role: qa, labels: [trivial]}
     set: {model: haiku}

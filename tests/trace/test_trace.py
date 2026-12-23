@@ -9,7 +9,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-import factory.cli
+import factory.config
 from factory.models import AgentResult, Event, ProjectRef, RunPlan, Usage
 from factory.runners.fake import FakeTurn
 from factory.store import Store
@@ -18,7 +18,7 @@ from factory.store.trace import TraceRepo
 from factory.trace.cli import cli
 from factory.trace.metrics import report
 from factory.trace.transcript import summarize
-from tests.cost.helpers import build
+from tests.cost.helpers import build, turn
 from tests.helpers import ho, stage_job
 
 FIXTURES = Path(__file__).parents[1] / "fixtures"
@@ -237,7 +237,7 @@ def cli_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     store = Store.open(tmp_path / "state" / "factory.db")
     seed(store)
     store.close()
-    monkeypatch.setitem(factory.cli._state, "config", str(cfg))
+    monkeypatch.setattr(factory.config, "_cli_path", str(cfg))  # what `factory --config` sets
     return cfg
 
 
@@ -254,3 +254,20 @@ def test_cli_report_run_export(cli_db: Path) -> None:
     r = CliRunner().invoke(cli, ["export", "--since", "2026-01-02"])
     lines = [json.loads(x) for x in r.output.splitlines()]
     assert r.exit_code == 0 and [e["id"] for e in lines] == ["E004"]
+
+
+def test_top_level_factory_report_delegates_to_trace(cli_db: Path) -> None:
+    from factory.cli import app
+
+    r = CliRunner().invoke(app, ["--config", str(cli_db), "report", "--json"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.output) == json.loads(SNAPSHOT.read_text())
+
+
+def test_cost_per_ac_from_task_done_in_the_pipeline(tmp_path: Path) -> None:
+    orch, s, runner = build(tmp_path)
+    runner.add("qa", turn("T-001-01", "qa", "pm", "done", usd=0.6))
+    orch.run_stage(stage_job("T-001-01", "qa", acs=["T-001-01.AC1", "T-001-01.AC2"]))
+    (done,) = [e.data for e in s.store.events.list(kind="task.done")]
+    assert done["acs"] == 2
+    assert TraceRepo(s.store.db).metrics()["cost_per_ac"] == 0.3

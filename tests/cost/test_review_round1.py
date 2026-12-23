@@ -85,9 +85,6 @@ def test_subagent_messages_do_not_count_as_turns() -> None:
 
 
 # F1.4 — qa `labels.trivial` never reaches the qa stage: payload labels are not carried to the next job
-@pytest.mark.xfail(
-    strict=True, reason="CORE-REQUEST: carry job payload `labels` into RunPlan.labels/next job"
-)
 def test_trivial_label_reaches_the_qa_job(tmp_path: Path) -> None:
     orch, s, runner = build(tmp_path)
     runner.add("gate_code", turn("T-001-01", "gate_code", "qa", "approved"))

@@ -9,6 +9,7 @@ from typing import Annotated, Any
 
 import typer
 
+from factory.config import load_for_cli
 from factory.store import Store
 from factory.store.trace import TraceRepo
 from factory.trace.metrics import BY, report, run_timeline
@@ -20,9 +21,7 @@ Since = Annotated[str, typer.Option(help="Only from this UTC ISO time/date on, e
 
 @contextmanager
 def _repo() -> Iterator[TraceRepo]:
-    from factory.cli import _cfg  # the root callback has parsed --config
-
-    store = Store.open(_cfg().db_path)
+    store = Store.open(load_for_cli().db_path)  # honours the global `factory --config`
     try:
         yield TraceRepo(store.db)
     finally:

@@ -12,7 +12,15 @@ from typing import Any
 from factory.cost.config import LoopConfig
 
 EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
-_PATH = re.compile(r"\S*/(\S+)")  # keep the last path element: dirs differ, the file/test name does not
+# Directories at a token start, up to the last `/` before any `:`
+# (`t/a/test_x.py::t[/api]` → `test_x.py::t[/api]`). Anchored at token starts: linear on long tokens.
+_PATH = re.compile(r"(?<!\S)[^\s:]*/(?=\S)")
+# A Bash command that changes files: an edit for same_failure once it succeeds
+# (`2>&1`, `>/dev/null` excluded).
+BASH_WRITE = re.compile(
+    r"\bsed\b[^|;&]*\s-i|\bperl\b[^|;&]*\s-p?i|\btee\b|(?<![\d&>])>>?[ \t]*(?!&|/dev/null)[^\s&|;]"
+    r"|\b(?:go (?:get|mod tidy)|npm (?:i|install)|pip install|uv add|git (?:apply|checkout|restore)|patch)\b"
+)
 _VOLATILE = re.compile(r"0x[0-9a-f]+|\d+(\.\d+)?")
 _SPACE = re.compile(r"\s+")
 VOLATILE_INPUT = frozenset({"description", "timeout"})  # differ between identical calls
@@ -62,7 +70,7 @@ def _text(content: Any) -> str:
 
 
 def _norm(s: str) -> str:
-    return _SPACE.sub(" ", _VOLATILE.sub("#", _PATH.sub(r"\1", s))).strip()
+    return _SPACE.sub(" ", _VOLATILE.sub("#", _PATH.sub("", s))).strip()
 
 
 def failure_lines(content: Any) -> list[str]:
@@ -88,6 +96,7 @@ class LoopDetector:
     calls: Counter[str] = field(default_factory=Counter)
     failures: Counter[str] = field(default_factory=Counter)
     edits_seen: set[str] = field(default_factory=set)
+    pending: dict[str, str] = field(default_factory=dict)  # tool_use id → "edit" | "write", until its result
     _last_msg: str | None = None
 
     def feed(self, ev: dict[str, Any]) -> Loop | None:
@@ -113,27 +122,48 @@ class LoopDetector:
                 self.since_edit += 1
             if self.turns > self.turn_cap:
                 return Loop("turn_cap", f"{self.turns} turns > cap {self.turn_cap}")
+        editing = False
         for b in blocks:
             if b.get("type") != "tool_use":
                 continue
             name = str(b.get("name", ""))
-            key = call_key(name, b.get("input"))
+            inp = b.get("input")
+            key = call_key(name, inp)
             if name in EDIT_TOOLS:
-                self.edited, self.since_edit = True, 0
-                self.failures.clear()  # same_failure means stuck: failing again after a change is work
+                editing = True
+                self._changed("edit", b.get("id"))
                 if key not in self.edits_seen:  # a new change: earlier repeats were not a loop
                     self.edits_seen.add(key)
                     self.calls.clear()
+            elif name == "Bash" and isinstance(inp, dict) and BASH_WRITE.search(str(inp.get("command", ""))):
+                self._changed("write", b.get("id"))
             self.calls[key] += 1
             if self.calls[key] >= self.cfg.same_call:
                 return Loop("same_call", f"{name} called {self.calls[key]}x with the same input")
-        if self.edited and self.since_edit >= self.cfg.no_edit_turns:
+        if not editing and self.edited and self.since_edit >= self.cfg.no_edit_turns:
             return Loop("no_edit", f"{self.since_edit} turns without Edit/Write since the last edit")
         return None
 
+    def _changed(self, kind: str, tool_use_id: object) -> None:
+        """A change attempt counts once its result succeeds (a failed Edit changed nothing)."""
+        if tool_use_id:
+            self.pending[str(tool_use_id)] = kind
+        else:  # no id to match a result to: count it now
+            self._apply(kind)
+
+    def _apply(self, kind: str) -> None:
+        self.failures.clear()  # same_failure means stuck: failing again after a change is work
+        if kind == "edit":  # Bash writes reset only same_failure; no_edit keeps counting Edit/Write turns
+            self.edited, self.since_edit = True, 0
+
     def _results(self, blocks: list[dict[str, Any]]) -> Loop | None:
         for b in blocks:
-            if b.get("type") == "tool_result" and b.get("is_error"):
+            if b.get("type") != "tool_result":
+                continue
+            kind = self.pending.pop(str(b.get("tool_use_id")), None)
+            if kind is not None and not b.get("is_error"):
+                self._apply(kind)
+            if b.get("is_error"):
                 lines = failure_lines(b.get("content"))
                 if not lines:
                     continue

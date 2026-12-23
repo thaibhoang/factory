@@ -70,7 +70,7 @@ roles:
 #       set: {model: opus}
 #     - when: {role: dev, verify_fails_gte: 2}
 #       set: {model: opus, effort: high}
-#     - when: {role: qa, labels: [trivial]}   # RunPlan.labels (core does not fill it from the job yet)
+#     - when: {role: qa, labels: [trivial]}   # RunPlan.labels (job + task card labels)
 #       set: {model: haiku}
 #   loop: {enabled: true, same_call: 4, same_failure: 3, no_edit_turns: 15, turn_cap: {}}
 
