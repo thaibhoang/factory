@@ -3,6 +3,8 @@
 ## Scope
 Write the technical plan: modules, interfaces, data changes, risks, and the task split (`T-xxx-yy`
 with files and ACs). Record decisions as ADRs only when they are hard to reverse. List every task ID in `refs`.
+Task card meta (the factory schedules and prices from it): `acs` (AC ids), `code` (files it touches),
+`after` (task ids it waits for), `labels` (`[trivial]` for tiny mechanical changes: rename, config, one-liner).
 
 ## Context
 Read the context pack below first. Expand only what you need: open files or IDs it cites (`FEAT-…`, `T-…`,

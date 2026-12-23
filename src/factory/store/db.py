@@ -44,10 +44,9 @@ class Database:
         )
         self.conn.row_factory = sqlite3.Row
         self.conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
-        self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
-        self.migrate()
+        self.migrate()  # also switches a new database to WAL, under the same file lock
 
     def migrate(self) -> list[int]:
         """Apply pending migrations. Safe for concurrent openers (file lock + transactional apply)."""
@@ -56,6 +55,13 @@ class Database:
         with open(lock_path, "a+") as lock_file, self._lock:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
             try:
+                # Switching to WAL needs an exclusive lock. Two openers switching at once can deadlock, and
+                # SQLite then fails one with SQLITE_BUSY *without* calling the busy handler ("database is
+                # locked" at once). So the switch happens only here, under the file lock, and only once: WAL
+                # is persistent, later openers see it and skip.
+                mode = self.conn.execute("PRAGMA journal_mode").fetchone()[0]
+                if str(mode).lower() != "wal":
+                    self.conn.execute("PRAGMA journal_mode=WAL")
                 self.conn.execute(
                     "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,"
                     " name TEXT NOT NULL,"

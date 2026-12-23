@@ -28,6 +28,8 @@ change and say so in the commit message.
   Must be green before every handover. Integration tests: `-m docker` (needs Docker), `-m live` (real `claude`).
 - Ruff: line length 110, rules `E,F,W,I,B,UP,SIM,RUF`. mypy: `disallow_untyped_defs = true` for `src/`.
 - **All SQL lives in `src/factory/store/`.** Other modules call repository methods.
+- The store switches a new DB to WAL and applies migrations under one file lock at open (two first openers
+  switching to WAL at once deadlock, and SQLite fails one with SQLITE_BUSY without calling the busy handler).
 - Migrations: `src/factory/store/migrations/NNN_name.sql`, applied in order at open, recorded in
   `schema_migrations`. Never edit an applied migration; add the next number **in your group's range** (§8).
 - Time comes from the `Clock` port; IDs from `factory.ids` (ULID-like, sortable). No `datetime.now()` in logic.
@@ -172,7 +174,9 @@ repos `.runs`, `.events`, `.context`); blocks put their repos in their own `stor
    and the job payload. Emit `run.planned`.
 2. `hooks.plan_run` chain. `RunDenied` → event `run.denied`, route to `human`, stop.
 3. `context.pack(...)`. `overflow` → escalate to `human` (event `escalated`).
-4. Prompt = `prompts/<role>.md` + (pack text if `pack.push`) + job instructions + handoff instructions.
+4. Prompt = `prompts/<role>.md` + (pack text if `pack.push`) + `pack.notes` + job instructions + payload
+   `check_notes` (summaries of the previous stage's *passing* `after_agent` outcomes, e.g. verify's
+   `evidence: unproven`, ≤ 1200 chars, one hop only) + handoff instructions.
 5. `runner.run(req, on_stream=hooks.on_stream)`. Persist run row + usage; emit `run.started/run.finished`.
 6. Handoff: ask the context provider (ctxkit stores it when the agent calls `ctx_handoff`), else parse the last
    fenced ```` ```handoff ```` (or ```` ```ctx-handoff ````) YAML block of `final_text`. Missing/invalid →
@@ -194,7 +198,8 @@ repos `.runs`, `.events`, `.context`); blocks put their repos in their own `stor
    synthetic handoff is submitted just before it, so the failing findings and their rounds are recorded. On a non-author run (gates) a failed outcome escalates to `human`.
 8. `context.submit_handoff`, `context.route` → next role; `human` → event `escalated`. Otherwise enqueue the next
    `stage` job (idempotency key `"{subject}:{next_role}:{handoff_id}"`, payload carries `worktree`, `base`,
-   `protected`, `allow_config`, `labels` (CARRY_PAYLOAD) and `handoff_id`; at fan-out a task card's `labels`
+   `protected`, `allow_config`, `labels` (CARRY_PAYLOAD), `handoff_id` and `check_notes`. Labels are normalized
+   to `{name: str}` (`[trivial]` → `{trivial: "true"}`, junk dropped); at fan-out a task card's `labels`
    are merged over the inherited ones for that task's dev job). Fan-out (gate_plan `approved` on a feature) enqueues one `dev` job per `todo`/`blocked`
    task (feature without tasks → dev on the feature); ordering/parallelism belongs to the queue block. Join: qa
    `done` on a task emits `task.done` (data `task`, `pending`, `acs` = number of the task's ACs from payload `acs`
