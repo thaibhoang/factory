@@ -135,7 +135,7 @@ def build_services(
             p.provide(hooks, cfg)
     clock = clock or SystemClock()
     proc = proc or SubprocessProc()
-    git = git or GitCli(proc)
+    git = git or GitCli(proc, identity=(cfg.git.author_name, cfg.git.author_email))
     if store is None:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         store = Store.open(cfg.db_path)

@@ -35,12 +35,13 @@ from factory.evals.golden import GoldenTask
 from factory.evals.result import EvalResult, Outcome
 from factory.hooks import StageCtx
 from factory.ids import new_id
-from factory.models import AgentRequest, AgentResult, ExecResult, ExecSpec, Job, RunPlan, Usage
+from factory.models import AgentRequest, AgentResult, ExecResult, ExecSpec, Job, RunPlan, Usage, feature_of
 from factory.orchestrator import Orchestrator
 from factory.ports import AgentRunner, Clock, Proc, StreamCallback
 from factory.runners.fake import FakeRunner, FakeTurn
 from factory.services import Services, build_services
 from factory.store.learning import EvalRepo, EvalRun, ts_text
+from factory.system import with_stack
 
 log = logging.getLogger(__name__)
 
@@ -226,7 +227,7 @@ class Harness:
         try:
             outcome = self._drive(Orchestrator(cfg, s), s, task)
             # score the tree the start subject's stages ran in (a plan_run hook or worker may move them)
-            tree = cwds.last(task.spec.subject) or repo
+            tree = _scored_tree(cwds.last(task.spec.subject), task.spec.subject, repo)
             changed = s.git.changed_files(tree, base_sha)
             failures = [
                 f"changed forbidden file {p}" for p in changed if _matches(p, task.expect.must_not_change)
@@ -244,6 +245,7 @@ class Harness:
         `tree` + pristine `hidden/`, outside every worktree, deleted afterwards. Hidden (and canary) files are
         hash-checked after each execution: the code under test may not touch them."""
         failures: list[str] = []
+        sandbox = with_stack(s.sandbox, task.spec.stack)  # the task's stack picks the image, not marker files
         mode = task.expect.prove if task.expect.prove != "auto" else proof.default_mode(task.spec.stack)
         provable = mode != "none" and bool(proof.hidden_tests(task.hidden_dir, mode))
         if mode != "none" and not provable:
@@ -252,7 +254,7 @@ class Harness:
         for cmd in task.expect.must_pass:
             with self._scoring_copy(task, tree) as (dst, guarded):
                 before = proof.digest(guarded)
-                res = s.sandbox.exec(ExecSpec(shell=cmd, cwd=dst, env=env, timeout_s=self.hidden_timeout_s))
+                res = sandbox.exec(ExecSpec(shell=cmd, cwd=dst, env=env, timeout_s=self.hidden_timeout_s))
                 if res.exit_code != 0:
                     tail = (res.stdout + res.stderr).strip()[-TAIL:]
                     failures.append(f"must_pass failed (exit {res.exit_code}): {cmd}\n{tail}")
@@ -277,7 +279,7 @@ class Harness:
                     timeout_s=self.hidden_timeout_s,
                     mounts=mounts,
                 )
-                return s.sandbox.exec(spec)
+                return sandbox.exec(spec)
 
             if run.build_cmd:  # go: compile every test binary first (no agent code runs while compiling)
                 b = exec_(run.build_cmd, None, ())
@@ -346,10 +348,10 @@ class Harness:
         )
         for _ in range(self.max_steps):
             leased = s.worker.work(orch, once=True)
+            if s.store.events.list(kind=ev.ESCALATED, project=PROJECT, limit=1):
+                return "human"  # first: a qa `done` whose merge then escalated is not done
             if _qa_done(s, subject):
                 return "done"
-            if s.store.events.list(kind=ev.ESCALATED, project=PROJECT, limit=1):
-                return "human"
             if _cost(s) >= task.spec.budget_usd:
                 return "budget"
             if leased == 0:
@@ -379,6 +381,18 @@ class Harness:
         )
 
 
+def _scored_tree(last: Path | None, subject: str, repo: Path) -> Path:
+    """Where the start subject's stages ran; once the merge queue merged a task and removed its worktree,
+    the feature worktree beside it (`<wt root>/<project>/<FEAT>`) holds the merged result."""
+    if last is None:
+        return repo
+    if last.is_dir():
+        return last
+    feature = feature_of(subject)
+    merged = last.parent / feature if feature else None
+    return merged if merged is not None and merged.is_dir() else last
+
+
 class _CwdRecorder:
     """Runner wrapper: remembers where each subject's runs worked (the tree to score)."""
 
@@ -406,6 +420,7 @@ def _budget_cap(s: Services, budget: float) -> Callable[[RunPlan, StageCtx], Run
 
 
 PATH_KEY = re.compile(r"(^|_)(dir|path|file|db|root)$")
+INPUT_PATHS = frozenset({"evals.golden_dir"})  # read-only inputs of the CLI, never written by a task run
 
 
 def check_isolated(base: dict[str, Any]) -> None:
@@ -416,7 +431,12 @@ def check_isolated(base: dict[str, Any]) -> None:
         if isinstance(v, dict):
             for k, x in v.items():
                 walk(f"{where}.{k}", x)
-                if PATH_KEY.search(str(k)) and isinstance(x, str) and Path(x).is_absolute():
+                if (
+                    PATH_KEY.search(str(k))
+                    and isinstance(x, str)
+                    and Path(x).is_absolute()
+                    and f"{where}.{k}" not in INPUT_PATHS
+                ):
                     raise ConfigError(f"eval runs isolate state: make {where}.{k} relative (is {x})")
 
     for key, sec in base.items():

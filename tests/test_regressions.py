@@ -527,7 +527,11 @@ def test_R12_healthy_feature_hits_max_visits_at_the_join(tmp_path: Path) -> None
     ]
     for subj, role in seq:
         o.run_stage(stage_job(subj, role))
-    o.run_stage(stage_job(F, "pm"))  # the join
+    queued = o.s.queue.jobs()  # type: ignore[attr-defined]
+    (join,) = [j for j in queued if "tasks-done" in (j.idempotency_key or "")]
+    assert not o.s.store.events.list(kind="feature.done")  # only once the join starts (tasks merged first)
+    o.run_stage(join)  # the join
+    o._feature_done(o.cfg.project("demo"), join)  # a re-leased join job does not repeat feature.done
     assert [c.role for c in r.calls].count("pm") == 5, "join pm never ran"
     reasons = [e.data.get("reason", "") for e in o.s.store.events.list(kind="escalated")]
     assert not any("max_visits" in x for x in reasons), reasons

@@ -4,9 +4,10 @@
 # Where the database (factory.db), transcripts and logs live. Relative to this file.
 state_dir: ./state
 
-# Plugin modules to load, in order. Each block adds its own entry and its config section below.
-# e.g. [factory.verify, factory.cost, factory.trace, factory.sandbox, factory.queue, factory.evals, factory.learning]
-plugins: []
+# Plugin modules to load, in order: the production set (every block). Remove a module to turn its block off;
+# its section below is then ignored. Each block's keys are documented in its commented section further down.
+plugins: [factory.verify, factory.cost, factory.trace, factory.sandbox, factory.queue, factory.evals,
+          factory.learning]
 
 # Agent runner. kind: claude_code (real `claude -p`) | fake (scripted, for golden runs)
 runner:
@@ -23,9 +24,22 @@ context:
   kind: "null"
   pack_budget_tokens: 6000  # null context: token budget for the pack (est. chars/4)
 
-# Worker loop provider. simple = core loop; the queue block adds a durable one.
+# Identity of the commits the factory makes (task/feature commits, merges); the server user needs no git config.
+git:
+  author_name: factory
+  author_email: factory@localhost
+
+# Worker loop provider. durable = the queue block's worker (sqlite queue, leases, worktrees, merge queue);
+# simple = core loop over the in-memory queue (tests, one-off runs).
 worker:
-  kind: simple
+  kind: durable
+
+# Active block settings (production). Every key of a block: see its commented section below.
+queue:
+  kind: sqlite              # durable job queue in factory.db (`factory queue status|pause|resume`)
+sandbox:
+  kind: docker              # isolated checks; `factory sandbox build-images` first. local = no isolation (dev only)
+# cost: budgets are ON by default with the plugin (per run $10, per feature $60, per project/day $150)
 
 # Loop cap: a role runs at most this many stages on a subject without progress (approved/done/spec_ready/
 # plan_ready on it or its tasks, or a human resume); the next one goes to a human instead of running.

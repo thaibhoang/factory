@@ -231,7 +231,8 @@ its verify findings.
 
 Every `escalated` event has `data.cause` ∈ `needs_human | max_visits | rounds | denied | overflow |
 no_handoff | after_agent | submit | merge` (`merge`: the worker could not merge a task branch), plus a free-text `reason`. `feature.done` (data `tasks`) is emitted on the
-feature when its last task is done and the pm join is enqueued.
+feature when the pm join job starts (payload `join_tasks`; the durable worker runs it only after every task is
+merged), once per join job.
 Routing table = ctxkit `handoff_to` defaults (ba: spec_ready→pm, needs_review→gate_spec; pm: ready_for_plan→
 tech, ready_for_dev→dev, needs_review→gate_plan; tech: plan_ready→pm, needs_review→gate_plan; dev:
 ready_for_review→gate_code, blocked→pm; gate_spec: approved→pm, changes_requested→ba; gate_plan: approved→dev,

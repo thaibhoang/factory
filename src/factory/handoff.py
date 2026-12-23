@@ -9,13 +9,25 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from factory.models import AUTHOR_ROLES, GATE_ROLES, ROLES, SYSTEM, Finding, GateOutcome, Handoff
+from factory.models import (
+    AUTHOR_ROLES,
+    FEATURE_RE,
+    GATE_ROLES,
+    ROLES,
+    SYSTEM,
+    TASK_RE,
+    Finding,
+    GateOutcome,
+    Handoff,
+)
 from factory.routing import VERIFY_FAILED, allowed_statuses, target
 
 FENCE_RE = re.compile(r"```(?:ctx-)?handoff[ \t]*\n(.*?)```", re.S)
 MAX_DID = 5
 BASE_TOKENS = 300
 PER_FINDING_TOKENS = 40
+PER_TASK_TOKENS = 80
+TASK_ROLES = ("pm", "tech")
 
 
 def est_tokens(text: str) -> int:
@@ -75,10 +87,34 @@ def validate_native(h: Handoff, *, reviewed_from: str | None = None) -> list[str
         errs.append("closed only from gate_* or qa")
     if h.resolves and role not in AUTHOR_ROLES:
         errs.append("resolves only from author roles")
-    limit = BASE_TOKENS + PER_FINDING_TOKENS * len(h.findings)
+    if h.tasks:
+        errs += _task_errors(h)
+    limit = BASE_TOKENS + PER_FINDING_TOKENS * len(h.findings) + PER_TASK_TOKENS * len(h.tasks)
     tokens = est_tokens(note_text(h))
     if role != SYSTEM and tokens > limit:
         errs.append(f"too long: {tokens} > {limit} tokens; cite refs instead of pasting")
+    return errs
+
+
+def _task_errors(h: Handoff) -> list[str]:
+    """`tasks:` cards: pm/tech on a feature, ids of that feature, unique, `after` among known ids."""
+    if h.from_role not in TASK_ROLES:
+        return ["tasks only from pm or tech"]
+    m = FEATURE_RE.match(h.subject)
+    if not m:
+        return ["tasks only on a feature subject (FEAT-…)"]
+    errs: list[str] = []
+    ids = [t.id for t in h.tasks]
+    for t in h.tasks:
+        tm = TASK_RE.match(t.id)
+        if not tm or tm.group(1) != m.group(1):
+            errs.append(f"tasks: id {t.id!r} is not a task of {h.subject} (T-{m.group(1)}-NN)")
+        if t.id in t.after:
+            errs.append(f"tasks: {t.id} waits for itself")
+    if len(set(ids)) != len(ids):
+        errs.append("tasks: duplicate ids")
+    known = set(ids) | set(h.refs)
+    errs += [f"tasks: {t.id} after unknown task {a}" for t in h.tasks for a in t.after if a not in known]
     return errs
 
 

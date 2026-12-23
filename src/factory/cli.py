@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from importlib import resources
@@ -152,6 +154,19 @@ def doctor() -> None:
         report("claude", found is not None, found or f"{cfg.runner.binary} not on PATH")
     git = shutil.which("git")
     report("git", git is not None, git or "not on PATH")
+    if git is not None:  # the identity of the factory's own commits (task/feature commits, merges)
+        name, email = cfg.git.author_name, cfg.git.author_email
+        r = subprocess.run(
+            [git, "-c", f"user.name={name}", "-c", f"user.email={email}", "var", "GIT_COMMITTER_IDENT"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        report("git identity", r.returncode == 0 and "@" in email, f"{name} <{email}> (config `git:`)")
+    if os.geteuid() == 0:  # root-owned worktrees map to nobody in the docker sandbox: every check fails
+        typer.echo("[warn] running as root: run the factory as its own user (docs/OPERATIONS.md)")
+    if cfg.provider_name("sandbox", "local") == "docker":
+        typer.echo("[info] sandbox docker: check daemon and images with `factory sandbox doctor`")
     try:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=cfg.state_dir):

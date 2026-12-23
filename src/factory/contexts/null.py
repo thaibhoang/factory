@@ -262,7 +262,15 @@ class NullContext:
         return [f for f, _ in self.repo.findings(project.name, subject)]
 
     def task_meta(self, project: ProjectRef, worktree: Path, task: str) -> dict[str, Any]:
-        return {}  # native tasks have no card; a planner may put `acs`/`labels` in the job payload
+        """The card from the newest pm/tech handoff on the feature that declares `task` in `tasks:`."""
+        feature = feature_of(task)
+        if feature is None or feature == task:
+            return {}
+        for h in reversed(self.repo.handoffs(project.name, feature)):
+            for card in h.tasks:
+                if card.id == task:
+                    return card.meta()
+        return {}
 
     def tasks(self, project: ProjectRef, worktree: Path, feature: str) -> dict[str, str]:
         m = FEATURE_RE.match(feature)
@@ -271,7 +279,7 @@ class NullContext:
         task_re = re.compile(rf"^T-{m.group(1)}-\d{{2,}}$")
         ids: list[str] = []
         for h in self.repo.handoffs(project.name, feature):
-            for r in h.refs:
+            for r in [*h.refs, *(t.id for t in h.tasks)]:
                 if task_re.match(r) and r not in ids:
                     ids.append(r)
         out: dict[str, str] = {}

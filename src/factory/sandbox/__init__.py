@@ -23,7 +23,10 @@ def section(cfg: FactoryConfig) -> SandboxConfig:
 
 
 def _docker(cfg: FactoryConfig, d: Deps) -> Any:
-    return DockerSandbox(d.proc, section(cfg), extra_deny=(str(cfg.state_dir),))  # db, transcripts
+    # the state dir (db, transcripts) is never mounted, but for verify's build cache and rebuilt deps
+    # (VerifyState: <state_dir>/verify/cache, …/deps), which verify mounts at their host paths
+    shared = tuple(str(cfg.state_dir / "verify" / sub) for sub in ("cache", "deps"))
+    return DockerSandbox(d.proc, section(cfg), extra_deny=(str(cfg.state_dir),), extra_allow=shared)
 
 
 def _provide(reg: HookRegistry, cfg: FactoryConfig) -> None:

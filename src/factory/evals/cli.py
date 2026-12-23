@@ -68,7 +68,8 @@ def run_cmd(
     task: Annotated[list[str] | None, typer.Option(help="Only these task ids (repeatable).")] = None,
     golden: Annotated[Path | None, typer.Option(help="Golden dir (default: evals.golden_dir).")] = None,
 ) -> None:
-    """Run every task of a suite through the factory; record results under the variant label."""
+    """Run every task of a suite through the factory; record results under the variant label.
+    Exit 0 when every task passed, 1 otherwise, 2 on usage or config errors."""
     from factory.evals.harness import Harness
     from factory.system import SubprocessProc, SystemClock
 
@@ -94,16 +95,20 @@ def run_cmd(
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     store = Store.open(cfg.db_path)
     try:
-        h = Harness(
-            _raw(variant_path),
-            variant_path.resolve().parent,
-            EvalRepo(store.db),
-            cfg.state_dir / "evals",
-            clock=SystemClock(),
-            proc=SubprocessProc(),
-            max_steps=getattr(sec, "max_steps", 60),
-            hidden_timeout_s=getattr(sec, "hidden_timeout_s", 600.0),
-        )
+        try:
+            h = Harness(
+                _raw(variant_path),
+                variant_path.resolve().parent,
+                EvalRepo(store.db),
+                cfg.state_dir / "evals",
+                clock=SystemClock(),
+                proc=SubprocessProc(),
+                max_steps=getattr(sec, "max_steps", 60),
+                hidden_timeout_s=getattr(sec, "hidden_timeout_s", 600.0),
+            )
+        except ConfigError as e:  # the variant config cannot run isolated
+            typer.echo(f"config error: {e}", err=True)
+            raise typer.Exit(2) from e
         run_id, results = h.run_suite(suite, tasks, variant, fake=solution if fake else None)
     finally:
         store.close()
@@ -116,6 +121,8 @@ def run_cmd(
             typer.echo("    " + f.splitlines()[0])
     passed = sum(r.passed for r in results)
     typer.echo(json.dumps({"run_id": run_id, "variant": variant, "passed": passed, "tasks": len(results)}))
+    if passed < len(results):  # recorded either way; a cron/CI smoke check sees the failure
+        raise typer.Exit(1)
 
 
 @cli.command("compare")

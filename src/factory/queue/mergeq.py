@@ -4,9 +4,9 @@ is committed.
 Under the feature lock: commit the task worktree and the feature worktree (factory commits; a tree that cannot
 be committed fails closed, reason `dirty`), `git merge --no-ff --no-commit`, verify, then commit the merge.
 Conflict, red verify or any error → `merge --abort` only (never reset/clean: no work is lost).
-Verify goes through an optional `MergeVerifier` (the verify plugin may expose one as
-`factory.verify.verify_worktree`); without it, `merge_verify` (default `make verify`) runs in the sandbox
-when the worktree has a Makefile.
+Verify goes through an optional `MergeVerifier` (the verify plugin exposes a factory for one,
+`factory.verify.merge_verifier(cfg, sandbox, proc)`); without it, `merge_verify` (default `make verify`)
+runs in the sandbox when the worktree has a Makefile.
 """
 
 from __future__ import annotations
@@ -18,10 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from factory.config import FactoryConfig
 from factory.models import ExecSpec, ProjectRef, feature_of
 from factory.ports import Git, Proc, Sandbox
 from factory.queue.worktrees import WorktreeManager, branch_of, commit_message
-from factory.system import GitError
+from factory.system import GitError, with_stack
 
 log = logging.getLogger(__name__)
 
@@ -44,12 +45,12 @@ class MergeOutcome:
     task_head: str | None = None  # task branch head the verified merge contains (recorded with `sha`)
 
 
-def plugin_verifier(plugins: list[str]) -> MergeVerifier | None:
-    """The verify plugin's worktree verifier, if that plugin is loaded and exposes one."""
-    if "factory.verify" not in plugins:
+def plugin_verifier(cfg: FactoryConfig, sandbox: Sandbox, proc: Proc) -> MergeVerifier | None:
+    """The verify plugin's merge verifier, if that plugin is loaded and exposes one."""
+    if "factory.verify" not in cfg.plugins:
         return None
-    fn = getattr(importlib.import_module("factory.verify"), "verify_worktree", None)
-    return fn if callable(fn) else None
+    make = getattr(importlib.import_module("factory.verify"), "merge_verifier", None)
+    return make(cfg, sandbox, proc) if callable(make) else None
 
 
 class MergeQueue:
@@ -105,8 +106,9 @@ class MergeQueue:
             if not holds():
                 return MergeOutcome(False, reason="fenced", detail="lease lost before the merge")
             msg = f"Merge {task} into {feature}"
+            ident: tuple[str, ...] = getattr(self.git, "identity_args", ())  # factory commit identity
             r = self.proc.run(  # merge_no_ff without the commit (the Git port always commits)
-                ["git", "merge", "--no-ff", "--no-commit", "-m", msg, branch_of(task)],
+                ["git", *ident, "merge", "--no-ff", "--no-commit", "-m", msg, branch_of(task)],
                 cwd=feat_wt,
                 timeout_s=120,
             )
@@ -125,7 +127,7 @@ class MergeQueue:
                 if not holds():
                     self._abort(feat_wt)
                     return MergeOutcome(False, reason="fenced", detail="lease lost during verify")
-                c = self.proc.run(["git", "commit", "-q", "--no-edit"], cwd=feat_wt, timeout_s=120)
+                c = self.proc.run(["git", *ident, "commit", "-q", "--no-edit"], cwd=feat_wt, timeout_s=120)
                 if c.exit_code != 0:
                     raise GitError(f"git commit (merge {task}): {c.stderr.strip()[:500]}")
             except BaseException:
@@ -167,7 +169,8 @@ class MergeQueue:
             return self.verifier(project, wt, base)
         if not self.fallback_verify or not (wt / "Makefile").is_file():
             return True, "verify skipped (no verify plugin, no Makefile)"
-        r = self.sandbox.exec(ExecSpec(argv=tuple(self.fallback_verify), cwd=wt, timeout_s=VERIFY_TIMEOUT_S))
+        spec = ExecSpec(argv=tuple(self.fallback_verify), cwd=wt, timeout_s=VERIFY_TIMEOUT_S)
+        r = with_stack(self.sandbox, project.stack).exec(spec)
         tail = (r.stdout + r.stderr).strip().splitlines()[-30:]
         return r.exit_code == 0 and not r.timed_out, "\n".join(tail)
 

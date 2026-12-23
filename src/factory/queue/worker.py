@@ -268,7 +268,7 @@ class DurableWorker:
                 orch.s.proc,
                 orch.s.sandbox,
                 mgr,
-                verifier=plugin_verifier(list(orch.cfg.plugins)),
+                verifier=plugin_verifier(orch.cfg, orch.s.sandbox, orch.s.proc),
                 fallback_verify=self.cfg.merge_verify,
             )
             out = mq.merge_task(project, job.subject, recorded, fence=fence)

@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from factory.models import ExecResult, ExecSpec
-from factory.ports import Proc
+from factory.ports import Proc, Sandbox
 
 log = logging.getLogger(__name__)
 
@@ -95,9 +95,15 @@ class GitError(RuntimeError):
 class GitCli:
     """Thin git wrapper over the Proc port."""
 
-    def __init__(self, proc: Proc, timeout_s: float = 120) -> None:
+    def __init__(
+        self, proc: Proc, timeout_s: float = 120, *, identity: tuple[str, str] | None = None
+    ) -> None:
         self.proc = proc
         self.timeout_s = timeout_s
+        # `-c` args for the commits the factory makes (commit, merge); empty = the user's git config
+        self.identity_args: tuple[str, ...] = (
+            ("-c", f"user.name={identity[0]}", "-c", f"user.email={identity[1]}") if identity else ()
+        )
 
     def _git(self, cwd: Path, *args: str, ok_codes: tuple[int, ...] = (0,)) -> str:
         r = self.proc.run(["git", *args], cwd=cwd, timeout_s=self.timeout_s)
@@ -137,11 +143,11 @@ class GitCli:
         self._git(cwd, "add", "-A")
         if not self._git(cwd, "status", "--porcelain").strip():
             return None
-        self._git(cwd, "commit", "-q", "-m", message)
+        self._git(cwd, *self.identity_args, "commit", "-q", "-m", message)
         return self.rev_parse(cwd, "HEAD")
 
     def merge_no_ff(self, cwd: Path, branch: str, message: str) -> str:
-        self._git(cwd, "merge", "--no-ff", "-m", message, branch)
+        self._git(cwd, *self.identity_args, "merge", "--no-ff", "-m", message, branch)
         return self.rev_parse(cwd, "HEAD")
 
     def merge_abort(self, cwd: Path) -> None:
@@ -149,6 +155,24 @@ class GitCli:
 
     def current_branch(self, cwd: Path) -> str:
         return self._git(cwd, "rev-parse", "--abbrev-ref", "HEAD").strip()
+
+
+class StackSandbox:
+    """Sandbox wrapper: specs without an `image` get the project's stack (verify profile name), so an
+    isolating sandbox picks the image from config; marker-file detection stays the fallback (no stack)."""
+
+    def __init__(self, inner: Sandbox, stack: str | None) -> None:
+        self.inner = inner
+        self.stack = stack
+
+    def exec(self, spec: ExecSpec) -> ExecResult:
+        if spec.image is None and self.stack:
+            spec = spec.model_copy(update={"image": self.stack})
+        return self.inner.exec(spec)
+
+
+def with_stack(sandbox: Sandbox, stack: str | None) -> Sandbox:
+    return StackSandbox(sandbox, stack) if stack and not isinstance(sandbox, LocalSandbox) else sandbox
 
 
 class LocalSandbox:

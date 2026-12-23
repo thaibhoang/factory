@@ -58,6 +58,7 @@ ESCALATION_CAUSES = frozenset(
 CHECK_NOTES_MAX_CHARS = 1200  # ≈ 300 tokens of passing-check summaries handed to the next stage
 DISPATCHABLE = frozenset({"todo", "blocked"})  # task states a gate_plan approval (re)sends to dev
 # payload keys inherited by the next stage job (protected/allow_config: verify; labels: cost attribution)
+JOIN_KEY = "join_tasks"  # payload of the pm join job: the feature's tasks (feature.done when it starts)
 CARRY_PAYLOAD = ("worktree", "base", "protected", "allow_config", "labels")
 PLAN_OVERRIDES = ("model", "effort", "max_turns", "timeout_s", "max_cost_usd")
 
@@ -145,6 +146,17 @@ class Orchestrator:
         )
 
     # -- pipeline
+    def _feature_done(self, project: ProjectRef, job: Job) -> None:
+        """`feature.done` when the pm join job starts: a worker with a merge queue runs it only after every
+        task is merged, so the event means "all tasks done and merged". Once per join job (re-leases)."""
+        tasks = job.payload.get(JOIN_KEY)
+        if not isinstance(tasks, list):
+            return
+        seen = self.s.store.events.list(kind=ev.FEATURE_DONE, project=project.name, subject=job.subject)
+        if any(e.job_id == job.id for e in seen):
+            return
+        self.emit(ev.FEATURE_DONE, project=project.name, subject=job.subject, job_id=job.id, tasks=tasks)
+
     def run_stage(self, job: Job) -> StageResult:
         if job.kind != "stage" or not job.role:
             raise ValueError(f"run_stage needs a stage job with a role, got kind={job.kind} role={job.role}")
@@ -152,6 +164,7 @@ class Orchestrator:
         worktree = Path(job.payload.get("worktree") or project.repo_path)
         plan = self._plan(job, project, worktree)
         self._emit(ev.RUN_PLANNED, plan, job, model=plan.model, effort=plan.effort, max_turns=plan.max_turns)
+        self._feature_done(project, job)
         cap = self.cfg.max_visits_without_progress
         visits = self._visits_without_progress(project.name, plan.subject, plan.role)
         if visits >= cap:  # loop cap: this role keeps coming back to the subject and nothing moves forward
@@ -455,6 +468,7 @@ class Orchestrator:
             payload["check_notes"] = notes
         subjects: list[tuple[str, str]] = []  # (subject, idempotency key)
         task_labels: dict[str, dict[str, Any]] = {}
+        join_tasks: dict[str, list[str]] = {}
         if plan.role == "gate_plan" and h.status == "approved" and FEATURE_RE.match(h.subject):
             tasks = self.s.context.tasks(project, worktree, h.subject)
             if not tasks:  # a feature without tasks is built as one unit
@@ -474,11 +488,9 @@ class Orchestrator:
             acs = self._task_acs(job, project, worktree, h.subject)
             self._emit(ev.TASK_DONE, plan, job, task=h.subject, pending=pending, acs=acs)
             if not pending:  # join: the feature goes back to pm once every task is done
-                self.emit(
-                    ev.FEATURE_DONE, project=project.name, subject=feat, job_id=job.id, tasks=sorted(tasks)
-                )
                 done = hashlib.sha1(",".join(sorted(tasks)).encode()).hexdigest()[:8]  # new wave → new key
                 subjects = [(feat, f"{feat}:{next_role}:tasks-done:{done}")]
+                join_tasks[feat] = sorted(tasks)  # feature.done is emitted when this join job starts
         else:
             subjects = [(h.subject, f"{h.subject}:{next_role}:{h.id}")]
         out = []
@@ -486,6 +498,8 @@ class Orchestrator:
             job_payload = dict(payload)
             if subject in task_labels:
                 job_payload["labels"] = task_labels[subject]
+            if subject in join_tasks:
+                job_payload[JOIN_KEY] = join_tasks[subject]
             j = self.s.queue.enqueue(
                 Job(
                     id=new_id("J", self.s.clock.now()),

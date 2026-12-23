@@ -202,7 +202,7 @@ def test_cli_evals_run_smoke_fake_end_to_end(tmp_path: Path) -> None:
             "go-chunk",
         ],
     )
-    assert r2.exit_code == 0 and "FAIL go-chunk" in r2.output
+    assert r2.exit_code == 1 and "FAIL go-chunk" in r2.output  # a failing task → exit 1
     cmp = runner.invoke(cli_mod.app, ["--config", str(path), "evals", "compare", "base", "cand"])
     assert cmp.exit_code == 1  # regression → non-zero
     assert "go-chunk: pass→fail" in cmp.output and "go-median-fix: missing in B" in cmp.output
