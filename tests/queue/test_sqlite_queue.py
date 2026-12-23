@@ -366,7 +366,7 @@ H1, H2 = "head-gen1", "head-gen2"
         (H1, None, False, False),  # reopened, new work not committed (pre-commit hook, stale index.lock)
         (H1, H2, True, False),  # reopened generation running (dev, gate_code) before any merge
         (H2, H2, False, True),  # the re-merge passed verify and recorded the new head
-        (H1, None, True, False),  # task branch unknown (deleted, git failure)
+        (H1, None, False, False),  # task branch unknown (deleted, git failure)
         (None, None, False, False),
     ],
     ids=[

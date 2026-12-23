@@ -7,6 +7,7 @@ import random
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,9 @@ PAUSED = "paused"
 SCAN = 200  # candidates per page while looking for an admissible job
 JOIN_MARK = ":tasks-done:"  # in the key of the orchestrator's pm join on a feature
 TaskMeta = Callable[[str, str], Mapping[str, Any]]  # (project, task) -> task card ({} unknown)
-TaskHead = Callable[[str, str], str | None]  # (project, task) -> task branch head; None: unknown or dirty
+# (project, feature, tasks to check for uncommitted work) -> {task: branch head, None if dirty}; one git
+# call for the heads plus one per checked task worktree. Never called inside a DB transaction.
+TaskHeads = Callable[[str, str, set[str]], dict[str, "str | None"]]
 ENQUEUE_DISCARDED = "job.enqueue_discarded"  # a staged job was not written (stage raised or lease lost)
 JOB_DEAD = "job.dead"  # data: error, attempts (out of attempts: reaped lease or failed retry)
 
@@ -35,6 +38,16 @@ def is_merged(recorded_head: str | None, current_head: str | None, live: bool) -
     task branch's CURRENT head and no job of the task is queued or running (a new generation in flight).
     `current_head` is None when unknown or when the task worktree has uncommitted work."""
     return not live and recorded_head is not None and recorded_head == current_head
+
+
+@dataclass(frozen=True)
+class HeadSnapshot:
+    """Task heads read before a DB transaction, per (project, feature), and when they were read. Inside the
+    transaction a task whose job changed state since `read_at` counts as live, so a stale head can only make a
+    task look unmerged, never merged."""
+
+    read_at: datetime
+    heads: dict[tuple[str, str], dict[str, str | None]]
 
 
 class QueueConfig(BaseModel):
@@ -81,7 +94,7 @@ class SqliteQueue:
         self.rng = rng or random.Random()
         self.events = events
         self.task_meta: TaskMeta | None = None  # set by the plugin's register (ContextProvider.task_meta)
-        self.task_head: TaskHead | None = None  # set by the plugin's register (Git port)
+        self.task_heads: TaskHeads | None = None  # set by the plugin's register (Git port / Proc)
         self._staging = threading.local()  # per worker thread: jobs enqueued by the running stage
 
     # -- JobQueue port
@@ -177,6 +190,7 @@ class SqliteQueue:
         """Atomic (one BEGIN IMMEDIATE): reap, limits, holds (fan-out, join), then one UPDATE … RETURNING."""
         if self.paused():
             return None
+        snap = self._snapshot(self.repo.hold_features(kinds))  # git runs here, never inside the transaction
         now = self.clock.now()
         got: Job | None = None
         c = self.cfg
@@ -190,7 +204,7 @@ class SqliteQueue:
                     if (lim := c.project_limits.get(p, c.max_per_project)) is not None and n >= lim
                 ]
                 full_k = [k for k, n in counts.kind.items() if k in c.kind_limits and n >= c.kind_limits[k]]
-                got = self._first_admissible(owner, kinds, now, lease_s, full_p, full_k)
+                got = self._first_admissible(owner, kinds, now, lease_s, full_p, full_k, snap)
         self._dead_events(reaped)
         return got
 
@@ -202,6 +216,7 @@ class SqliteQueue:
         lease_s: float,
         full_p: list[str],
         full_k: list[str],
+        snap: HeadSnapshot | None,
     ) -> Job | None:
         offset = 0
         while True:
@@ -209,7 +224,7 @@ class SqliteQueue:
                 kinds, now, limit=SCAN, offset=offset, skip_projects=full_p, skip_kinds=full_k
             )
             for job in page:
-                if self.hold_reason(job) is None:
+                if self.hold_reason(job, snap) is None:
                     return self.repo.take(job.id, owner, now + timedelta(seconds=lease_s), now)
             if len(page) < SCAN:
                 return None
@@ -272,10 +287,12 @@ class SqliteQueue:
 
     def status(self) -> dict[str, object]:
         c = self.repo.leased_counts()
+        queued = self.repo.jobs(state="queued")
+        snap = self._snapshot({(j.project, j.subject) for j in queued})
         held = [
             {"id": j.id, "subject": j.subject, "role": j.role, "reason": r}
-            for j in self.repo.jobs(state="queued")
-            if (r := self.hold_reason(j)) is not None
+            for j in queued
+            if (r := self.hold_reason(j, snap)) is not None
         ]
         return {
             "paused": self.paused(),
@@ -286,9 +303,14 @@ class SqliteQueue:
         }
 
     # -- holds: jobs waiting for task merges (only with worktrees: the merge queue records merges)
-    def hold_reason(self, job: Job) -> str | None:
+    def hold_reason(self, job: Job, snap: HeadSnapshot | None = None) -> str | None:
         """Why a queued job may not be leased yet, or None. Join: a pm stage on a feature waits until every
-        task of the feature that has a job is merged. Fan-out: a dev task waits for earlier batches."""
+        task of the feature that has a job is merged. Fan-out: a dev task waits for earlier batches.
+        `snap`: task heads read before the caller's transaction (read here when not given)."""
+        if snap is None and self.task_heads is not None and self.repo.db.conn.in_transaction:
+            snap = HeadSnapshot(self.clock.now(), {})  # no git under a transaction: heads unknown → unmerged
+        elif snap is None:
+            snap = self._snapshot({(job.project, job.subject)})
         if job.kind != "stage":
             return None
         running = self.repo.leased_on(job.project, job.subject)
@@ -298,7 +320,7 @@ class SqliteQueue:
             return None
         if job.role == "pm" and FEATURE_RE.match(job.subject):
             tasks = {j.subject for j in self._task_jobs(job.project, job.subject, role=None)}
-            missing = sorted(tasks - self._merged_now(job.project, job.subject))
+            missing = sorted(tasks - self._merged_now(job.project, job.subject, snap))
             return f"join waits for merge of {', '.join(missing)}" if missing else None
         if job.role != "dev" or not TASK_RE.match(job.subject) or not self.cfg.fanout:
             return None
@@ -309,24 +331,47 @@ class SqliteQueue:
             return f"waits for {fanning} running on {feature}"
         decls = self._task_decls(job.project, feature)
         try:
-            missing = waiting_for(job.subject, decls.values(), self._merged_now(job.project, feature))
+            missing = waiting_for(job.subject, decls.values(), self._merged_now(job.project, feature, snap))
         except FanoutError as e:  # a cycle would hold every task forever: run in id order instead
             log.warning("fan-out of %s: %s", feature, e)
             return None
         return f"fan-out waits for merge of {', '.join(missing)}" if missing else None
 
-    def _merged_now(self, project: str, feature: str) -> set[str]:
-        """Tasks of the feature for which `is_merged` holds, heads read through `task_head` (the Git port)."""
+    def _snapshot(self, subjects: set[tuple[str, str]]) -> HeadSnapshot | None:
+        """Read the task heads of the features of `subjects` (one `task_heads` call per feature), outside any
+        transaction. Worktrees are checked for uncommitted work only where a task would otherwise count as
+        merged (recorded, nothing live)."""
+        if self.task_heads is None or not self.cfg.worktrees:
+            return None
+        read_at = self.clock.now()
+        heads: dict[tuple[str, str], dict[str, str | None]] = {}
+        for project, feature in {(p, feature_of(sj)) for p, sj in subjects}:
+            m = FEATURE_RE.match(feature or "")
+            if feature is None or m is None:
+                continue
+            recorded = self.repo.merge_heads(project, feature)
+            if not recorded:
+                continue
+            live = self.repo.live_subjects(project, f"T-{m.group(1)}-%")
+            try:
+                heads[(project, feature)] = self.task_heads(project, feature, set(recorded) - live)
+            except Exception:
+                log.exception("reading task heads of %s failed; its tasks count as unmerged", feature)
+        return HeadSnapshot(read_at, heads)
+
+    def _merged_now(self, project: str, feature: str, snap: HeadSnapshot | None) -> set[str]:
+        """Tasks of the feature for which `is_merged` holds. DB reads only: heads come from `snap`."""
         m = FEATURE_RE.match(feature)
         assert m is not None
-        live = self.repo.live_subjects(project, f"T-{m.group(1)}-%")
+        like = f"T-{m.group(1)}-%"
+        trust = self.task_heads is None  # no git (queue-only use): trust the record
+        live = self.repo.live_subjects(project, like, since=None if trust or snap is None else snap.read_at)
+        heads = snap.heads.get((project, feature), {}) if snap is not None else {}
         out = set()
         for task, recorded in self.repo.merge_heads(project, feature).items():
-            if self.task_head is None:  # no git (queue-only use): trust the record
+            if trust:
                 recorded = recorded or "recorded"
-                head: str | None = recorded
-            else:
-                head = self.task_head(project, task)
+            head = recorded if trust else heads.get(task)
             if is_merged(recorded, head, task in live):
                 out.add(task)
         return out

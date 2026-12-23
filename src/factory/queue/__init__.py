@@ -6,11 +6,14 @@ Config: `queue: {kind: sqlite, …}` selects the queue; `worker: {kind: durable}
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from factory.models import FEATURE_RE, TASK_RE
 from factory.plugins import Plugin
+from factory.ports import Proc
 from factory.queue.cli import app
-from factory.queue.sqlite import QueueConfig, SqliteQueue
+from factory.queue.sqlite import QueueConfig, SqliteQueue, TaskHeads
 
 if TYPE_CHECKING:
     from factory.config import FactoryConfig
@@ -41,6 +44,39 @@ def _provide(reg: HookRegistry, cfg: FactoryConfig) -> None:
     reg.provide("worker", "durable", _worker)
 
 
+def make_task_heads(cfg: FactoryConfig, proc: Proc, root: Path) -> TaskHeads:
+    """`SqliteQueue.task_heads` over the Proc port: one `git for-each-ref` for every task branch of the
+    feature, plus `git --no-optional-locks status` (never takes index.lock) per worktree to check."""
+
+    def task_heads(project: str, feature: str, check: set[str]) -> dict[str, str | None]:
+        m = FEATURE_RE.match(feature)
+        assert m is not None
+        repo = cfg.project(project).repo_path
+        r = proc.run(
+            ["git", "for-each-ref", "--format=%(refname) %(objectname)", f"refs/heads/ctx/T-{m.group(1)}-*"],
+            cwd=repo,
+            timeout_s=60,
+        )
+        if r.exit_code != 0:
+            raise RuntimeError(f"git for-each-ref: {r.stderr.strip()[:300]}")
+        heads: dict[str, str | None] = {}
+        for line in r.stdout.splitlines():
+            ref, _, sha = line.partition(" ")
+            task = ref.rsplit("/", 1)[-1]
+            if TASK_RE.match(task) and sha:
+                heads[task] = sha
+        for task in sorted(check & heads.keys()):
+            wt = root / project / task
+            if not (wt / ".git").exists():
+                continue  # removed after its merge: nothing uncommitted can be there
+            st = proc.run(["git", "--no-optional-locks", "status", "--porcelain"], cwd=wt, timeout_s=60)
+            if st.exit_code != 0 or st.stdout.strip():
+                heads[task] = None  # new work not committed (or unreadable): no record covers it
+        return heads
+
+    return task_heads
+
+
 def _register(reg: HookRegistry, s: Services, cfg: FactoryConfig) -> None:
     """Fan-out declarations from the task card (`task_meta`); task heads from the Git port (`task_head`)."""
     if not isinstance(s.queue, SqliteQueue):
@@ -55,22 +91,8 @@ def _register(reg: HookRegistry, s: Services, cfg: FactoryConfig) -> None:
         feat_wt = root / project / (feature_of(task) or task)  # where tech wrote the plan (ctxkit cards)
         return s.context.task_meta(ref, feat_wt if (feat_wt / ".git").exists() else ref.repo_path, task)
 
-    def task_head(project: str, task: str) -> str | None:
-        """Task branch head, or None when unknown or when the task worktree holds uncommitted work."""
-        from factory.queue.worktrees import branch_of
-        from factory.system import GitError
-
-        try:
-            head = s.git.rev_parse(cfg.project(project).repo_path, branch_of(task))
-            wt = root / project / task
-            if (wt / ".git").exists() and s.git.changed_files(wt, "HEAD"):
-                return None  # new work not committed yet: not the head any record covers
-        except (GitError, ValueError):
-            return None
-        return head
-
     s.queue.task_meta = task_meta
-    s.queue.task_head = task_head
+    s.queue.task_heads = make_task_heads(cfg, s.proc, root)
 
 
 PLUGIN = Plugin(name="queue", config_model=QueueConfig, cli=app, provide=_provide, register=_register)

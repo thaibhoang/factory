@@ -396,14 +396,21 @@ def test_recorded_task_without_new_work_is_already_merged(tmp_path: Path, repo: 
 
 def test_plugin_task_head_reads_git_and_sees_uncommitted_work(tmp_path: Path, repo: ProjectRef) -> None:
     _, orch, q = _worker_env(tmp_path, repo)
-    assert q.task_head is not None and q.task_head("demo", "T-001-01") is None  # no branch yet
+    assert q.task_heads is not None
+
+    def head() -> str | None:
+        assert q.task_heads is not None
+        return q.task_heads("demo", "FEAT-001", {"T-001-01"}).get("T-001-01")
+
+    assert head() is None  # no branch yet
     mgr = WorktreeManager(orch.s.git, orch.s.proc, tmp_path / "state" / "wt")
     with mgr.lock(repo, "FEAT-001"):
         task = mgr.ensure(repo, "T-001-01")
     tip = git(task, "rev-parse", "HEAD")
-    assert q.task_head("demo", "T-001-01") == tip
+    assert head() == tip
     (task / "new.txt").write_text("n\n")
-    assert q.task_head("demo", "T-001-01") is None  # uncommitted new work: no record can cover it
+    assert head() is None  # uncommitted new work: no record can cover it
+    assert q.task_heads("demo", "FEAT-001", set())["T-001-01"] == tip  # not checked: the branch head
     git(task, "add", "-A")
     git(task, "commit", "-qm", "gen 2")
-    assert q.task_head("demo", "T-001-01") not in (None, tip)
+    assert head() not in (None, tip)

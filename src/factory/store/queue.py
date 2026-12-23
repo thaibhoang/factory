@@ -266,14 +266,25 @@ class QueueRepo:
         )
         return (str(rows[0]["sha"]), rows[0]["task_head"]) if rows else None
 
-    def live_subjects(self, project: str, subject_like: str) -> set[str]:
-        """Subjects (LIKE pattern) with a queued or leased stage job."""
+    def live_subjects(self, project: str, subject_like: str, since: datetime | None = None) -> set[str]:
+        """Subjects (LIKE pattern) with a queued or leased stage job, or (with `since`) one that changed state
+        at or after `since`."""
         rows = self.db.query(
             "SELECT DISTINCT subject FROM queue_jobs WHERE project=? AND subject LIKE ? AND kind='stage'"
-            " AND state IN ('queued', 'leased')",
-            (project, subject_like),
+            " AND (state IN ('queued', 'leased') OR (? IS NOT NULL AND updated_at >= ?))",
+            (project, subject_like, ts(since) if since else None, ts(since) if since else None),
         )
         return {r["subject"] for r in rows}
+
+    def hold_features(self, kinds: list[str]) -> set[tuple[str, str]]:
+        """(project, subject) of queued jobs a merge hold may apply to: dev on a task, pm on a feature."""
+        km = ",".join("?" * len(kinds))
+        rows = self.db.query(
+            f"SELECT DISTINCT project, subject FROM queue_jobs WHERE state='queued' AND kind IN ({km})"
+            " AND ((role='dev' AND subject LIKE 'T-%') OR (role='pm' AND subject LIKE 'FEAT-%'))",
+            tuple(kinds),
+        )
+        return {(r["project"], r["subject"]) for r in rows}
 
     def merge_sha(self, project: str, task: str) -> str | None:
         rec = self.merge_record(project, task)

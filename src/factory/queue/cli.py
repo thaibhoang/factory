@@ -14,14 +14,19 @@ app = typer.Typer(help="Durable job queue: pause switch, status, cancel.", no_ar
 
 def _queue() -> SqliteQueue:
     from factory.config import load_for_cli
-    from factory.queue import section
+    from factory.queue import make_task_heads, section
     from factory.store import Store
     from factory.store.queue import QueueRepo
-    from factory.system import SystemClock
+    from factory.system import SubprocessProc, SystemClock
 
     cfg = load_for_cli()
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    return SqliteQueue(QueueRepo(Store.open(cfg.db_path).db), SystemClock(), section(cfg))
+    qc = section(cfg)
+    q = SqliteQueue(QueueRepo(Store.open(cfg.db_path).db), SystemClock(), qc)
+    q.task_heads = make_task_heads(
+        cfg, SubprocessProc(), qc.worktrees_dir or cfg.state_dir / "wt"
+    )  # as the worker
+    return q
 
 
 @app.command()
@@ -71,18 +76,20 @@ def mark_merged(
     if not TASK_RE.match(task):
         typer.echo(f"not a task id: {task!r}", err=True)
         raise typer.Exit(2)
-    from factory.config import load_for_cli
-    from factory.queue.worktrees import branch_of
-    from factory.system import GitCli, GitError, SubprocessProc
-
     q = _queue()
     feature = feature_of(task)
-    assert feature is not None
+    assert feature is not None and q.task_heads is not None
     try:  # the record covers the task branch as it is now (later work reopens the task)
-        head: str | None = GitCli(SubprocessProc()).rev_parse(
-            load_for_cli().project(project).repo_path, branch_of(task)
-        )
-    except (GitError, ValueError):
+        head = q.task_heads(project, feature, {task}).get(task)
+    except Exception as e:
+        typer.echo(f"warning: cannot read the head of ctx/{task}: {e}", err=True)
         head = None
     q.repo.record_merge(project, feature, task, sha, q.clock.now(), task_head=head)
+    if head is None:
+        typer.echo(
+            f"warning: ctx/{task} is missing or its worktree has uncommitted work: this record does not"
+            " count as merged (commit or discard the work, then run mark-merged again)",
+            err=True,
+        )
+        raise typer.Exit(1)
     typer.echo(f"{task} recorded as merged into {feature}")

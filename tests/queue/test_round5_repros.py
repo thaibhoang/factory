@@ -81,7 +81,7 @@ def test_fanout_holds_on_reopened_task_whose_new_generation_escalated(tmp_path: 
     clock = FakeClock()
     q = make_queue(tmp_path, clock, max_concurrent=None)
     heads = {T1: "t1-gen1"}  # adapted: the task heads the plugin reads through the Git port
-    q.task_head = lambda project, task: heads.get(task)
+    q.task_heads = lambda project, feature, check: dict(heads)
     q.enqueue(qjob(id="D1", subject=T1, role="dev", payload={"files": ["api/**"]}))  # generation 1
     assert (j := q.lease("w", ["stage"], 60)) is not None and j.id == "D1"
     q.complete("D1")
