@@ -36,6 +36,8 @@ def f(msg: str, at: str = "", sev: str = "major") -> dict[str, str]:
         ),
         (f("file is not closed", "a.go"), f("file isn't closed", "b.go")),
         (f("close the file", "a.go"), f("closes the file", "b.go")),
+        (f("config can't be parsed", "a.go"), f("config cannot be parsed", "b.go")),
+        (f("it won't retry", "a.go"), f("it will not retry", "b.go")),
         (f("the handler doesn't validate input", "a.go"), f("handler does not validate inputs", "b.go")),
     ],
 )

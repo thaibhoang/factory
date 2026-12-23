@@ -25,7 +25,8 @@ def test_smoke_suite_is_valid() -> None:
         assert mode != "none" and len(proof.hidden_tests(t.hidden_dir, mode)) >= 3, (
             t.id
         )  # provable hidden tests
-        for sol in FAKE_SOLUTIONS:
+        assert set(FAKE_SOLUTIONS) <= set(t.fake_solutions()), t.id
+        for sol in t.fake_solutions():
             assert any(p.is_file() for p in t.fake_dir(sol).rglob("*")), (t.id, sol)
         # hidden tests are not in the seed repo: the agent never sees them
         hidden = {p.relative_to(t.hidden_dir) for p in t.hidden_dir.rglob("*") if p.is_file()}

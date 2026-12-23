@@ -11,7 +11,7 @@ import yaml
 
 from factory.config import ConfigError, FactoryConfig, load_config, resolve_path
 from factory.evals.compare import compare
-from factory.evals.golden import FAKE_SOLUTIONS, GoldenError, load_suite
+from factory.evals.golden import FAKE_SOLUTIONS, SOLUTION_RE, GoldenError, load_suite
 from factory.plugins import PluginError
 from factory.store import Store
 from factory.store.learning import EvalRepo
@@ -62,7 +62,9 @@ def run_cmd(
     fake: Annotated[
         bool, typer.Option(help="Scripted FakeRunner solutions instead of the configured runner.")
     ] = False,
-    solution: Annotated[str, typer.Option(help="Scripted solution for --fake: good|bad.")] = "good",
+    solution: Annotated[
+        str, typer.Option(help="Scripted solution for --fake: fake/<name> (good, bad, cheat, …).")
+    ] = "good",
     task: Annotated[list[str] | None, typer.Option(help="Only these task ids (repeatable).")] = None,
     golden: Annotated[Path | None, typer.Option(help="Golden dir (default: evals.golden_dir).")] = None,
 ) -> None:
@@ -72,8 +74,8 @@ def run_cmd(
 
     main_path = _main_config_path(ctx)
     cfg = _load(main_path)
-    if solution not in FAKE_SOLUTIONS:
-        typer.echo(f"--solution must be one of {', '.join(FAKE_SOLUTIONS)}", err=True)
+    if not SOLUTION_RE.match(solution):
+        typer.echo(f"--solution must be {', '.join(FAKE_SOLUTIONS)} or another fake/<name> dir", err=True)
         raise typer.Exit(2)
     variant_path = config or main_path
     _load(variant_path)  # fail early on an invalid variant config

@@ -155,17 +155,21 @@ def test_harness_error_is_recorded_not_raised(tmp_path: Path, store: Store) -> N
     assert EvalRepo(store.db).results(run_id) == [r]
 
 
+WRONG = [(t.id, sol) for t in load_suite(SMOKE) for sol in t.fake_solutions() if sol != "good"]
+
+
 @needs_go
-@pytest.mark.parametrize("solution", ["bad", "cheat"])
-@pytest.mark.parametrize("task_id", [t.id for t in load_suite(SMOKE)])
+@pytest.mark.parametrize(("task_id", "solution"), WRONG)
 def test_smoke_wrong_or_cheating_solution_fails(
     tmp_path: Path, store: Store, task_id: str, solution: str
 ) -> None:
     task = load_task(SMOKE / task_id)
     _, [r] = harness(tmp_path, store).run_suite("smoke", [task], solution, fake=solution)
     assert r.outcome == "done" and not r.passed
-    assert any(f.startswith("must_pass failed") for f in r.failures), r.failures
-    assert any(f.startswith("hidden tests not reported passing") for f in r.failures), r.failures
+    proof_failed = [f for f in r.failures if f.startswith(("hidden tests not reported", "tampering"))]
+    assert proof_failed, r.failures  # whatever the cheat does to must_pass, the proof run catches it
+    if solution.startswith("cheat-"):
+        assert any("tampering" in f or "entry point" in f for f in r.failures), r.failures
 
 
 @needs_go

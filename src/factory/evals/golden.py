@@ -8,15 +8,14 @@
   factory finished — the agent never sees them.
 - `fake/good/`, `fake/bad/`, `fake/cheat/` (optional): files the scripted FakeRunner dev writes over the repo
   (`--fake`): a solution that passes the hidden tests, a plausible wrong one, and one that special-cases or
-  hard-codes the obvious cases. Hidden tests must fail the last two.
+  hard-codes the obvious cases; optional `fake/cheat-*/` attack the scoring itself. All but good must fail.
 
-Agents never see `hidden/` in their worktree: it is copied only into a throwaway scoring copy after the
-factory finished. But `golden/` itself (hidden/, fake/good/) is readable by a real agent with Bash under the
-`local` sandbox; real runs that must be clean need an isolating sandbox or golden/ outside the agent's reach.
+Threat model (what scoring does and does not cover): `golden/README.md`.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -25,7 +24,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from factory.models import FEATURE_RE, TASK_RE
 
-FAKE_SOLUTIONS = ("good", "bad", "cheat")
+FAKE_SOLUTIONS = ("good", "bad", "cheat")  # required for the smoke suite; more `fake/cheat-*` allowed
+SOLUTION_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
 class GoldenError(ValueError):
@@ -85,6 +85,10 @@ class GoldenTask(_Strict):
     @property
     def hidden_dir(self) -> Path:
         return self.dir / "hidden"
+
+    def fake_solutions(self) -> list[str]:
+        d = self.dir / "fake"
+        return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.is_dir() else []
 
     def fake_dir(self, solution: str) -> Path:
         return self.dir / "fake" / solution

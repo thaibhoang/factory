@@ -175,6 +175,8 @@ def _stem(w: str) -> str:
 
 def keywords(msg: str) -> tuple[str, ...]:
     text = msg.lower().replace("\u2019", "'")
+    text = re.sub(r"\b(?:can't|cannot)\b", "can not", text)
+    text = re.sub(r"\bwon't\b", "will not", text)
     text = re.sub(r"(\w)n't\b", r"\1 not", text)  # isn't → is not, before quotes are stripped
     for rx in _STRIP:
         text = rx.sub(" ", text)

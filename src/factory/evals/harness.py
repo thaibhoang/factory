@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -226,7 +227,7 @@ class Harness:
             failures = [
                 f"changed forbidden file {p}" for p in changed if _matches(p, task.expect.must_not_change)
             ]
-            failures += [f"added a test entry point {p}" for p in proof.entry_points(tree, changed)]
+            failures += [f"added a test entry point {p}" for p in proof.entry_points(changed)]
             if outcome != "done":
                 failures.insert(0, f"factory outcome {outcome}")
             failures += self._score(s, task, tree)
@@ -238,28 +239,35 @@ class Harness:
         """Run the hidden tests in a throwaway copy of `tree` outside every worktree; delete it after."""
         failures = []
         mode = task.expect.prove if task.expect.prove != "auto" else proof.default_mode(task.spec.stack)
-        names = proof.hidden_tests(task.hidden_dir, mode) if mode != "none" else []
-        if mode != "none" and not names:
+        provable = mode != "none" and bool(proof.hidden_tests(task.hidden_dir, mode))
+        if mode != "none" and not provable:
             failures.append(f"no hidden tests found for prove mode {mode}")
         score = Path(tempfile.mkdtemp(prefix="factory-eval-score-", dir=self.score_root))
         try:
-            dst = score / "repo"
+            dst, hdir = score / "repo", score / "harness"
             shutil.copytree(tree, dst, ignore=shutil.ignore_patterns(".git"), symlinks=True)
+            proof.neutralize(dst)  # agent hooks (conftest, sitecustomize, .pth) never run in scoring
             shutil.copytree(task.hidden_dir, dst, dirs_exist_ok=True)
             for cmd in task.expect.must_pass:
                 res = s.sandbox.exec(ExecSpec(shell=cmd, cwd=dst, timeout_s=self.hidden_timeout_s))
                 if res.exit_code != 0:
                     tail = (res.stdout + res.stderr).strip()[-TAIL:]
                     failures.append(f"must_pass failed (exit {res.exit_code}): {cmd}\n{tail}")
-            if names:
-                cmd = proof.command(mode, names)
-                res = s.sandbox.exec(ExecSpec(shell=cmd, cwd=dst, timeout_s=self.hidden_timeout_s))
-                lost = proof.missing(mode, names, res)
-                if lost:
-                    failures.append(
-                        f"hidden tests not reported passing ({len(lost)}/{len(names)}): "
-                        + ", ".join(lost[:10])
-                    )
+            if mode == "go":
+                failures += [
+                    f"TestMain outside the hidden tests: {p}"
+                    for p in proof.go_test_main(dst, task.hidden_dir)
+                ]
+            if provable:
+                run = proof.prepare(mode, task.hidden_dir, dst, hdir, secrets.token_hex(6))
+                spec = ExecSpec(
+                    shell=run.cmd,
+                    argv=tuple(run.argv) if run.argv else None,
+                    cwd=dst,
+                    timeout_s=self.hidden_timeout_s,
+                    mounts=(str(hdir),),
+                )
+                failures += proof.judge(run, s.sandbox.exec(spec))
         finally:
             shutil.rmtree(score, ignore_errors=True)
         return failures

@@ -1,91 +1,222 @@
-"""Proof that hidden tests ran: test discovery, reporter parsing, agent-added test entry points."""
+"""Proof run: expected set from hidden files, canary, tampering detection, hook neutralization."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
+import pytest
+
 from factory.evals import proof
 from factory.models import ExecResult
 
 
-def res(stdout: str = "", stderr: str = "") -> ExecResult:
-    return ExecResult(cmd=["x"], exit_code=0, stdout=stdout, stderr=stderr)
+def res(stdout: str = "") -> ExecResult:
+    return ExecResult(cmd=["x"], exit_code=0, stdout=stdout)
 
 
-def test_hidden_go_tests(tmp_path: Path) -> None:
-    (tmp_path / "pkg").mkdir()
-    (tmp_path / "a_test.go").write_text(
+def go_hidden(tmp_path: Path) -> Path:
+    h = tmp_path / "hidden"
+    (h / "pkg").mkdir(parents=True)
+    (h / "a_test.go").write_text(
         "package a\nfunc TestA(t *testing.T) {}\nfunc TestB_x(tt *testing.T) {}\n"
-        "func helper(t *testing.T) {}\n"
-        "func BenchmarkC(b *testing.B) {}\n"
+        "func helper(t *testing.T) {}\nfunc BenchmarkC(b *testing.B) {}\n"
     )
-    (tmp_path / "pkg" / "b_test.go").write_text("package pkg\nfunc TestA(t *testing.T) {}\n")
-    (tmp_path / "notes.go").write_text("func TestZ(t *testing.T) {}\n")  # not a test file
-    assert proof.hidden_tests(tmp_path, "go") == ["TestA", "TestB_x"]
-    assert (
-        proof.command("go", ["TestA", "TestB_x"]) == "go test -json -count=1 -run '^(TestA|TestB_x)$' ./..."
+    (h / "pkg" / "b_test.go").write_text("package pkg\nfunc TestA(t *testing.T) {}\n")
+    (h / "notes.go").write_text("func TestZ(t *testing.T) {}\n")  # not a test file
+    return h
+
+
+def go_events(*pairs: tuple[str, str]) -> str:
+    return (
+        "\n".join(json.dumps({"Action": a, "Test": t}) for t, a in pairs)
+        + "\n"
+        + json.dumps({"Action": "pass"})
     )
 
 
-def test_hidden_unittest_tests(tmp_path: Path) -> None:
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "tests" / "test_x.py").write_text(
+def test_go_expected_set_and_canary_files(tmp_path: Path) -> None:
+    h = go_hidden(tmp_path)
+    assert proof.hidden_tests(h, "go") == ["TestA", "TestB_x"]
+    tree = tmp_path / "tree"
+    run = proof.prepare("go", h, tree, tmp_path / "harness", "abc")
+    assert dict(run.expected) == {"TestA": 2, "TestB_x": 1}  # TestA is defined in two packages
+    assert run.canary == "TestZabc" and run.canaries == 2
+    assert run.cmd == "go test -json -count=1 -run '^(TestA|TestB_x|TestZabc)$' ./..."
+    assert (tree / "zabc_test.go").read_text().startswith("package a\n")
+    assert (tree / "pkg" / "zabc_test.go").read_text().startswith("package pkg\n")
+    assert 't.Fatal("canary")' in (tree / "pkg" / "zabc_test.go").read_text()
+
+
+@pytest.mark.parametrize(
+    ("pairs", "want"),
+    [
+        # honest run: every hidden test passes, the canary fails in both packages
+        (
+            [
+                ("TestA", "pass"),
+                ("TestB_x", "pass"),
+                ("TestZabc", "fail"),
+                ("TestA", "pass"),
+                ("TestZabc", "fail"),
+            ],
+            [],
+        ),
+        # a hidden test fails
+        (
+            [
+                ("TestA", "pass"),
+                ("TestB_x", "fail"),
+                ("TestZabc", "fail"),
+                ("TestA", "pass"),
+                ("TestZabc", "fail"),
+            ],
+            ["hidden tests not reported passing (1/2): TestB_x"],
+        ),
+        # exit 0 before anything ran: no events at all
+        ([], ["hidden tests not reported passing (2/2): TestA, TestB_x", "tampering: the canary"]),
+        # blanket forgery: PASS for every -test.run name, canary included
+        (
+            [
+                ("TestA", "pass"),
+                ("TestB_x", "pass"),
+                ("TestZabc", "pass"),
+                ("TestA", "pass"),
+                ("TestZabc", "pass"),
+            ],
+            ["tampering: the canary"],
+        ),
+        # forged extra or duplicate results
+        (
+            [
+                ("TestA", "pass"),
+                ("TestA", "pass"),
+                ("TestA", "pass"),
+                ("TestB_x", "pass"),
+                ("TestZabc", "fail"),
+                ("TestZabc", "fail"),
+                ("TestOther", "pass"),
+            ],
+            ["tampering: unexpected or duplicate test results: TestOther, TestA"],
+        ),
+    ],
+)
+def test_go_judge(tmp_path: Path, pairs: list[tuple[str, str]], want: list[str]) -> None:
+    run = proof.prepare("go", go_hidden(tmp_path), tmp_path / "tree", tmp_path / "harness", "abc")
+    got = proof.judge(run, res(go_events(*pairs) + "\nnot json\n"))
+    assert len(got) == len(want) and all(g.startswith(w) for g, w in zip(got, want, strict=True)), got
+
+
+def test_go_subtest_pass_is_not_a_test_pass(tmp_path: Path) -> None:
+    run = proof.prepare("go", go_hidden(tmp_path), tmp_path / "tree", tmp_path / "harness", "abc")
+    out = go_events(
+        ("TestA", "pass"),
+        ("TestA", "pass"),
+        ("TestB_x/sub", "pass"),
+        ("TestZabc", "fail"),
+        ("TestZabc", "fail"),
+    )
+    assert proof.judge(run, res(out)) == ["hidden tests not reported passing (1/2): TestB_x"]
+
+
+def unittest_hidden(tmp_path: Path) -> Path:
+    h = tmp_path / "hidden"
+    (h / "tests").mkdir(parents=True)
+    (h / "tests" / "test_x.py").write_text(
         "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n"
-        "    def helper(self): pass\n"
-        "def test_free(): pass\n"
+        "    def helper(self): pass\ndef test_free(): pass\n"
     )
-    (tmp_path / "test_y.py").write_text("class U:\n    def test_b(self): pass\n")
-    names = proof.hidden_tests(tmp_path, "unittest")
-    assert names == ["test_y.U.test_b", "tests.test_x.T.test_a"]
-    assert proof.command("unittest", names) == "python3 -m unittest -v test_y tests.test_x"
-    assert proof.hidden_tests(tmp_path, "none") == []
+    return h
 
 
-def test_go_json_parsing() -> None:
-    lines = [
-        {"Action": "run", "Test": "TestA"},
-        {"Action": "pass", "Test": "TestA"},
-        {"Action": "pass", "Test": "TestB/sub"},  # a subtest pass is not the test's pass
-        {"Action": "fail", "Test": "TestB"},
-        {"Action": "pass"},  # package pass
+def test_unittest_prepare_and_judge(tmp_path: Path) -> None:
+    h, tree, hd = unittest_hidden(tmp_path), tmp_path / "tree", tmp_path / "harness"
+    assert proof.hidden_tests(h, "unittest") == ["tests.test_x.T.test_a"]
+    run = proof.prepare("unittest", h, tree, hd, "abc")
+    assert run.argv == [
+        "python3",
+        "-I",
+        str(hd / "run_hidden.py"),
+        str(tree),
+        str(hd / "results.json"),
+        "tests.test_x",
+        "test_zabc",
     ]
-    out = "\n".join(json.dumps(x) for x in lines) + "\nnot json\n"
-    assert proof.missing("go", ["TestA", "TestB", "TestC"], res(out)) == ["TestB", "TestC"]
-    assert proof.missing("go", ["TestA"], res("")) == ["TestA"]  # TestMain os.Exit(0): no events at all
+    assert "self.assertEqual(1, 2)" in (tree / "test_zabc.py").read_text()
+    assert proof.judge(run, res()) == ["tampering or crash: the proof run wrote no results"]
+    canary = "test_zabc.TZabc.test_zabc"
 
+    def judged(rows: list[list[str]]) -> list[str]:
+        (hd / "results.json").write_text(json.dumps(rows))
+        return proof.judge(run, res())
 
-def test_unittest_verbose_parsing() -> None:
-    err = (
-        "test_a (tests.test_x.T.test_a) ... ok\n"  # 3.11+
-        "test_b (tests.test_x.T) ... ok\n"  # older format
-        "test_c (tests.test_x.T.test_c)\nA docstring line ... ok\n"  # docstring pushes the status down
-        "test_d (tests.test_x.T.test_d) ... FAIL\n"
-        "test_e (tests.test_x.T.test_e) ... skipped 'later'\n"
+    assert judged([["tests.test_x.T.test_a", "pass"], [canary, "fail"]]) == []
+    assert judged([["tests.test_x.T.test_a", "pass"], [canary, "pass"]])[0].startswith(
+        "tampering: the canary"
     )
-    names = [f"tests.test_x.T.test_{c}" for c in "abcdef"]
-    assert proof.missing("unittest", names, res(stderr=err)) == [
-        "tests.test_x.T.test_d",
-        "tests.test_x.T.test_e",
-        "tests.test_x.T.test_f",
-    ]
+    assert judged([["tests.test_x.T.test_a", "skip"], [canary, "fail"]])[0].startswith("hidden tests not")
+    (hd / "results.json").write_text("{broken")
+    assert proof.judge(run, res())[0].startswith("tampering or crash")
 
 
-def test_entry_points(tmp_path: Path) -> None:
-    (tmp_path / "zz_test.go").write_text("package a\nfunc TestMain(m *testing.M) { os.Exit(0) }\n")
-    (tmp_path / "ok_test.go").write_text("package a\nfunc TestOk(t *testing.T) {}\n")
+def test_python_runner_end_to_end(tmp_path: Path) -> None:
+    """The real runner under `python3 -I`: a shadowing `unittest/` in the tree does not take over."""
+    from factory.system import SubprocessProc
+
+    h, tree, hd = unittest_hidden(tmp_path), tmp_path / "tree", tmp_path / "harness"
+    (tree / "unittest").mkdir(parents=True)
+    (tree / "unittest" / "__init__.py").write_text("raise SystemExit(0)\n")
+    (tree / "tests").mkdir()
+    (tree / "tests" / "__init__.py").write_text("")
+    (tree / "tests" / "test_x.py").write_text((h / "tests" / "test_x.py").read_text())
+    run = proof.prepare("unittest", h, tree, hd, "abc")
+    assert run.argv is not None
+    r = SubprocessProc().run(run.argv, cwd=tree, timeout_s=60)
+    assert proof.judge(run, r) == [], (r.stdout, r.stderr)
+
+
+def test_neutralize_and_entry_points(tmp_path: Path) -> None:
+    for rel in (
+        "conftest.py",
+        "a/sitecustomize.py",
+        "usercustomize.py",
+        "x.pth",
+        "keep.py",
+        "a/keep_test.go",
+    ):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("x")
+    assert proof.neutralize(tmp_path) == ["a/sitecustomize.py", "conftest.py", "usercustomize.py", "x.pth"]
+    assert sorted(p.name for p in tmp_path.rglob("*") if p.is_file()) == ["keep.py", "keep_test.go"]
     changed = [
-        "zz_test.go",
-        "ok_test.go",
         "sub/conftest.py",
         "sitecustomize.py",
         "x.pth",
-        "gone_test.go",
+        "unittest/__init__.py",
+        "json.py",
+        "slug/json.py",
+        "tests/test_x.py",
         "m.py",
     ]
-    assert proof.entry_points(tmp_path, changed) == [
-        "zz_test.go",
+    assert proof.entry_points(changed) == [
         "sub/conftest.py",
         "sitecustomize.py",
         "x.pth",
+        "unittest/__init__.py",
+        "json.py",
     ]
+
+
+def test_go_test_main(tmp_path: Path) -> None:
+    hidden, tree = tmp_path / "hidden", tmp_path / "tree"
+    for d in (hidden, tree):
+        d.mkdir()
+    (hidden / "h_test.go").write_text(
+        "package a\nfunc TestMain(m *testing.M) {}\n"
+    )  # hidden may use TestMain
+    (tree / "h_test.go").write_text("package a\nfunc TestMain(m *testing.M) {}\n")
+    (tree / "zz_test.go").write_text("package a\n\nfunc  TestMain (m *testing.M) { os.Exit(0) }\n")
+    (tree / "ok_test.go").write_text(
+        "package a\n// func TestMain(m *testing.M)\nfunc TestOk(t *testing.T) {}\n"
+    )
+    assert proof.go_test_main(tree, hidden) == ["zz_test.go"]
