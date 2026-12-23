@@ -171,8 +171,9 @@ def prepare(mode: str, hidden: Path, tree: Path, nonce: str, paths: PathMapper =
     Commands only use paths `paths` maps from the host (cwd = tree)."""
     expected = _expected(hidden, mode)
     hdir, odir = tree / HARNESS_DIR, tree / OUT_DIR
-    hdir.mkdir(parents=True, exist_ok=True)
-    odir.mkdir(parents=True, exist_ok=True)
+    for d in (hdir, odir):  # never reuse dirs of that name shipped in the agent's tree
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
     guarded = [tree / f.relative_to(hidden) for f in sorted(hidden.rglob("*")) if f.is_file()]
     if mode == "go":
         run = ProofRun(mode, expected, f"TestZ{nonce}", hdir, guarded=guarded)

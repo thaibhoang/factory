@@ -30,8 +30,8 @@ and recurring review findings turn into cheap deterministic checks.
 3. **Proposals** (`proposals.py`): kinds `conv_rule` (a line for the project's conventions doc / ctxkit
    `CONV`), `lint_rule` (suggested linter config or a small custom check script stub for the stack),
    `prompt_note` (a line for the role prompt). Written as files under `state/proposals/<id>.md` plus a DB row
-   with status `new|accepted|rejected`; **never** auto-applied. CLI `factory learn mine`, `factory learn list`,
-   `factory learn accept|reject <id>` (accept only marks + prints the patch to apply).
+   with status `new|accepted|rejected`; **never** auto-applied. CLI `factory learning mine`, `factory learning list`,
+   `factory learning accept|reject <id>` (mounted under the plugin name; no `learn` alias, coordinator decision) (accept only marks + prints the patch to apply).
 
 ## Acceptance
 - Golden format validated by a schema test; smoke suite tasks each have a scripted fake solution that passes

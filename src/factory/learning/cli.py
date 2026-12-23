@@ -16,7 +16,8 @@ if TYPE_CHECKING:
     from factory.store import Store
 
 cli = typer.Typer(
-    help="Learning loop: recurring findings → proposals (never auto-applied).", no_args_is_help=True
+    help="Learning loop (`factory learning …`): recurring findings → proposals (never auto-applied).",
+    no_args_is_help=True,
 )
 
 
