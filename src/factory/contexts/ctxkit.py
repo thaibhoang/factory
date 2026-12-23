@@ -16,6 +16,8 @@ from factory.models import HUMAN, SYSTEM, Finding, Handoff, Pack, ProjectRef
 from factory.ports import HandoffError
 
 HOOK_MARK = "hook session-start"
+# dontAsk denies tools outside --allowedTools; agents need ctx_get/ctx_find/ctx_handoff (MCP server ctxkit)
+CTXKIT_TOOLS = ("mcp__ctxkit",)
 
 
 def ctxkit_hooks_installed(worktree: Path) -> bool:
@@ -56,6 +58,8 @@ class CtxkitContext:
             overflow=bool(pk.overflow),
             push=not ctxkit_hooks_installed(worktree),
             env=env,
+            notes=self.native.verify_notes(project.name, subject),
+            allowed_tools=CTXKIT_TOOLS,
         )
 
     def latest_handoff(self, project: ProjectRef, worktree: Path, subject: str) -> Handoff | None:

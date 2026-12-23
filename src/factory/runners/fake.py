@@ -99,5 +99,6 @@ class FakeRunner:
             final_text=turn.text,
             usage=turn.usage,
             session_id="fake-session",
+            subtype="success" if turn.status == "ok" else None,
             transcript_path=req.transcript_path,
         )

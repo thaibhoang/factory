@@ -67,6 +67,13 @@ def run_next(orch: Orchestrator, owner: str | None = None) -> tuple[bool, StageR
     return True, res
 
 
+class SimpleWorker:
+    """Core `worker` provider: runs jobs in the worktree given by the payload (or the project repo)."""
+
+    def work(self, orch: Orchestrator, *, once: bool = False, max_jobs: int | None = None) -> int:
+        return work(orch, once=once, max_jobs=max_jobs)
+
+
 def work(orch: Orchestrator, *, once: bool = False, max_jobs: int | None = None) -> int:
     """Lease/run loop (`once`: at most one job, then return). Returns the number of jobs leased."""
     n = 0

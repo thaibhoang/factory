@@ -95,6 +95,12 @@ class AgentResult(_Frozen):
     session_id: str | None = None
     transcript_path: Path | None = None
     kill_reason: str | None = None
+    # Real model id from the stream (`system/init`), not the alias that was requested.
+    model: str | None = None
+    # True when no `result` event arrived and usage was summed from assistant messages (cost has no
+    # total_cost_usd then: price it from tokens).
+    usage_estimated: bool = False
+    subtype: str | None = None  # `result.subtype` (success, error_max_turns, error_max_budget_usd, …)
 
 
 class Finding(BaseModel):
@@ -202,7 +208,9 @@ class Job(_Frozen):
 
 class Pack(_Frozen):
     """Context pack. `push`: the text must go into the prompt (False when a SessionStart hook pushes it).
-    `env`: extra environment for the agent process (e.g. CTX_ROLE)."""
+    `env`: extra environment for the agent process (e.g. CTX_ROLE). `notes`: always put in the prompt, even
+    when `push` is False (factory-side feedback the provider's own pack lacks, e.g. verify findings).
+    `allowed_tools`: tools the provider's agent integration needs (e.g. `mcp__ctxkit`)."""
 
     text: str = ""
     tokens: int = 0
@@ -210,6 +218,8 @@ class Pack(_Frozen):
     overflow: bool = False
     push: bool = True
     env: dict[str, str] = Field(default_factory=dict)
+    notes: str = ""
+    allowed_tools: tuple[str, ...] = ()
 
 
 class StageResult(_Frozen):

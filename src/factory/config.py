@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
 
 from factory.models import ProjectRef
 from factory.plugins import Plugin, load_plugins
@@ -35,11 +35,24 @@ class RunnerConfig(_Strict):
     # `claude --permission-mode`; dontAsk denies anything not in --allowedTools (headless-safe).
     permission_mode: str = "dontAsk"
     script: Path | None = None  # `fake` runner: YAML list of scripted turns
+    # Token savers: define only the allowed built-in tools (`--tools`), and move per-worktree sections out of
+    # the system prompt (`--exclude-dynamic-system-prompt-sections`) so the prompt cache is shared.
+    restrict_tools: bool = True
+    exclude_dynamic_prompt: bool = True
 
 
 class ContextConfig(_Strict):
     kind: str = "null"
     pack_budget_tokens: int = 6000
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _yaml_null(cls, v: object) -> object:
+        return "null" if v is None else v  # unquoted `kind: null` in YAML loads as None
+
+
+class WorkerConfig(_Strict):
+    kind: str = "simple"  # worker provider; the queue block registers a durable one
 
 
 class ProjectConfig(_Strict):
@@ -64,6 +77,10 @@ class FactoryConfig(_Strict):
     context: ContextConfig = Field(default_factory=ContextConfig)
     projects: dict[str, ProjectConfig] = Field(default_factory=dict)
     roles: dict[str, RoleConfig] = Field(default_factory=dict)
+    worker: WorkerConfig = Field(default_factory=WorkerConfig)
+    # A subject goes to a human after this many changes_requested/qa_failed/verify_failed handoffs since its
+    # last approval (caps dev↔gate and dev↔verify ping-pong even when findings never repeat).
+    max_rounds: int = 3
 
     _sections: dict[str, Any] = PrivateAttr(default_factory=dict)
     _raw_sections: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
@@ -78,11 +95,14 @@ class FactoryConfig(_Strict):
         return self._sections.get(name)
 
     def provider_name(self, kind: str, default: str) -> str:
-        """Provider choice for `runner`, `context`, `sandbox`, `queue` (the section's `kind`)."""
+        """Provider choice for `runner`, `context`, `worker` (core sections) or `sandbox`, `queue` (the `kind`
+        key of the plugin section of that name)."""
         if kind == "runner":
             return self.runner.kind
         if kind == "context":
             return self.context.kind
+        if kind == "worker":
+            return self.worker.kind
         return str(self._raw_sections.get(kind, {}).get("kind", default))
 
     def project(self, name: str) -> ProjectRef:
@@ -123,7 +143,7 @@ def merge(defaults: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
             for r, c in v.items():
                 roles[r] = {**roles.get(r, {}), **(c or {})}
             out[k] = roles
-        elif k in ("runner", "context") and isinstance(v, dict):
+        elif k in ("runner", "context", "worker") and isinstance(v, dict):
             out[k] = {**(defaults.get(k) or {}), **v}
         else:
             out[k] = v
@@ -142,6 +162,9 @@ def config_from_dict(user: dict[str, Any], base_dir: Path | None = None) -> Fact
     cfg.state_dir = (base / cfg.state_dir).resolve() if not cfg.state_dir.is_absolute() else cfg.state_dir
     if cfg.runner.script is not None and not cfg.runner.script.is_absolute():
         cfg.runner.script = (base / cfg.runner.script).resolve()
+    for proj in cfg.projects.values():
+        if not proj.repo_path.is_absolute():
+            proj.repo_path = (base / proj.repo_path).resolve()
 
     plugins = load_plugins(cfg.plugins)
     by_name = {p.name: p for p in plugins}

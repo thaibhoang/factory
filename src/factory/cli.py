@@ -97,13 +97,13 @@ def run_stage(
 
 @app.command()
 def worker(once: Annotated[bool, typer.Option(help="Run at most one job, then exit.")] = False) -> None:
-    """Lease and run stage jobs from the configured queue."""
+    """Lease and run stage jobs from the configured queue (with the configured `worker` provider)."""
     from factory.orchestrator import Orchestrator
     from factory.services import build_services
-    from factory.worker import work
 
     cfg = _cfg()
-    n = work(Orchestrator(cfg, build_services(cfg)), once=once)
+    services = build_services(cfg)
+    n = services.worker.work(Orchestrator(cfg, services), once=once)
     typer.echo(json.dumps({"jobs": n}))
 
 

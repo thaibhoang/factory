@@ -97,6 +97,13 @@ class JobQueue(Protocol):
     def fail(self, job_id: str, error: str, *, retry: bool) -> None: ...
 
 
+class Worker(Protocol):
+    """Lease/run loop. Owns job placement: it may set `job.payload["worktree"]` (e.g. per-task worktrees)
+    before calling `orch.run_stage(job)`, and merges/cleans up afterwards. `orch` is an Orchestrator."""
+
+    def work(self, orch: Any, *, once: bool = False, max_jobs: int | None = None) -> int: ...  # jobs leased
+
+
 class EventSink(Protocol):
     def emit(self, e: Event) -> None: ...
 

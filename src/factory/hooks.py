@@ -48,7 +48,7 @@ AfterAgentHook = Callable[[StageCtx, AgentResult, Handoff | None], GateOutcome |
 OnEventHook = Callable[[Event], None]
 ProviderFn = Callable[["FactoryConfig", "Deps"], Any]
 
-PROVIDER_KINDS = ("sandbox", "queue", "context", "runner")
+PROVIDER_KINDS = ("sandbox", "queue", "context", "runner", "worker")
 
 
 def _name(fn: object) -> str:

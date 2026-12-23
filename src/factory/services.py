@@ -12,7 +12,17 @@ from typing import Any
 from factory.config import FactoryConfig
 from factory.hooks import HookRegistry
 from factory.memqueue import MemoryQueue
-from factory.ports import AgentRunner, Clock, ContextProvider, EventSink, Git, JobQueue, Proc, Sandbox
+from factory.ports import (
+    AgentRunner,
+    Clock,
+    ContextProvider,
+    EventSink,
+    Git,
+    JobQueue,
+    Proc,
+    Sandbox,
+    Worker,
+)
 from factory.sinks import StoreEventSink
 from factory.store import Store
 from factory.system import GitCli, LocalSandbox, SubprocessProc, SystemClock
@@ -42,16 +52,29 @@ class Services:
     events: EventSink
     store: Store
     hooks: HookRegistry
+    worker: Worker
 
 
-DEFAULT_PROVIDERS = {"runner": "claude_code", "context": "null", "sandbox": "local", "queue": "memory"}
+DEFAULT_PROVIDERS = {
+    "runner": "claude_code",
+    "context": "null",
+    "sandbox": "local",
+    "queue": "memory",
+    "worker": "simple",
+}
 
 
 def _claude_code(cfg: FactoryConfig, d: Deps) -> Any:
     from factory.runners.claude_code import ClaudeCodeRunner
 
     r = cfg.runner
-    return ClaudeCodeRunner(binary=r.binary, permission_mode=r.permission_mode, extra_args=r.extra_args)
+    return ClaudeCodeRunner(
+        binary=r.binary,
+        permission_mode=r.permission_mode,
+        extra_args=r.extra_args,
+        restrict_tools=r.restrict_tools,
+        exclude_dynamic_prompt=r.exclude_dynamic_prompt,
+    )
 
 
 def _fake(cfg: FactoryConfig, d: Deps) -> Any:
@@ -79,6 +102,13 @@ def register_core_providers(reg: HookRegistry) -> None:
     reg.provide("context", "ctxkit", _ctxkit)
     reg.provide("sandbox", "local", lambda cfg, d: LocalSandbox(d.proc))
     reg.provide("queue", "memory", lambda cfg, d: MemoryQueue(d.clock))
+    reg.provide("worker", "simple", _simple_worker)
+
+
+def _simple_worker(cfg: FactoryConfig, d: Deps) -> Any:
+    from factory.worker import SimpleWorker
+
+    return SimpleWorker()
 
 
 def build_services(
@@ -94,6 +124,7 @@ def build_services(
     context: ContextProvider | None = None,
     sandbox: Sandbox | None = None,
     queue: JobQueue | None = None,
+    worker: Worker | None = None,
 ) -> Services:
     """Wire services from config. Keyword overrides replace a component (tests pass fakes)."""
     hooks = hooks or HookRegistry()
@@ -127,6 +158,7 @@ def build_services(
         events=events,
         store=store,
         hooks=hooks,
+        worker=pick("worker", worker),
     )
     for p in plugins:
         if p.register is not None:

@@ -83,3 +83,21 @@ def test_ctxkit_context_delegates(repo: Path, tmp_path: Path, monkeypatch: pytes
     sys_h = ctx.submit_handoff(proj, repo, synthetic_handoff("T-001-01", "dev", [fail]))
     assert ctx.route(proj, repo, sys_h) == "dev"
     assert [f.id for f in ctx.findings(proj, repo, "T-001-01")] == ["T-001-01.V-build"]
+
+
+def test_verify_feedback_reaches_ctxkit_pack(repo: Path, tmp_path: Path) -> None:
+    """R5: verify findings live in the factory store; they come back as always-pushed `notes`."""
+    store = Store.open(tmp_path / "f.db")
+    ctx = CtxkitContext(NullContext(store.context, FakeClock()))
+    proj = ProjectRef(name="demo", repo_path=repo)
+    fail = GateOutcome(
+        passed=False,
+        summary="go build: undefined Handle",
+        findings=[
+            Finding(id="V-build", sev="major", msg="internal/otp/h.go:3 undefined: Handle", source="verify")
+        ],
+    )
+    ctx.submit_handoff(proj, repo, synthetic_handoff("T-001-01", "dev", [fail]))
+    pk = ctx.pack(proj, repo, "dev", "T-001-01", {})
+    assert "T-001-01.V-build" in pk.notes and "undefined: Handle" in pk.notes
+    assert pk.allowed_tools == ("mcp__ctxkit",)

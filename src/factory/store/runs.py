@@ -49,7 +49,7 @@ class RunRepo:
             c.execute(
                 "UPDATE runs SET status=?, exit_code=?, kill_reason=?, session_id=?, transcript_path=?,"
                 " input_tokens=?, output_tokens=?, cache_read_tokens=?, cache_write_tokens=?, cost_usd=?,"
-                " num_turns=?, finished_at=? WHERE id=?",
+                " num_turns=?, model_used=?, usage_estimated=?, finished_at=? WHERE id=?",
                 (
                     result.status,
                     result.exit_code,
@@ -62,6 +62,8 @@ class RunRepo:
                     u.cache_write_tokens,
                     u.cost_usd,
                     u.num_turns,
+                    result.model,
+                    int(result.usage_estimated),
                     finished_at.isoformat(),
                     run_id,
                 ),

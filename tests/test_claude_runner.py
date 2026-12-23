@@ -65,6 +65,14 @@ def test_argv_golden(tmp_path: Path) -> None:
         "--no-session-persistence",
         "--strict-mcp-config",
     ]
+    lean = build_argv(
+        req(tmp_path, allowed_tools=("Read", "Bash(go test *)", "Bash(git *)", "mcp__ctxkit")),
+        restrict_tools=True,
+        exclude_dynamic_prompt=True,
+    )
+    assert lean[lean.index("--allowedTools") + 1] == "Read,Bash(go test *),Bash(git *),mcp__ctxkit"
+    assert lean[lean.index("--tools") + 1] == "Read,Bash"
+    assert "--exclude-dynamic-system-prompt-sections" in lean
     minimal = build_argv(req(tmp_path, effort=None, max_cost_usd=None, allowed_tools=()))
     assert "--effort" not in minimal and "--max-budget-usd" not in minimal and "--allowedTools" not in minimal
     assert "do the task" not in minimal  # prompt goes on stdin

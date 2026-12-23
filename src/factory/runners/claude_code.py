@@ -102,6 +102,16 @@ class PopenSpawner:
         return _PopenHandle(p, stderr_file)
 
 
+def builtin_tools(allowed: tuple[str, ...]) -> list[str]:
+    """Built-in tool names behind `--allowedTools` entries (`Bash(go test *)` → `Bash`; MCP tools skipped)."""
+    out: list[str] = []
+    for t in allowed:
+        name = t.split("(", 1)[0].strip()
+        if name and not name.startswith("mcp__") and name not in out:
+            out.append(name)
+    return out
+
+
 def build_argv(
     req: AgentRequest,
     *,
@@ -109,24 +119,23 @@ def build_argv(
     permission_mode: str = "dontAsk",
     extra_args: list[str] | None = None,
     system_prompt_file: Path | None = None,
+    restrict_tools: bool = False,
+    exclude_dynamic_prompt: bool = False,
 ) -> list[str]:
-    argv = [
-        binary,
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--model",
-        req.model,
-        "--max-turns",
-        str(req.max_turns),
-    ]
+    """`restrict_tools`: also pass `--tools` so only the allowed built-ins are *defined* (fewer prompt
+    tokens). `exclude_dynamic_prompt`: per-worktree sections leave the system prompt (better cache reuse)."""
+    argv = [binary, "-p", "--output-format", "stream-json", "--verbose"]
+    argv += ["--model", req.model, "--max-turns", str(req.max_turns)]
     if req.effort:
         argv += ["--effort", req.effort]
     if req.max_cost_usd is not None:
         argv += ["--max-budget-usd", f"{req.max_cost_usd:g}"]
     if req.allowed_tools:
         argv += ["--allowedTools", ",".join(req.allowed_tools)]
+        if restrict_tools:
+            argv += ["--tools", ",".join(builtin_tools(req.allowed_tools))]
+    if exclude_dynamic_prompt:
+        argv += ["--exclude-dynamic-system-prompt-sections"]
     if system_prompt_file is not None:
         argv += ["--append-system-prompt-file", str(system_prompt_file)]
     argv += ["--permission-mode", permission_mode, "--no-session-persistence"]
@@ -146,6 +155,8 @@ class ClaudeCodeRunner:
         spawner: Spawner | None = None,
         kill_grace_s: float = KILL_GRACE_S,
         base_env: dict[str, str] | None = None,
+        restrict_tools: bool = False,
+        exclude_dynamic_prompt: bool = False,
     ) -> None:
         self.binary = binary
         self.permission_mode = permission_mode
@@ -153,6 +164,8 @@ class ClaudeCodeRunner:
         self.spawner: Spawner = spawner or PopenSpawner()
         self.kill_grace_s = kill_grace_s
         self.base_env = base_env
+        self.restrict_tools = restrict_tools
+        self.exclude_dynamic_prompt = exclude_dynamic_prompt
 
     def run(self, req: AgentRequest, on_stream: StreamCallback | None = None) -> AgentResult:
         transcript = req.transcript_path
@@ -167,6 +180,8 @@ class ClaudeCodeRunner:
             permission_mode=self.permission_mode,
             extra_args=self.extra_args,
             system_prompt_file=sys_file,
+            restrict_tools=self.restrict_tools,
+            exclude_dynamic_prompt=self.exclude_dynamic_prompt,
         )
         env = {**(self.base_env if self.base_env is not None else os.environ), **req.env}
         stderr_path = transcript.with_suffix(".stderr.log")
@@ -194,6 +209,7 @@ class ClaudeCodeRunner:
         status: RunStatus | None = None
         kill_reason: str | None = None
         result_ev: dict[str, Any] | None = None
+        facts = StreamFacts()
         with open(transcript, "a", encoding="utf-8") as tf:
             while True:
                 remaining = deadline - time.monotonic()
@@ -216,6 +232,8 @@ class ClaudeCodeRunner:
                     continue
                 if ev.get("type") == "result":
                     result_ev = ev
+                else:
+                    facts.observe(ev)
                 if on_stream is not None:
                     action = on_stream(ev)
                     if isinstance(action, Kill):
@@ -227,7 +245,11 @@ class ClaudeCodeRunner:
             exit_code = handle.wait(self.kill_grace_s)
             if exit_code is None:  # stdout closed but the process lingers
                 exit_code = self._stop(handle)
-        return _result(status, kill_reason, exit_code, result_ev, transcript, stderr_path)
+        res = _result(status, kill_reason, exit_code, result_ev, transcript, stderr_path)
+        update: dict[str, Any] = {"model": facts.model}
+        if result_ev is None and facts.messages:
+            update |= {"usage": facts.usage(), "usage_estimated": True}
+        return res.model_copy(update=update)
 
     def _stop(self, handle: ProcessHandle) -> int | None:
         handle.terminate()
@@ -236,6 +258,37 @@ class ClaudeCodeRunner:
             handle.kill()
             code = handle.wait(self.kill_grace_s)
         return code
+
+
+class StreamFacts:
+    """Model id (`system/init`) and per-message usage, for runs that end without a `result` event."""
+
+    def __init__(self) -> None:
+        self.model: str | None = None
+        self.messages: dict[str, dict[str, Any]] = {}
+
+    def observe(self, ev: dict[str, Any]) -> None:
+        if ev.get("type") == "system" and ev.get("subtype") == "init" and ev.get("model"):
+            self.model = str(ev["model"])
+        elif ev.get("type") == "assistant":
+            msg = ev.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                # one API message can span several events: keep its last usage only
+                self.messages[str(msg.get("id") or f"#{len(self.messages)}")] = msg["usage"]
+                if msg.get("model") and not self.model:
+                    self.model = str(msg["model"])
+
+    def usage(self) -> Usage:
+        def total(key: str) -> int:
+            return sum(int(u.get(key) or 0) for u in self.messages.values())
+
+        return Usage(
+            input_tokens=total("input_tokens"),
+            output_tokens=total("output_tokens"),
+            cache_read_tokens=total("cache_read_input_tokens"),
+            cache_write_tokens=total("cache_creation_input_tokens"),
+            num_turns=len(self.messages),
+        )
 
 
 def parse_usage(ev: dict[str, Any]) -> Usage:
@@ -270,8 +323,8 @@ def _result(
             transcript_path=transcript,
             kill_reason=kill_reason,
         )
+    subtype = str(ev.get("subtype") or "")
     if status is None:
-        subtype = str(ev.get("subtype") or "")
         if "budget" in subtype:
             status = "budget"
         elif subtype == "success" and not ev.get("is_error"):
@@ -286,6 +339,7 @@ def _result(
         session_id=ev.get("session_id"),
         transcript_path=transcript,
         kill_reason=kill_reason,
+        subtype=subtype or None,
     )
 
 

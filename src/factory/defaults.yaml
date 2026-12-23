@@ -1,7 +1,10 @@
 # Built-in defaults, merged under factory.yaml (roles are merged per key).
 state_dir: ./state
 plugins: []
-runner: {kind: claude_code, binary: claude, extra_args: [], permission_mode: dontAsk}
+runner: {kind: claude_code, binary: claude, extra_args: [], permission_mode: dontAsk, restrict_tools: true,
+         exclude_dynamic_prompt: true}
+worker: {kind: simple}
+max_rounds: 3
 context: {kind: "null", pack_budget_tokens: 6000}
 projects: {}
 roles:
