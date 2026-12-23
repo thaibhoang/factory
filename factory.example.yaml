@@ -53,10 +53,13 @@ roles:
 # verify block (plugin factory.verify): deterministic gate after author runs. Profiles: src/factory/profiles/.
 # Protected paths: the repo's .factory/protected.yaml (read at the base commit) + job payload `protected`.
 # Job payload `allow_config: true | [globs]` lets a job change verify/CI/lint config.
-# The base is pinned before each dev/qa run (merge-base of payload `base` / CTX_BASE / base_branch and HEAD).
+# Before the first dev/qa run of a subject the worktree is pinned (manifest + stored copies under
+# <state_dir>/verify/); checks compare against the pin only. Dependencies are rebuilt from lockfiles into
+# <state_dir>/verify/deps (lockfile changes need payload allow_config).
 # verify:
 #   roles: [dev, qa]        # after_agent runs for these roles
 #   collect_only_roles: [qa]  # tests are compiled/collected only; a failing test is QA's own verdict
+#   protect_roles: [dev]    # protected paths apply to these roles (QA writes the acceptance tests)
 #   digest_tokens: 1200     # failure digest budget; full logs in <state_dir>/verify/<run_id>/
 #   tail_lines: 20          # generic parser: last N lines of a failed step
 #   network: none           # sandbox network for checks: none | default
