@@ -71,8 +71,18 @@ def mark_merged(
     if not TASK_RE.match(task):
         typer.echo(f"not a task id: {task!r}", err=True)
         raise typer.Exit(2)
+    from factory.config import load_for_cli
+    from factory.queue.worktrees import branch_of
+    from factory.system import GitCli, GitError, SubprocessProc
+
     q = _queue()
     feature = feature_of(task)
     assert feature is not None
-    q.repo.record_merge(project, feature, task, sha, q.clock.now())
+    try:  # the record covers the task branch as it is now (later work reopens the task)
+        head: str | None = GitCli(SubprocessProc()).rev_parse(
+            load_for_cli().project(project).repo_path, branch_of(task)
+        )
+    except (GitError, ValueError):
+        head = None
+    q.repo.record_merge(project, feature, task, sha, q.clock.now(), task_head=head)
     typer.echo(f"{task} recorded as merged into {feature}")

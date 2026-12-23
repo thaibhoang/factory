@@ -246,17 +246,25 @@ class QueueRepo:
             )
 
     # -- merges (fan-out gating)
-    def record_merge(self, project: str, feature: str, task: str, sha: str, now: datetime) -> None:
+    def record_merge(
+        self, project: str, feature: str, task: str, sha: str, now: datetime, task_head: str | None = None
+    ) -> None:
+        """Verify passed for merge commit `sha`, which contains the task branch at `task_head`."""
         with self.db.tx() as c:
             c.execute(
-                "INSERT INTO queue_merges(project, task, feature, sha, merged_at) VALUES (?,?,?,?,?)"
-                " ON CONFLICT(project, task) DO UPDATE SET sha=excluded.sha, merged_at=excluded.merged_at",
-                (project, task, feature, sha, ts(now)),
+                "INSERT INTO queue_merges(project, task, feature, sha, merged_at, task_head)"
+                " VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT(project, task) DO UPDATE SET sha=excluded.sha, merged_at=excluded.merged_at,"
+                " task_head=excluded.task_head",
+                (project, task, feature, sha, ts(now), task_head),
             )
 
-    def unrecord_merge(self, project: str, task: str) -> None:
-        with self.db.tx() as c:
-            c.execute("DELETE FROM queue_merges WHERE project=? AND task=?", (project, task))
+    def merge_record(self, project: str, task: str) -> tuple[str, str | None] | None:
+        """(merge sha, task head) of the task's verified merge."""
+        rows = self.db.query(
+            "SELECT sha, task_head FROM queue_merges WHERE project=? AND task=?", (project, task)
+        )
+        return (str(rows[0]["sha"]), rows[0]["task_head"]) if rows else None
 
     def live_subjects(self, project: str, subject_like: str) -> set[str]:
         """Subjects (LIKE pattern) with a queued or leased stage job."""
@@ -268,11 +276,15 @@ class QueueRepo:
         return {r["subject"] for r in rows}
 
     def merge_sha(self, project: str, task: str) -> str | None:
-        rows = self.db.query("SELECT sha FROM queue_merges WHERE project=? AND task=?", (project, task))
-        return str(rows[0]["sha"]) if rows else None
+        rec = self.merge_record(project, task)
+        return rec[0] if rec else None
+
+    def merge_heads(self, project: str, feature: str) -> dict[str, str | None]:
+        """task -> task head of its verified merge, for the feature's recorded tasks."""
+        rows = self.db.query(
+            "SELECT task, task_head FROM queue_merges WHERE project=? AND feature=?", (project, feature)
+        )
+        return {r["task"]: r["task_head"] for r in rows}
 
     def merged_tasks(self, project: str, feature: str) -> set[str]:
-        rows = self.db.query(
-            "SELECT task FROM queue_merges WHERE project=? AND feature=?", (project, feature)
-        )
-        return {r["task"] for r in rows}
+        return set(self.merge_heads(project, feature))

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -41,6 +40,7 @@ class MergeOutcome:
     reason: str = ""  # "" | "dirty" | "conflict" | "verify"; detail in `detail`
     detail: str = ""
     already: bool = False  # nothing new: the recorded, verified merge still covers the task
+    task_head: str | None = None  # task branch head the verified merge contains (recorded with `sha`)
 
 
 def plugin_verifier(plugins: list[str]) -> MergeVerifier | None:
@@ -70,16 +70,11 @@ class MergeQueue:
         self.fallback_verify = fallback_verify if fallback_verify is not None else ["make", "verify"]
 
     def merge_task(
-        self,
-        project: ProjectRef,
-        task: str,
-        recorded: str | None = None,
-        unrecord: Callable[[], None] | None = None,
+        self, project: ProjectRef, task: str, recorded: tuple[str, str | None] | None = None
     ) -> MergeOutcome:
-        """Merge and verify `task`. `ok` means verify passed for exactly `sha` (the caller records that).
-        `recorded`: SHA of an earlier verified merge of `task`; it stands only if the task tip is in it.
-        Else the task has new work (a new generation): `unrecord` drops the old record under the lock before
-        merging, so holds wait for the new merge and a failure leaves the task unmerged."""
+        """Merge and verify `task`. `ok` means verify passed for exactly `sha`, which contains the task branch
+        at `task_head` (the caller records both). `recorded` = (sha, task head) of an earlier verified merge:
+        it stands only while the task head is unchanged (no new generation)."""
         feature = feature_of(task)
         if feature is None or feature == task:
             raise ValueError(f"not a task id: {task!r}")
@@ -92,13 +87,11 @@ class MergeQueue:
                 self.git.commit_all(feat_wt, commit_message(feature, "before merging " + task))
             except GitError as e:
                 return MergeOutcome(False, reason="dirty", detail=str(e)[:1000])
-            if recorded is not None:
-                if self._is_ancestor(feat_wt, branch_of(task), recorded):
-                    return MergeOutcome(
-                        True, sha=recorded, detail="already merged and verified", already=True
-                    )
-                if unrecord is not None:
-                    unrecord()
+            tip = self.git.rev_parse(task_wt, "HEAD")
+            if recorded is not None and recorded[1] == tip:
+                return MergeOutcome(
+                    True, sha=recorded[0], detail="already merged and verified", already=True, task_head=tip
+                )
             before = self.git.rev_parse(feat_wt, "HEAD")
             msg = f"Merge {task} into {feature}"
             r = self.proc.run(  # merge_no_ff without the commit (the Git port always commits)
@@ -112,7 +105,7 @@ class MergeQueue:
             if not self.worktrees.in_merge(
                 feat_wt
             ):  # merged before (crash after the merge commit): verify it
-                return self._verify_head(project, feat_wt, task)
+                return self._verify_head(project, feat_wt, task, tip)
             try:
                 passed, summary = self._verify(project, feat_wt, before)
                 if not passed:
@@ -124,13 +117,13 @@ class MergeQueue:
             except BaseException:
                 self._abort(feat_wt)
                 raise
-            return MergeOutcome(True, sha=self.git.rev_parse(feat_wt, "HEAD"), detail=summary[-1000:])
+            sha = self.git.rev_parse(feat_wt, "HEAD")
+            return MergeOutcome(True, sha=sha, detail=summary[-1000:], task_head=tip)
 
-    def _verify_head(self, project: ProjectRef, wt: Path, task: str) -> MergeOutcome:
+    def _verify_head(self, project: ProjectRef, wt: Path, task: str, tip: str) -> MergeOutcome:
         """The task is already in the feature branch but nothing recorded a verify pass: verify the commit
         that is checked out (it contains the merge). Red → the caller escalates; nothing is reverted."""
         head = self.git.rev_parse(wt, "HEAD")
-        tip = self.git.rev_parse(wt, branch_of(task))
         log_ = self.proc.run(["git", "log", "--merges", "--format=%H %P", "-n", "200"], cwd=wt, timeout_s=60)
         base = next(
             (ln.split()[1] for ln in log_.stdout.splitlines() if tip in ln.split()[2:]), head
@@ -140,7 +133,9 @@ class MergeQueue:
             return MergeOutcome(
                 False, reason="verify", detail=("merged earlier, verify red: " + summary)[-1000:]
             )
-        return MergeOutcome(True, sha=head, detail=("merged earlier, verified now: " + summary)[-1000:])
+        return MergeOutcome(
+            True, sha=head, detail=("merged earlier, verified now: " + summary)[-1000:], task_head=tip
+        )
 
     def _verify(self, project: ProjectRef, wt: Path, base: str) -> tuple[bool, str]:
         """Verify on the (clean but for the merge) tree. Afterwards the tree is put back as verify found it:
@@ -161,12 +156,6 @@ class MergeQueue:
         r = self.sandbox.exec(ExecSpec(argv=tuple(self.fallback_verify), cwd=wt, timeout_s=VERIFY_TIMEOUT_S))
         tail = (r.stdout + r.stderr).strip().splitlines()[-30:]
         return r.exit_code == 0 and not r.timed_out, "\n".join(tail)
-
-    def _is_ancestor(self, wt: Path, ref: str, of: str) -> bool:
-        r = self.proc.run(["git", "merge-base", "--is-ancestor", ref, of], cwd=wt, timeout_s=60)
-        if r.exit_code not in (0, 1):
-            raise GitError(f"git merge-base --is-ancestor {ref} {of}: {r.stderr.strip()[:500]}")
-        return r.exit_code == 0
 
     def _abort(self, wt: Path) -> None:
         if self.worktrees.in_merge(wt):

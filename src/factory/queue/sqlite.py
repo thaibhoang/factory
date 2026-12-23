@@ -25,8 +25,16 @@ PAUSED = "paused"
 SCAN = 200  # candidates per page while looking for an admissible job
 JOIN_MARK = ":tasks-done:"  # in the key of the orchestrator's pm join on a feature
 TaskMeta = Callable[[str, str], Mapping[str, Any]]  # (project, task) -> task card ({} unknown)
+TaskHead = Callable[[str, str], str | None]  # (project, task) -> task branch head; None: unknown or dirty
 ENQUEUE_DISCARDED = "job.enqueue_discarded"  # a staged job was not written (stage raised or lease lost)
 JOB_DEAD = "job.dead"  # data: error, attempts (out of attempts: reaped lease or failed retry)
+
+
+def is_merged(recorded_head: str | None, current_head: str | None, live: bool) -> bool:
+    """A task counts as merged (for the join and fan-out holds) iff a verify-pass merge record exists for the
+    task branch's CURRENT head and no job of the task is queued or running (a new generation in flight).
+    `current_head` is None when unknown or when the task worktree has uncommitted work."""
+    return not live and recorded_head is not None and recorded_head == current_head
 
 
 class QueueConfig(BaseModel):
@@ -73,6 +81,7 @@ class SqliteQueue:
         self.rng = rng or random.Random()
         self.events = events
         self.task_meta: TaskMeta | None = None  # set by the plugin's register (ContextProvider.task_meta)
+        self.task_head: TaskHead | None = None  # set by the plugin's register (Git port)
         self._staging = threading.local()  # per worker thread: jobs enqueued by the running stage
 
     # -- JobQueue port
@@ -307,12 +316,20 @@ class SqliteQueue:
         return f"fan-out waits for merge of {', '.join(missing)}" if missing else None
 
     def _merged_now(self, project: str, feature: str) -> set[str]:
-        """Tasks whose current generation is merged: a verify-pass record and no queued/leased job on the task
-        (a reopened task is unmerged until its new work is merged and recorded again)."""
+        """Tasks of the feature for which `is_merged` holds, heads read through `task_head` (the Git port)."""
         m = FEATURE_RE.match(feature)
         assert m is not None
         live = self.repo.live_subjects(project, f"T-{m.group(1)}-%")
-        return self.repo.merged_tasks(project, feature) - live
+        out = set()
+        for task, recorded in self.repo.merge_heads(project, feature).items():
+            if self.task_head is None:  # no git (queue-only use): trust the record
+                recorded = recorded or "recorded"
+                head: str | None = recorded
+            else:
+                head = self.task_head(project, task)
+            if is_merged(recorded, head, task in live):
+                out.add(task)
+        return out
 
     def _task_jobs(self, project: str, feature: str, *, role: str | None) -> list[Job]:
         m = FEATURE_RE.match(feature)

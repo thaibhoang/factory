@@ -153,27 +153,37 @@ class DurableWorker:
         if mgr is None or not FEATURE_RE.match(job.subject):
             with q.staged(job, owner):  # the jobs this stage enqueues land together, keyed by this job
                 res: StageResult = orch.run_stage(job)
+            if mgr is not None and TASK_RE.match(
+                job.subject
+            ):  # the task head moves with each generation's work
+                self._commit(orch, mgr, project, job)
             return res
         with mgr.lock(project, job.subject):  # feature stages, task forks and merges never overlap
             mgr.abort_interrupted(mgr.path(project, job.subject))  # never run on (or commit) a half merge
             with q.staged(job, owner):  # fan-out: every dev job of the batch appears in one transaction
                 res = orch.run_stage(job)
-            try:  # the stage's output (spec, plan) becomes part of the feature branch tasks fork from
-                mgr.git.commit_all(
-                    mgr.path(project, job.subject), commit_message(job.subject, f"{job.role} output")
-                )
-            except Exception as e:  # task forks / merges commit again and fail closed if they cannot
-                log.exception("commit of %s worktree failed", job.subject)
-                err = f"{type(e).__name__}: {e}"[:500]
-                orch.emit(
-                    WORKTREE_COMMIT_FAILED,
-                    project=job.project,
-                    subject=job.subject,
-                    role=job.role,
-                    job_id=job.id,
-                    error=err,
-                )
+            self._commit(orch, mgr, project, job)  # the spec/plan becomes part of what tasks fork from
             return res
+
+    @staticmethod
+    def _commit(orch: Any, mgr: WorktreeManager, project: ProjectRef, job: Job) -> None:
+        """Factory commit of the stage's output in its worktree. A failure is reported; the work stays
+        uncommitted, so the task counts as unmerged (dirty) and forks/merges fail closed."""
+        try:
+            mgr.git.commit_all(
+                mgr.path(project, job.subject), commit_message(job.subject, f"{job.role} output")
+            )
+        except Exception as e:
+            log.exception("commit of %s worktree failed", job.subject)
+            err = f"{type(e).__name__}: {e}"[:500]
+            orch.emit(
+                WORKTREE_COMMIT_FAILED,
+                project=job.project,
+                subject=job.subject,
+                role=job.role,
+                job_id=job.id,
+                error=err,
+            )
 
     def _heartbeat(
         self, q: SqliteQueue, job_id: str, owner: str, done: threading.Event, lost: threading.Event
@@ -227,7 +237,9 @@ class DurableWorker:
         assert feature is not None
         data = {"project": job.project, "subject": job.subject, "role": job.role, "job_id": job.id}
         q: SqliteQueue = orch.s.queue
-        recorded = q.repo.merge_sha(job.project, job.subject)  # a verified merge stands only without new work
+        recorded = q.repo.merge_record(
+            job.project, job.subject
+        )  # stands only while the task head is unchanged
         try:
             mq = MergeQueue(
                 orch.s.git,
@@ -237,15 +249,11 @@ class DurableWorker:
                 verifier=plugin_verifier(list(orch.cfg.plugins)),
                 fallback_verify=self.cfg.merge_verify,
             )
-            out = mq.merge_task(
-                project,
-                job.subject,
-                recorded,
-                unrecord=lambda: q.repo.unrecord_merge(job.project, job.subject),
-            )
+            out = mq.merge_task(project, job.subject, recorded)
             if out.ok and not out.already:
                 assert out.sha is not None
-                q.repo.record_merge(job.project, feature, job.subject, out.sha, orch.s.clock.now())
+                now = orch.s.clock.now()
+                q.repo.record_merge(job.project, feature, job.subject, out.sha, now, task_head=out.task_head)
                 orch.emit(TASK_MERGED, **data, task=job.subject, feature=feature, sha=out.sha)
         except Exception as e:
             log.exception("merge of %s failed", job.subject)

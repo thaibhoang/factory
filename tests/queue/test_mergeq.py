@@ -188,7 +188,10 @@ def test_worker_merge_failure_cancels_join(tmp_path: Path, repo: ProjectRef) -> 
     join = q.get("JOIN")
     assert join and join.state == "queued" and "T-001-01" in (q.hold_reason(join) or "")
     assert q.lease("w", ["stage"], 60) is None  # the join is held until the task is merged
-    q.repo.record_merge("demo", "FEAT-001", "T-001-01", "manual", orch.s.clock.now())  # `queue mark-merged`
+    tip = git(
+        repo.repo_path, "rev-parse", "ctx/T-001-01"
+    )  # `queue mark-merged` records the current task head
+    q.repo.record_merge("demo", "FEAT-001", "T-001-01", "manual", orch.s.clock.now(), task_head=tip)
     assert q.lease("w", ["stage"], 60) is not None
     assert q.get("JQ").state == "done" and task.exists()  # type: ignore[union-attr]
     assert (feat / "a.txt").read_text() == "feature\n"
@@ -383,9 +386,24 @@ def test_recorded_task_without_new_work_is_already_merged(tmp_path: Path, repo: 
         GitCli(proc), proc, LocalSandbox(proc), WorktreeManager(GitCli(proc), proc, feat.parent.parent)
     )
     m.verifier = spy
-    out = m.merge_task(repo, "T-001-01", recorded=sha, unrecord=lambda: calls.append("unrecord"))
+    out = m.merge_task(repo, "T-001-01", recorded=q.repo.merge_record("demo", "T-001-01"))
     assert out.ok and out.already and out.sha == sha and calls == []
     q.enqueue(qjob(id="JQ2", subject="T-001-01", role="qa"))  # the worker path: no second task.merged
     orch.events.clear()
     assert w.work(orch, once=True) == 1
     assert TASK_MERGED not in orch.kinds() and q.repo.merge_sha("demo", "T-001-01") == sha
+
+
+def test_plugin_task_head_reads_git_and_sees_uncommitted_work(tmp_path: Path, repo: ProjectRef) -> None:
+    _, orch, q = _worker_env(tmp_path, repo)
+    assert q.task_head is not None and q.task_head("demo", "T-001-01") is None  # no branch yet
+    mgr = WorktreeManager(orch.s.git, orch.s.proc, tmp_path / "state" / "wt")
+    with mgr.lock(repo, "FEAT-001"):
+        task = mgr.ensure(repo, "T-001-01")
+    tip = git(task, "rev-parse", "HEAD")
+    assert q.task_head("demo", "T-001-01") == tip
+    (task / "new.txt").write_text("n\n")
+    assert q.task_head("demo", "T-001-01") is None  # uncommitted new work: no record can cover it
+    git(task, "add", "-A")
+    git(task, "commit", "-qm", "gen 2")
+    assert q.task_head("demo", "T-001-01") not in (None, tip)

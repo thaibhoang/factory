@@ -42,7 +42,7 @@ def _provide(reg: HookRegistry, cfg: FactoryConfig) -> None:
 
 
 def _register(reg: HookRegistry, s: Services, cfg: FactoryConfig) -> None:
-    """Fan-out declarations come from the context provider's task card (`task_meta`)."""
+    """Fan-out declarations from the task card (`task_meta`); task heads from the Git port (`task_head`)."""
     if not isinstance(s.queue, SqliteQueue):
         return
     qc = section(cfg)
@@ -55,7 +55,22 @@ def _register(reg: HookRegistry, s: Services, cfg: FactoryConfig) -> None:
         feat_wt = root / project / (feature_of(task) or task)  # where tech wrote the plan (ctxkit cards)
         return s.context.task_meta(ref, feat_wt if (feat_wt / ".git").exists() else ref.repo_path, task)
 
+    def task_head(project: str, task: str) -> str | None:
+        """Task branch head, or None when unknown or when the task worktree holds uncommitted work."""
+        from factory.queue.worktrees import branch_of
+        from factory.system import GitError
+
+        try:
+            head = s.git.rev_parse(cfg.project(project).repo_path, branch_of(task))
+            wt = root / project / task
+            if (wt / ".git").exists() and s.git.changed_files(wt, "HEAD"):
+                return None  # new work not committed yet: not the head any record covers
+        except (GitError, ValueError):
+            return None
+        return head
+
     s.queue.task_meta = task_meta
+    s.queue.task_head = task_head
 
 
 PLUGIN = Plugin(name="queue", config_model=QueueConfig, cli=app, provide=_provide, register=_register)

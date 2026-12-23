@@ -7,7 +7,9 @@ import textwrap
 from datetime import timedelta
 from pathlib import Path
 
-from factory.queue.sqlite import SqliteQueue
+import pytest
+
+from factory.queue.sqlite import SqliteQueue, is_merged
 from tests.fakes import FakeClock, make_services
 from tests.queue.conftest import make_queue, qjob
 
@@ -344,3 +346,40 @@ def test_unknown_after_dependency_waits(queue: SqliteQueue, clock: FakeClock) ->
     assert "T-001-09" in (queue.hold_reason(queue.get("J1")) or "")  # type: ignore[arg-type]
     queue.repo.record_merge("demo", "FEAT-001", "T-001-09", "x", clock.now())
     assert queue.lease("w", ["stage"], 60) is not None
+
+
+H1, H2 = "head-gen1", "head-gen2"
+
+
+@pytest.mark.parametrize(
+    ("recorded", "current", "live", "merged"),
+    [
+        (None, H1, False, False),  # first generation, never merged (or its merge failed)
+        (H1, H1, False, True),  # verified merge of the current head, nothing running
+        (H1, H1, True, False),  # qa still leased through the merge / crash before complete() (job re-queued)
+        (
+            H1,
+            H2,
+            False,
+            False,
+        ),  # reopened: new commits; re-merge failed (dirty, error, conflict, red) or not tried
+        (H1, None, False, False),  # reopened, new work not committed (pre-commit hook, stale index.lock)
+        (H1, H2, True, False),  # reopened generation running (dev, gate_code) before any merge
+        (H2, H2, False, True),  # the re-merge passed verify and recorded the new head
+        (H1, None, True, False),  # task branch unknown (deleted, git failure)
+        (None, None, False, False),
+    ],
+    ids=[
+        "no-record",
+        "merged",
+        "merged-but-job-live",
+        "reopened-remerge-failed-or-escalated",
+        "reopened-uncommitted",
+        "reopened-running",
+        "remerged",
+        "branch-unknown",
+        "nothing",
+    ],
+)
+def test_is_merged_table(recorded: str | None, current: str | None, live: bool, merged: bool) -> None:
+    assert is_merged(recorded, current, live) is merged
