@@ -1,0 +1,109 @@
+"""Ports (ARCHITECTURE §4): all I/O goes through these Protocols. Fakes live in tests/fakes.py."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol
+
+from factory.models import (
+    AgentRequest,
+    AgentResult,
+    Event,
+    ExecResult,
+    ExecSpec,
+    Finding,
+    Handoff,
+    Job,
+    Pack,
+    ProjectRef,
+)
+
+
+@dataclass(frozen=True)
+class Continue:
+    pass
+
+
+@dataclass(frozen=True)
+class Kill:
+    reason: str
+
+
+StreamAction = Continue | Kill
+CONTINUE = Continue()
+StreamCallback = Callable[[dict[str, Any]], StreamAction]
+
+
+class Clock(Protocol):
+    def now(self) -> datetime: ...
+    def sleep(self, s: float) -> None: ...
+
+
+class Proc(Protocol):
+    def run(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str] | None = None,
+        timeout_s: float | None = None,
+        stdin: str | None = None,
+    ) -> ExecResult: ...
+
+
+class Git(Protocol):
+    def worktree_add(self, repo: Path, path: Path, branch: str, base: str) -> None: ...
+    def worktree_remove(self, repo: Path, path: Path) -> None: ...
+    def diff(self, cwd: Path, base: str) -> str: ...  # base vs working tree, untracked included
+    def changed_files(self, cwd: Path, base: str) -> list[str]: ...
+    def rev_parse(self, cwd: Path, ref: str) -> str: ...
+    def commit_all(self, cwd: Path, message: str) -> str | None: ...  # None when nothing to commit
+    def merge_no_ff(self, cwd: Path, branch: str, message: str) -> str: ...
+    def current_branch(self, cwd: Path) -> str: ...
+
+
+class AgentRunner(Protocol):
+    def run(self, req: AgentRequest, on_stream: StreamCallback | None = None) -> AgentResult: ...
+
+
+class ContextProvider(Protocol):
+    """Packs context and owns handoffs/findings/routing. `project` scopes the store (subjects repeat
+    across projects); `worktree` is where the agent works."""
+
+    def pack(
+        self, project: ProjectRef, worktree: Path, role: str, subject: str, payload: Mapping[str, Any]
+    ) -> Pack: ...
+    def latest_handoff(self, project: ProjectRef, worktree: Path, subject: str) -> Handoff | None: ...
+    def validate(self, project: ProjectRef, worktree: Path, h: Handoff) -> list[str]: ...
+    def submit_handoff(self, project: ProjectRef, worktree: Path, h: Handoff) -> Handoff: ...  # assigns id
+    def route(self, project: ProjectRef, worktree: Path, h: Handoff) -> str: ...  # next role or "human"
+    def findings(self, project: ProjectRef, worktree: Path, subject: str) -> list[Finding]: ...
+    def tasks(self, project: ProjectRef, worktree: Path, feature: str) -> dict[str, str]: ...
+
+    # task id -> effective status (todo, doing, review, qa, done, blocked)
+
+
+class Sandbox(Protocol):
+    def exec(self, spec: ExecSpec) -> ExecResult: ...
+
+
+class JobQueue(Protocol):
+    def enqueue(self, job: Job) -> Job: ...  # idempotent on idempotency_key: returns the existing job
+    def lease(self, owner: str, kinds: list[str], lease_s: float) -> Job | None: ...
+    def complete(self, job_id: str) -> None: ...
+    def fail(self, job_id: str, error: str, *, retry: bool) -> None: ...
+
+
+class EventSink(Protocol):
+    def emit(self, e: Event) -> None: ...
+
+
+class HandoffError(ValueError):
+    """submit_handoff rejected a handoff."""
+
+    def __init__(self, errors: list[str]) -> None:
+        super().__init__("; ".join(errors))
+        self.errors = errors

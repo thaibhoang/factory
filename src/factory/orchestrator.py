@@ -1,0 +1,352 @@
+"""Stage pipeline (ARCHITECTURE §6): one `stage` job → one agent run (+ at most one handoff fix-up run)."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import replace
+from functools import cache
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+from factory import events as ev
+from factory.config import FactoryConfig
+from factory.handoff import fixup_instruction, instructions, parse_handoff, synthetic_handoff
+from factory.hooks import RunDenied, StageCtx
+from factory.ids import new_id
+from factory.models import (
+    AUTHOR_ROLES,
+    FEATURE_RE,
+    HUMAN,
+    TASK_RE,
+    AgentRequest,
+    AgentResult,
+    Event,
+    Handoff,
+    Job,
+    Pack,
+    ProjectRef,
+    RunPlan,
+    StageResult,
+    feature_of,
+)
+from factory.ports import HandoffError, StreamAction, StreamCallback
+from factory.services import Services
+
+log = logging.getLogger(__name__)
+
+FIXUP_MAX_TURNS = 5
+NO_RETRY_STATUSES = frozenset({"killed", "timeout", "budget"})  # a fix-up run would not help
+CARRY_PAYLOAD = ("worktree", "base")  # payload keys inherited by the next stage job
+PLAN_OVERRIDES = ("model", "effort", "max_turns", "timeout_s", "max_cost_usd")
+
+
+@cache
+def role_prompt(role: str) -> str:
+    return resources.files("factory").joinpath("prompts", f"{role}.md").read_text(encoding="utf-8")
+
+
+class Orchestrator:
+    def __init__(self, cfg: FactoryConfig, services: Services) -> None:
+        self.cfg = cfg
+        self.s = services
+
+    # -- events
+    def emit(
+        self,
+        kind: str,
+        *,
+        project: str,
+        subject: str | None = None,
+        role: str | None = None,
+        run_id: str | None = None,
+        job_id: str | None = None,
+        **data: Any,
+    ) -> None:
+        self.s.events.emit(
+            Event(
+                id=new_id("E", self.s.clock.now()),
+                ts=self.s.clock.now(),
+                kind=kind,
+                project=project,
+                subject=subject,
+                role=role,
+                run_id=run_id,
+                job_id=job_id,
+                data=data,
+            )
+        )
+
+    def _emit(self, kind: str, plan: RunPlan, job: Job, **data: Any) -> None:
+        self.emit(
+            kind,
+            project=plan.project.name,
+            subject=plan.subject,
+            role=plan.role,
+            run_id=plan.run_id,
+            job_id=job.id,
+            **data,
+        )
+
+    # -- pipeline
+    def run_stage(self, job: Job) -> StageResult:
+        if job.kind != "stage" or not job.role:
+            raise ValueError(f"run_stage needs a stage job with a role, got kind={job.kind} role={job.role}")
+        project = self.cfg.project(job.project)
+        worktree = Path(job.payload.get("worktree") or project.repo_path)
+        plan = self._plan(job, project, worktree)
+        self._emit(ev.RUN_PLANNED, plan, job, model=plan.model, effort=plan.effort, max_turns=plan.max_turns)
+        ctx = StageCtx(job=job, project=project, plan=plan, worktree=worktree, services=self.s, cfg=self.cfg)
+
+        try:
+            plan = self.s.hooks.run_plan_run(plan, ctx)
+        except RunDenied as e:
+            self._emit(ev.RUN_DENIED, plan, job, reason=e.reason)
+            if not e.escalate:
+                return StageResult(run_id=plan.run_id, handoff_id=None, next_role=None, status="denied")
+            self._emit(ev.ESCALATED, plan, job, reason=f"run denied: {e.reason}")
+            return StageResult(run_id=plan.run_id, handoff_id=None, next_role=HUMAN, status="denied")
+        ctx = replace(ctx, plan=plan)
+
+        ctxp = self.s.context
+        pack = ctxp.pack(project, worktree, plan.role, plan.subject, job.payload)
+        if pack.overflow:
+            self._emit(ev.ESCALATED, plan, job, reason="pack overflow", pack_tokens=pack.tokens)
+            return StageResult(run_id=plan.run_id, handoff_id=None, next_role=HUMAN, status="escalated")
+
+        before = ctxp.latest_handoff(project, worktree, plan.subject)
+        prompt = self._prompt(plan, pack, job)
+        result = self._run_agent(plan, prompt, pack, job)
+        handoff, stored, errors = self._collect(project, worktree, plan, result, before)
+        if handoff is None and result.status not in NO_RETRY_STATUSES:
+            self._emit(ev.HANDOFF_INVALID, plan, job, errors=errors[:10])
+            fix = plan.model_copy(
+                update={
+                    "run_id": new_id("R", self.s.clock.now()),
+                    "attempt": plan.attempt + 1,
+                    "max_turns": min(plan.max_turns, FIXUP_MAX_TURNS),
+                }
+            )
+            self._emit(ev.RUN_RETRY, fix, job, reason="invalid handoff", previous_run=plan.run_id)
+            fix_prompt = (
+                role_prompt(plan.role)
+                + "\n"
+                + instructions(plan.role, plan.subject)
+                + "\n"
+                + fixup_instruction(errors, result.final_text)
+            )
+            plan, ctx = fix, replace(ctx, plan=fix)
+            result = self._run_agent(plan, fix_prompt, pack, job)
+            handoff, stored, errors = self._collect(project, worktree, plan, result, before)
+        if handoff is None:
+            self._emit(ev.HANDOFF_INVALID, plan, job, errors=errors[:10], run_status=result.status)
+            self._emit(ev.ESCALATED, plan, job, reason=f"no valid handoff (run {result.status})")
+            return StageResult(run_id=plan.run_id, handoff_id=None, next_role=HUMAN, status="escalated")
+
+        status: str = "routed"
+        failed = [o for o in self.s.hooks.run_after_agent(ctx, result, handoff) if not o.passed]
+        if failed and plan.role in AUTHOR_ROLES:
+            handoff, stored, status = (
+                synthetic_handoff(plan.subject, plan.role, failed),
+                False,
+                "verify_failed",
+            )
+        if not stored:
+            try:
+                handoff = ctxp.submit_handoff(project, worktree, handoff)
+            except HandoffError as e:
+                self._emit(ev.HANDOFF_INVALID, plan, job, errors=e.errors[:10])
+                self._emit(ev.ESCALATED, plan, job, reason="handoff rejected at submit")
+                return StageResult(run_id=plan.run_id, handoff_id=None, next_role=HUMAN, status="escalated")
+        assert handoff.id is not None
+        self.s.store.runs.set_handoff(plan.run_id, handoff.id)
+        self._emit(
+            ev.HANDOFF_ACCEPTED,
+            plan,
+            job,
+            handoff_id=handoff.id,
+            status=handoff.status,
+            to=handoff.to_role,
+            findings=len(handoff.findings),
+        )
+
+        next_role = ctxp.route(project, worktree, handoff)
+        self._emit(ev.ROUTE_DECIDED, plan, job, handoff_id=handoff.id, next_role=next_role)
+        if next_role == HUMAN:
+            self._emit(
+                ev.ESCALATED,
+                plan,
+                job,
+                reason=f"routed to human after {handoff.status}",
+                handoff_id=handoff.id,
+            )
+            return StageResult(run_id=plan.run_id, handoff_id=handoff.id, next_role=HUMAN, status="escalated")
+        enqueued = self._enqueue_next(job, plan, project, worktree, handoff, next_role)
+        return StageResult(
+            run_id=plan.run_id,
+            handoff_id=handoff.id,
+            next_role=next_role,
+            status="verify_failed" if status == "verify_failed" else "routed",
+            enqueued=enqueued,
+        )
+
+    # -- steps
+    def _plan(self, job: Job, project: ProjectRef, worktree: Path) -> RunPlan:
+        assert job.role is not None
+        rc = self.cfg.role(job.role)
+        values: dict[str, Any] = {
+            "model": rc.model,
+            "effort": rc.effort,
+            "max_turns": rc.max_turns,
+            "timeout_s": rc.timeout_s,
+            "max_cost_usd": rc.max_cost_usd,
+        }
+        values.update({k: job.payload[k] for k in PLAN_OVERRIDES if k in job.payload})
+        return RunPlan(
+            run_id=new_id("R", self.s.clock.now()),
+            project=project,
+            role=job.role,
+            subject=job.subject,
+            worktree=worktree,
+            allowed_tools=tuple(rc.allowed_tools),
+            attempt=max(job.attempts, 1),
+            labels={"job_id": job.id},
+            **values,
+        )
+
+    def _prompt(self, plan: RunPlan, pack: Pack, job: Job) -> str:
+        parts = [role_prompt(plan.role)]
+        if pack.push and pack.text:
+            parts.append("# Context pack\n" + pack.text)
+        if job.payload.get("instructions"):
+            parts.append("## Instructions\n" + str(job.payload["instructions"]))
+        parts.append(instructions(plan.role, plan.subject))
+        return "\n".join(parts)
+
+    def _run_agent(self, plan: RunPlan, prompt: str, pack: Pack, job: Job) -> AgentResult:
+        transcript = self.cfg.state_dir / "transcripts" / f"{plan.run_id}.jsonl"
+        req = AgentRequest(
+            prompt=prompt,
+            cwd=plan.worktree,
+            model=plan.model,
+            effort=plan.effort,
+            max_turns=plan.max_turns,
+            timeout_s=plan.timeout_s,
+            max_cost_usd=plan.max_cost_usd,
+            allowed_tools=plan.allowed_tools,
+            env={**plan.env, **pack.env},
+            transcript_path=transcript,
+            role=plan.role,
+            subject=plan.subject,
+        )
+        self.s.store.runs.start(
+            plan, job_id=job.id, started_at=self.s.clock.now(), pack_hash=pack.hash, pack_tokens=pack.tokens
+        )
+        self._emit(ev.RUN_STARTED, plan, job, model=plan.model, pack_tokens=pack.tokens, attempt=plan.attempt)
+        on_stream: StreamCallback | None = None
+        if self.s.hooks.has_on_stream:
+
+            def on_stream(e: dict[str, Any]) -> StreamAction:
+                return self.s.hooks.run_on_stream(plan, e)
+
+        try:
+            result = self.s.runner.run(req, on_stream)
+        except Exception as e:  # runner bug or spawn failure: record it, never lose the run row
+            log.exception("runner failed for %s", plan.run_id)
+            result = AgentResult(
+                status="error",
+                final_text=f"runner error: {type(e).__name__}: {e}",
+                transcript_path=transcript,
+            )
+        self.s.store.runs.finish(plan.run_id, result, finished_at=self.s.clock.now())
+        u = result.usage
+        self._emit(
+            ev.RUN_FINISHED,
+            plan,
+            job,
+            status=result.status,
+            exit_code=result.exit_code,
+            cost_usd=u.cost_usd,
+            input_tokens=u.input_tokens,
+            output_tokens=u.output_tokens,
+            cache_read_tokens=u.cache_read_tokens,
+            cache_write_tokens=u.cache_write_tokens,
+            num_turns=u.num_turns,
+        )
+        if result.status == "killed":
+            self._emit(ev.RUN_KILLED, plan, job, reason=result.kill_reason)
+        return result
+
+    def _collect(
+        self, project: ProjectRef, worktree: Path, plan: RunPlan, result: AgentResult, before: Handoff | None
+    ) -> tuple[Handoff | None, bool, list[str]]:
+        """(handoff, already_stored, errors). Prefers a handoff the agent stored via the context provider."""
+        ctxp = self.s.context
+        after = ctxp.latest_handoff(project, worktree, plan.subject)
+        if (
+            after is not None
+            and after.from_role == plan.role
+            and after.id
+            and (before is None or after.id != before.id)
+        ):
+            return after, True, []
+        if result.status in NO_RETRY_STATUSES:
+            return None, False, [f"run ended with status {result.status}"]
+        h, errs = parse_handoff(result.final_text)
+        if h is None:
+            return None, False, errs
+        if h.subject != plan.subject:
+            errs.append(f"subject must be {plan.subject}")
+        if h.from_role != plan.role:
+            errs.append(f"from must be {plan.role}")
+        errs += ctxp.validate(project, worktree, h)
+        return (None, False, errs) if errs else (h, False, [])
+
+    def _enqueue_next(
+        self, job: Job, plan: RunPlan, project: ProjectRef, worktree: Path, h: Handoff, next_role: str
+    ) -> list[str]:
+        assert h.id is not None
+        payload = {k: job.payload[k] for k in CARRY_PAYLOAD if k in job.payload}
+        payload["handoff_id"] = h.id
+        subjects: list[tuple[str, str]] = []  # (subject, idempotency key)
+        if plan.role == "gate_plan" and h.status == "approved" and FEATURE_RE.match(h.subject):
+            ready = [
+                t for t, st in self.s.context.tasks(project, worktree, h.subject).items() if st == "todo"
+            ]
+            subjects = [(t, f"{t}:{next_role}:{h.id}") for t in ready] or [
+                (h.subject, f"{h.subject}:{next_role}:{h.id}")
+            ]
+        elif plan.role == "qa" and h.status == "done" and TASK_RE.match(h.subject):
+            feat = feature_of(h.subject)
+            assert feat is not None
+            tasks = self.s.context.tasks(project, worktree, feat)
+            pending = sorted(t for t, st in tasks.items() if st != "done")
+            self._emit(ev.TASK_DONE, plan, job, task=h.subject, pending=pending)
+            if not pending:  # join: the feature goes back to pm once every task is done
+                subjects = [(feat, f"{feat}:{next_role}:tasks-done")]
+        else:
+            subjects = [(h.subject, f"{h.subject}:{next_role}:{h.id}")]
+        out = []
+        for subject, key in subjects:
+            j = self.s.queue.enqueue(
+                Job(
+                    id=new_id("J", self.s.clock.now()),
+                    kind="stage",
+                    project=project.name,
+                    subject=subject,
+                    role=next_role,
+                    payload=dict(payload),
+                    idempotency_key=key,
+                )
+            )
+            self.emit(
+                ev.JOB_ENQUEUED,
+                project=project.name,
+                subject=subject,
+                role=next_role,
+                job_id=j.id,
+                key=key,
+                parent_job=job.id,
+            )
+            out.append(j.id)
+        return out
