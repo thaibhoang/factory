@@ -5,6 +5,7 @@ Config: `queue: {kind: sqlite, …}` selects the queue; `worker: {kind: durable}
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from factory.plugins import Plugin
@@ -14,7 +15,7 @@ from factory.queue.sqlite import QueueConfig, SqliteQueue
 if TYPE_CHECKING:
     from factory.config import FactoryConfig
     from factory.hooks import HookRegistry
-    from factory.services import Deps
+    from factory.services import Deps, Services
 
 
 def section(cfg: FactoryConfig) -> QueueConfig:
@@ -40,6 +41,23 @@ def _provide(reg: HookRegistry, cfg: FactoryConfig) -> None:
     reg.provide("worker", "durable", _worker)
 
 
-PLUGIN = Plugin(name="queue", config_model=QueueConfig, cli=app, provide=_provide)
+def _register(reg: HookRegistry, s: Services, cfg: FactoryConfig) -> None:
+    """Fan-out declarations come from the context provider's task card (`task_meta`)."""
+    if not isinstance(s.queue, SqliteQueue):
+        return
+    qc = section(cfg)
+    root = qc.worktrees_dir or cfg.state_dir / "wt"
+
+    def task_meta(project: str, task: str) -> Mapping[str, Any]:
+        from factory.models import feature_of
+
+        ref = cfg.project(project)
+        feat_wt = root / project / (feature_of(task) or task)  # where tech wrote the plan (ctxkit cards)
+        return s.context.task_meta(ref, feat_wt if (feat_wt / ".git").exists() else ref.repo_path, task)
+
+    s.queue.task_meta = task_meta
+
+
+PLUGIN = Plugin(name="queue", config_model=QueueConfig, cli=app, provide=_provide, register=_register)
 
 __all__ = ["PLUGIN", "QueueConfig", "SqliteQueue"]

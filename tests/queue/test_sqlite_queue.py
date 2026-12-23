@@ -271,3 +271,22 @@ def make_queue_at(db: Path) -> SqliteQueue:
     from factory.system import SystemClock
 
     return SqliteQueue(QueueRepo(Store.open(db).db), SystemClock())
+
+
+def test_enqueue_takes_fanout_declarations_from_task_card(queue: SqliteQueue) -> None:
+    cards = {"T-001-01": {"code": ["api/**"], "after": ["T-001-00"]}, "T-001-02": {}}
+    queue.task_meta = lambda project, task: cards[task]
+    a = queue.enqueue(qjob(id="A", subject="T-001-01", payload={"files": ["x"], "worktree": "/w"}))
+    assert a.payload == {"files": ["api/**"], "after": ["T-001-00"], "worktree": "/w"}  # card wins
+    b = queue.enqueue(qjob(id="B", subject="T-001-02", payload={"files": ["y"]}))
+    assert b.payload == {"files": ["y"]}  # no card data: the payload is the fallback
+    c = queue.enqueue(qjob(id="C", subject="T-001-01", role="gate_code"))
+    assert c.payload == {}  # only dev task jobs carry declarations
+
+    def broken(project: str, task: str) -> dict[str, object]:
+        raise RuntimeError("ctxkit down")
+
+    queue.task_meta = broken
+    assert queue.enqueue(qjob(id="D", subject="T-001-03", payload={"files": ["z"]})).payload == {
+        "files": ["z"]
+    }

@@ -81,7 +81,7 @@ class MergeQueue:
                 return MergeOutcome(False, reason="dirty", detail=str(e)[:1000])
             before = self.git.rev_parse(feat_wt, "HEAD")
             msg = f"Merge {task} into {feature}"
-            r = self.proc.run(  # CORE-REQUEST: Git.merge_no_ff(..., commit=False)
+            r = self.proc.run(  # merge_no_ff without the commit (the Git port always commits)
                 ["git", "merge", "--no-ff", "--no-commit", "-m", msg, branch_of(task)],
                 cwd=feat_wt,
                 timeout_s=120,
@@ -115,4 +115,4 @@ class MergeQueue:
 
     def _abort(self, wt: Path) -> None:
         if self.worktrees.in_merge(wt):
-            self.worktrees.merge_abort(wt)
+            self.git.merge_abort(wt)

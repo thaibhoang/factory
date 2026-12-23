@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from factory import events as ev
 from factory.models import AgentRequest, Job
@@ -31,7 +34,7 @@ def write(name: str, text: str) -> object:
     return effect
 
 
-def script(r: FakeRunner) -> None:
+def script(r: FakeRunner, seen: dict[str, Any]) -> None:
     r.add(
         "ba", FakeTurn(ho(F, "ba", "gate_spec", "needs_review"), effect=write("SPEC.md", "spec\n")), subject=F
     )  # type: ignore[arg-type]
@@ -43,6 +46,12 @@ def script(r: FakeRunner) -> None:
 
         def dev(req: AgentRequest, f: str = f) -> None:
             assert (req.cwd / "SPEC.md").read_text() == "spec\n"  # the task forked from the committed spec
+            if "first_dev" not in seen:  # both dev jobs are queued now: which one does the queue hold?
+                q = seen["queue"]
+                seen["first_dev"] = req.subject
+                seen["held"] = {
+                    j.subject for j in q.jobs(state="queued") if j.role == "dev" and q.hold_reason(j)
+                }
             (req.cwd / f).write_text("package x\n")
 
         r.add(
@@ -55,7 +64,16 @@ def script(r: FakeRunner) -> None:
     r.add("pm", ho(F, "pm", "human", "needs_human", next="merge the feature PR"), subject=F)
 
 
-def test_feature_flows_with_durable_queue_worktrees_and_merges(tmp_path: Path) -> None:
+CARDS: dict[str, dict[str, dict[str, Any]]] = {
+    "undeclared": {},
+    "disjoint": {T1: {"code": ["one.go"]}, T2: {"code": ["two.go"]}},
+    "overlap": {T1: {"code": ["*.go"]}, T2: {"code": ["two.go"]}},
+    "after": {T1: {"code": ["one.go"], "after": [T2]}, T2: {"code": ["two.go"]}},
+}
+
+
+@pytest.mark.parametrize("cards", list(CARDS))
+def test_feature_flows_with_durable_queue_worktrees_and_merges(tmp_path: Path, cards: str) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
@@ -74,7 +92,10 @@ def test_feature_flows_with_durable_queue_worktrees_and_merges(tmp_path: Path) -
     s = make_services(tmp_path, cfg, proc=proc, git=GitCli(proc))
     runner, q, w = s.runner, s.queue, s.worker
     assert isinstance(runner, FakeRunner) and isinstance(q, SqliteQueue) and isinstance(w, DurableWorker)
-    script(runner)
+    seen: dict[str, Any] = {"queue": q}
+    script(runner, seen)
+    meta = CARDS[cards]
+    object.__setattr__(s.context, "task_meta", lambda project, wt, task: meta.get(task, {}))  # the task cards
     orch = Orchestrator(cfg, s)
     q.enqueue(Job(id="J0", project="demo", subject=F, role="ba"))
     for _ in range(40):
@@ -82,11 +103,16 @@ def test_feature_flows_with_durable_queue_worktrees_and_merges(tmp_path: Path) -
             break
     assert runner.pending() == 0
     calls = [(c.role, c.subject) for c in runner.calls]
-    # undeclared tasks run alone: T2's dev waits until T1 is merged; the pm join waits for both merges
-    assert calls.index(("dev", T2)) > calls.index(("qa", T1))
-    assert calls[-1] == ("pm", F) and len(calls) == 12
+    i = calls.index
+    if cards == "disjoint":  # one batch: neither dev waits
+        assert seen["held"] == set()
+    elif cards == "after":  # T1 waits for T2's merge
+        assert seen["first_dev"] == T2 and seen["held"] == {T1} and i(("dev", T1)) > i(("qa", T2))
+    else:  # undeclared tasks run alone, overlapping ones in separate batches: T2 waits for T1's merge
+        assert seen["first_dev"] == T1 and seen["held"] == {T2} and i(("dev", T2)) > i(("qa", T1))
+    assert calls[-1] == ("pm", F) and len(calls) == 12  # the pm join comes after both merges
     merged = [e.subject for e in s.store.events.list(kind=TASK_MERGED)]
-    assert merged == [T1, T2]
+    assert sorted(merged) == [T1, T2]
     assert [e.subject for e in s.store.events.list(kind=ev.ESCALATED)] == [F]
     feat = tmp_path / "state" / "wt" / "demo" / F
     assert {"SPEC.md", "one.go", "two.go"} <= {p.name for p in feat.iterdir()}

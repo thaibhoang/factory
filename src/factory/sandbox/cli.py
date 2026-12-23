@@ -49,10 +49,10 @@ def doctor_checks(cfg: SandboxConfig, proc: Proc) -> list[tuple[str, bool, str]]
 
 
 def _section() -> SandboxConfig:
-    from factory.cli import _cfg  # lazy: factory.cli imports the plugin loader
+    from factory.config import load_for_cli
     from factory.sandbox import section
 
-    return section(_cfg())
+    return section(load_for_cli())
 
 
 @app.command("build-images")

@@ -13,13 +13,13 @@ app = typer.Typer(help="Durable job queue: pause switch, status, cancel.", no_ar
 
 
 def _queue() -> SqliteQueue:
-    from factory.cli import _cfg  # lazy: factory.cli imports the plugin loader
+    from factory.config import load_for_cli
     from factory.queue import section
     from factory.store import Store
     from factory.store.queue import QueueRepo
     from factory.system import SystemClock
 
-    cfg = _cfg()
+    cfg = load_for_cli()
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     return SqliteQueue(QueueRepo(Store.open(cfg.db_path).db), SystemClock(), section(cfg))
 

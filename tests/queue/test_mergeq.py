@@ -228,3 +228,21 @@ def test_uncommittable_tree_fails_closed(repo: ProjectRef, mgr: WorktreeManager)
     out = mq(mgr).merge_task(repo, "T-001-01")
     assert not out.ok and out.reason == "dirty"
     assert git(feat, "rev-parse", "HEAD") == before and (task / "nocommit").exists()
+
+
+def test_merge_argv_and_abort_through_ports(tmp_path: Path) -> None:
+    from tests.fakes import FakeGit, FakeProc
+
+    project = ProjectRef(name="demo", repo_path=tmp_path / "repo")
+    fgit, fproc = FakeGit(), FakeProc()
+    m = MergeQueue(fgit, fproc, LocalSandbox(fproc), WorktreeManager(fgit, fproc, tmp_path / "wt"))
+    assert m.merge_task(project, "T-001-01").ok
+    feat = tmp_path / "wt" / "demo" / "FEAT-001"
+    merge = [c for c in fproc.calls if c["argv"][:2] == ["git", "merge"]]
+    argv = ["git", "merge", "--no-ff", "--no-commit", "-m", "Merge T-001-01 into FEAT-001", "ctx/T-001-01"]
+    assert merge == [{"argv": argv, "cwd": feat, "env": None, "timeout_s": 120, "stdin": None}]
+    assert fgit.aborts == []
+    fproc.on(["git", "merge", "--no-ff"], exit_code=1, stderr="CONFLICT (content)")
+    out = m.merge_task(project, "T-001-01")
+    assert not out.ok and out.reason == "conflict" and fgit.aborts == [feat]  # Git.merge_abort, never reset
+    assert not [c for c in fproc.calls if "reset" in c["argv"] or "clean" in c["argv"]]

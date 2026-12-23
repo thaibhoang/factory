@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import random
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ log = logging.getLogger(__name__)
 
 PAUSED = "paused"
 SCAN = 200  # candidates per page while looking for an admissible job
+TaskMeta = Callable[[str, str], Mapping[str, Any]]  # (project, task) -> task card ({} unknown)
 JOB_DEAD = "job.dead"  # data: error, attempts (out of attempts: reaped lease or failed retry)
 
 
@@ -66,9 +68,11 @@ class SqliteQueue:
         self.cfg = cfg or QueueConfig()
         self.rng = rng or random.Random()
         self.events = events
+        self.task_meta: TaskMeta | None = None  # set by the plugin's register (ContextProvider.task_meta)
 
     # -- JobQueue port
     def enqueue(self, job: Job) -> Job:
+        job = self._with_decls(job)
         for _ in range(3):
             if not job.id:
                 job = job.model_copy(update={"id": new_id("J", self.clock.now())})
@@ -78,6 +82,30 @@ class SqliteQueue:
             log.warning("enqueue: job id %s is taken under another key; using a new id", job.id)
             job = job.model_copy(update={"id": ""})
         raise RuntimeError("enqueue: could not allocate a job id")
+
+    def _with_decls(self, job: Job) -> Job:
+        """Fan-out declarations of a dev task job, read once at enqueue (fan-out time): the task card's
+        `code`/`files` and `after` win, the job payload's `files`/`after` are the fallback."""
+        if (
+            self.task_meta is None
+            or job.kind != "stage"
+            or job.role != "dev"
+            or not TASK_RE.match(job.subject)
+        ):
+            return job
+        try:
+            card = self.task_meta(job.project, job.subject) or {}
+        except Exception:
+            log.exception("task_meta(%s) failed; using the payload's declarations", job.subject)
+            return job
+        payload = dict(job.payload)
+        files = card.get("code") or card.get("files")
+        if files:
+            payload.pop("code", None)
+            payload["files"] = files
+        if card.get("after"):
+            payload["after"] = card["after"]
+        return job if payload == job.payload else job.model_copy(update={"payload": payload})
 
     def lease(self, owner: str, kinds: list[str], lease_s: float) -> Job | None:
         """Atomic (one BEGIN IMMEDIATE): reap, limits, holds (fan-out, join), then one UPDATE … RETURNING."""

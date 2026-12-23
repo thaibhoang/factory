@@ -59,7 +59,7 @@ class WorktreeManager:
             exists = False
         if exists:  # branch survived a removed worktree: attach it again
             self._git(project.repo_path, "worktree", "prune")
-            self._attach(project.repo_path, path, branch)
+            self.git.worktree_attach(project.repo_path, path, branch)
         else:
             self.git.worktree_add(project.repo_path, path, branch, base)
         log.info("worktree %s on %s", path, branch)
@@ -92,21 +92,6 @@ class WorktreeManager:
     def in_merge(self, wt: Path) -> bool:
         r = self.proc.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=wt, timeout_s=60)
         return r.exit_code == 0
-
-    # TODO(core-2): Git.worktree_attach / Git.merge_abort land with core-2; drop the proc fallbacks then.
-    def _attach(self, repo: Path, path: Path, branch: str) -> None:
-        attach = getattr(self.git, "worktree_attach", None)
-        if attach is not None:
-            attach(repo, path, branch)
-        else:
-            self._git(repo, "worktree", "add", str(path), branch)
-
-    def merge_abort(self, wt: Path) -> None:
-        abort = getattr(self.git, "merge_abort", None)
-        if abort is not None:
-            abort(wt)
-        else:
-            self._git(wt, "merge", "--abort")
 
     def _git(self, cwd: Path, *args: str) -> str:
         r = self.proc.run(["git", *args], cwd=cwd, timeout_s=120)
