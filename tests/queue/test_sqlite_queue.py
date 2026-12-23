@@ -53,6 +53,37 @@ def test_fail_backoff_with_jitter_then_dead(queue: SqliteQueue, clock: FakeClock
 def test_backoff_is_exponential_and_capped(tmp_path: Path) -> None:
     q = make_queue(tmp_path, jitter=0, backoff_base_s=5, backoff_max_s=30)
     assert [q.backoff_s(n) for n in (1, 2, 3, 4, 5)] == [5, 10, 20, 30, 30]
+    qj = make_queue(tmp_path / "j", jitter=1, backoff_base_s=5, backoff_max_s=30)
+    assert all(qj.backoff_s(n) <= 30 for n in range(1, 10) for _ in range(20))  # jitter never passes the cap
+
+
+def test_heartbeat_must_be_inside_lease() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from factory.queue.sqlite import QueueConfig
+
+    with pytest.raises(ValidationError):
+        QueueConfig(lease_s=30, heartbeat_s=30)
+
+
+def test_dead_jobs_emit_events(tmp_path: Path, clock: FakeClock) -> None:
+    from factory.store import Store
+    from factory.store.queue import QueueRepo
+    from tests.fakes import RecordingSink
+
+    sink = RecordingSink()
+    q = SqliteQueue(QueueRepo(Store.open(tmp_path / "e.db").db), clock, events=sink)
+    q.enqueue(qjob(id="A", max_attempts=1))
+    q.enqueue(qjob(id="B", subject="FEAT-002", max_attempts=1))
+    q.lease("w", ["stage"], 5)
+    q.lease("w", ["stage"], 5)
+    q.fail("A", "boom", retry=True)
+    clock.advance(6)
+    q.reap()
+    dead = [(e.kind, e.job_id, e.data["attempts"]) for e in sink.events]
+    assert dead == [("job.dead", "A", 1), ("job.dead", "B", 1)]
+    assert "lease expired" in sink.events[1].data["error"]
 
 
 def test_fail_without_retry_is_failed(queue: SqliteQueue) -> None:
@@ -191,36 +222,47 @@ def test_random_sequences_keep_invariants(tmp_path: Path) -> None:
 
 
 def test_two_processes_never_double_lease(tmp_path: Path) -> None:
+    """Both processes lease at the same time (start barrier, a short pause per lease) from one DB."""
     db = tmp_path / "state" / "factory.db"
     s = make_services(tmp_path)  # creates the DB with all migrations
     s.store.close()
     q = make_queue_at(db)
-    for i in range(60):
+    n = 80
+    for i in range(n):
         q.enqueue(qjob(id=f"J{i:03d}", subject=f"FEAT-{i:03d}"))
+    go = tmp_path / "go"
     script = textwrap.dedent(
         f"""
-        import random, sys
+        import pathlib, sys, time
         from factory.queue.sqlite import QueueConfig, SqliteQueue
         from factory.store import Store
         from factory.store.queue import QueueRepo
         from factory.system import SystemClock
-        q = SqliteQueue(QueueRepo(Store.open(__import__("pathlib").Path({str(db)!r})).db), SystemClock(),
+        q = SqliteQueue(QueueRepo(Store.open(pathlib.Path({str(db)!r})).db), SystemClock(),
                         QueueConfig(max_concurrent=None))
+        print("ready", flush=True)
+        while not pathlib.Path({str(go)!r}).exists():
+            time.sleep(0.005)
         got = []
         while (j := q.lease(sys.argv[1], ["stage"], 600)) is not None:
             got.append(j.id)
-        print(" ".join(got))
+            time.sleep(0.002)  # "start the job": lets the other process interleave
+        print(" ".join(got), flush=True)
         """
     )
     procs = [
         subprocess.Popen([sys.executable, "-c", script, f"p{i}"], stdout=subprocess.PIPE, text=True)
         for i in range(2)
     ]
+    for p in procs:
+        assert p.stdout is not None and p.stdout.readline().strip() == "ready"
+    go.touch()
     outs = [p.communicate(timeout=60)[0].split() for p in procs]
     assert all(p.returncode == 0 for p in procs)
+    assert outs[0] and outs[1], f"no concurrency: split {len(outs[0])}/{len(outs[1])}"
     assert not set(outs[0]) & set(outs[1])
-    assert sorted(outs[0] + outs[1]) == [f"J{i:03d}" for i in range(60)]
-    assert all(j.attempts == 1 for j in q.jobs())
+    assert sorted(outs[0] + outs[1]) == [f"J{i:03d}" for i in range(n)]
+    assert all(j.attempts == 1 and j.state == "leased" for j in q.jobs())
 
 
 def make_queue_at(db: Path) -> SqliteQueue:

@@ -25,7 +25,7 @@ def section(cfg: FactoryConfig) -> QueueConfig:
 def _queue(cfg: FactoryConfig, d: Deps) -> Any:
     from factory.store.queue import QueueRepo
 
-    return SqliteQueue(QueueRepo(d.store.db), d.clock, section(cfg))
+    return SqliteQueue(QueueRepo(d.store.db), d.clock, section(cfg), events=d.events)
 
 
 def _worker(cfg: FactoryConfig, d: Deps) -> Any:

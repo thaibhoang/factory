@@ -26,3 +26,6 @@ def test_pause_resume_status(tmp_path: Path) -> None:
     assert json.loads(factory(cfg, "queue", "status").stdout)["paused"] is False
     assert factory(cfg, "queue", "cancel", "J-nope").returncode == 1
     assert factory(cfg, "sandbox", "build-images", "--stack", "cobol").returncode == 2
+    out = factory(cfg, "queue", "mark-merged", "demo", "T-001-02")
+    assert out.returncode == 0 and "FEAT-001" in out.stdout
+    assert factory(cfg, "queue", "mark-merged", "demo", "FEAT-001").returncode == 2

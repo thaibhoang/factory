@@ -4,7 +4,7 @@ ARG GO_IMAGE=golang:1.23-alpine
 FROM ${GO_IMAGE}
 ARG GOLANGCI_LINT_VERSION=v1.61.0
 RUN apk add --no-cache git make \
- && wget -qO- https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh \
+ && wget -qO- "https://raw.githubusercontent.com/golangci/golangci-lint/${GOLANGCI_LINT_VERSION}/install.sh" \
     | sh -s -- -b /usr/local/bin "${GOLANGCI_LINT_VERSION}" \
  && mkdir -p /cache/gomod /cache/gocache /work && chmod 1777 /cache/gomod /cache/gocache
 ENV GOMODCACHE=/cache/gomod GOCACHE=/cache/gocache GOLANGCI_LINT_CACHE=/tmp/golangci \

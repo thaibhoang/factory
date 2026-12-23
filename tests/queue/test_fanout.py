@@ -32,6 +32,10 @@ from tests.queue.conftest import make_queue, qjob
         ("docs/*.md", "docs/readme.md", True),
         ("docs/*.md", "src/readme.md", False),
         ("", "src/a.go", True),
+        ("src//a.go", "src/a.go", True),  # normalised spellings
+        ("src/x/../a.go", "src/a.go", True),
+        ("src/{a,b}/**", "src/a/x.go", True),  # brace globs are globs
+        ("src/{a,b}/**", "web/a/x.go", False),
     ],
 )
 def test_overlap_table(a: str, b: str, overlap: bool) -> None:
@@ -110,3 +114,16 @@ def test_fanout_off_without_worktrees(tmp_path: Path) -> None:
     for tid in ("T-001-01", "T-001-02"):
         q.enqueue(qjob(id=f"J{tid}", subject=tid, payload={"files": ["same"]}))
     assert q.lease("w", ["stage"], 60) and q.lease("w", ["stage"], 60)
+
+
+def test_status_lists_held_jobs(tmp_path: Path) -> None:
+    q = make_queue(tmp_path, max_concurrent=None)
+    for tid in ("T-001-01", "T-001-02"):
+        q.enqueue(qjob(id=f"J{tid}", subject=tid, payload={"files": ["same.go"]}))
+    q.enqueue(qjob(id="JPM", subject="FEAT-001", role="pm"))
+    assert q.lease("w", ["stage"], 60).subject == "T-001-01"  # type: ignore[union-attr]
+    held = {h["id"]: h["reason"] for h in q.status()["held"]}  # type: ignore[union-attr]
+    assert held == {
+        "JT-001-02": "fan-out waits for merge of T-001-01",
+        "JPM": "join waits for merge of T-001-01, T-001-02",
+    }

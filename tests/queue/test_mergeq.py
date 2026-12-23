@@ -8,11 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from factory import events as ev
 from factory.config import FactoryConfig
 from factory.models import ProjectRef, StageResult
 from factory.queue.mergeq import MergeQueue
 from factory.queue.sqlite import SqliteQueue
-from factory.queue.worker import MERGE_DONE, MERGE_FAILED, DurableWorker
+from factory.queue.worker import MERGE_FAILED, TASK_MERGED, DurableWorker
 from factory.queue.worktrees import WorktreeManager
 from factory.system import GitCli, LocalSandbox, SubprocessProc
 from tests.fakes import make_config, make_services
@@ -161,10 +162,10 @@ def test_worker_places_task_in_worktree_and_merges_on_qa_done(tmp_path: Path, re
 
     orch.fn = qa_done
     assert w.work(orch, once=True) == 1
-    assert MERGE_DONE in orch.kinds() and not wt.exists()
+    assert TASK_MERGED in orch.kinds() and not wt.exists()
     assert q.repo.merged_tasks("demo", "FEAT-001") == {"T-001-01"}
     assert (tmp_path / "state" / "wt" / "demo" / "FEAT-001" / "c.txt").exists()
-    assert q.get("JOIN").state == "queued"  # type: ignore[union-attr]
+    assert q.get("JOIN").state == "queued" and q.hold_reason(q.get("JOIN")) is None  # type: ignore[arg-type,union-attr]
 
 
 def test_worker_merge_failure_cancels_join(tmp_path: Path, repo: ProjectRef) -> None:
@@ -182,5 +183,48 @@ def test_worker_merge_failure_cancels_join(tmp_path: Path, repo: ProjectRef) -> 
     assert w.work(orch, once=True) == 1
     failed = [d for k, d in orch.events if k == MERGE_FAILED]
     assert failed and failed[0]["reason"] == "conflict" and failed[0]["route"] == "human"
-    assert failed[0]["cancelled"] == ["JOIN"] and q.get("JOIN").state == "cancelled"  # type: ignore[union-attr]
+    esc = [d for k, d in orch.events if k == ev.ESCALATED]
+    assert esc and esc[0]["cause"] == "merge" and esc[0]["subject"] == "T-001-01"
+    join = q.get("JOIN")
+    assert join and join.state == "queued" and "T-001-01" in (q.hold_reason(join) or "")
+    assert q.lease("w", ["stage"], 60) is None  # the join is held until the task is merged
+    q.repo.record_merge("demo", "FEAT-001", "T-001-01", "manual", orch.s.clock.now())  # `queue mark-merged`
+    assert q.lease("w", ["stage"], 60) is not None
     assert q.get("JQ").state == "done" and task.exists()  # type: ignore[union-attr]
+    assert (feat / "a.txt").read_text() == "feature\n"
+
+
+def test_feature_stage_output_is_committed_and_tasks_fork_from_it(tmp_path: Path, repo: ProjectRef) -> None:
+    _, orch, q = _worker_env(tmp_path, repo)
+    feat_wt = tmp_path / "state" / "wt" / "demo" / "FEAT-001"
+
+    def tech(job: object) -> StageResult:
+        (feat_wt / "PLAN.md").write_text("plan\n")  # the agent writes the plan, does not commit
+        return StageResult(run_id="R", handoff_id="H", next_role="gate_plan", status="routed")
+
+    orch.fn = tech
+    q.enqueue(qjob(id="JT", subject="FEAT-001", role="tech", payload={"base": "stale"}))
+    w = orch.s.worker
+    assert isinstance(w, DurableWorker) and w.work(orch, once=True) == 1
+    assert "base" not in orch.ran[0].payload  # a base carried from elsewhere is dropped for a feature
+    assert git(feat_wt, "status", "--porcelain") == "" and "tech output" in git(
+        feat_wt, "log", "-1", "--format=%s"
+    )
+    mgr = WorktreeManager(orch.s.git, orch.s.proc, tmp_path / "state" / "wt")
+    with mgr.lock(repo, "FEAT-001"):
+        task = mgr.ensure(repo, "T-001-01")
+    assert (task / "PLAN.md").read_text() == "plan\n"
+
+
+def test_uncommittable_tree_fails_closed(repo: ProjectRef, mgr: WorktreeManager) -> None:
+    hook = repo.repo_path / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\ntest ! -e nocommit\n")
+    hook.chmod(0o755)
+    with mgr.lock(repo, "FEAT-001"):
+        task = mgr.ensure(repo, "T-001-01")
+    (task / "nocommit").write_text("x\n")
+    feat = mgr.path(repo, "FEAT-001")
+    before = git(feat, "rev-parse", "HEAD")
+    out = mq(mgr).merge_task(repo, "T-001-01")
+    assert not out.ok and out.reason == "dirty"
+    assert git(feat, "rev-parse", "HEAD") == before and (task / "nocommit").exists()

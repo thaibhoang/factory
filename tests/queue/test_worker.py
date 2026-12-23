@@ -165,3 +165,19 @@ def test_killed_worker_job_is_released_after_lease_and_completes_once(tmp_path: 
     assert j and j.state == "done" and j.attempts == 2 and [r.id for r in orch.ran] == ["J1"]
     assert s.worker.work(orch, once=True) == 0
     s.store.close()
+
+
+def test_lost_lease_is_not_completed_or_merged(qservices: tuple[FactoryConfig, Services]) -> None:
+    cfg, s = qservices
+    q = _q(s)
+    q.enqueue(qjob(id="J1"))
+
+    def stolen(job: Job) -> StageResult:
+        q.cancel(job.id)  # e.g. reaped and re-leased elsewhere: our heartbeat is refused from now on
+        time.sleep(0.2)  # heartbeat_s = 0.05
+        return ok_result(job)
+
+    orch = StubOrch(s, cfg, stolen)
+    s.worker.work(orch, once=True)
+    assert "job.lease_lost" in orch.kinds() and ev.JOB_DONE not in orch.kinds()
+    assert q.get("J1").state == "cancelled"  # type: ignore[union-attr]

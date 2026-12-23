@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import posixpath
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 log = logging.getLogger(__name__)
 
-_GLOB_CHARS = "*?["
+_GLOB_CHARS = "*?[{"
 
 
 class FanoutError(ValueError):
@@ -41,8 +42,11 @@ def decl_from_payload(task: str, payload: Mapping[str, Any]) -> TaskDecl:
 
 
 def _norm(p: str) -> str:
-    p = p.strip().removeprefix("./")
-    return p.rstrip("/")
+    p = p.strip()
+    if not p:
+        return ""
+    p = posixpath.normpath(p).lstrip("/")  # src//a, src/x/../a, ./src/ → src/a, src
+    return "" if p == "." else p
 
 
 def _literal_prefix(p: str) -> str:
@@ -102,11 +106,15 @@ def plan_batches(tasks: Iterable[TaskDecl]) -> list[list[str]]:
     return batches
 
 
-def admissible(task: str, tasks: Iterable[TaskDecl], merged: set[str]) -> bool:
-    """May `task` run now? Yes iff every task in an earlier batch is merged."""
+def waiting_for(task: str, tasks: Iterable[TaskDecl], merged: set[str]) -> list[str]:
+    """Tasks of earlier batches not merged yet; `task` may run now iff this is empty."""
     earlier: list[str] = []
     for batch in plan_batches(tasks):
         if task in batch:
-            return all(t in merged for t in earlier)
+            return [t for t in earlier if t not in merged]
         earlier += batch
-    return True  # not part of the plan: nothing to wait for
+    return []  # not part of the plan: nothing to wait for
+
+
+def admissible(task: str, tasks: Iterable[TaskDecl], merged: set[str]) -> bool:
+    return not waiting_for(task, tasks, merged)

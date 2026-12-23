@@ -1,6 +1,7 @@
 """`DurableWorker` (worker provider `durable`): N threads leasing from the durable queue, heartbeats while a
-stage runs, per-task worktrees, merge of finished tasks before the join, graceful SIGTERM/SIGINT (no new
-leases; running jobs finish). Several `factory worker` processes may share one DB."""
+job runs, per-feature/per-task worktrees, merge of finished tasks (the queue holds the pm join until every
+task is merged), graceful SIGTERM/SIGINT (no new leases; running jobs finish). Several `factory worker`
+processes may share one DB."""
 
 from __future__ import annotations
 
@@ -8,22 +9,26 @@ import logging
 import signal
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
 from typing import Any
 
 from factory import events as ev
 from factory.models import FEATURE_RE, TASK_RE, Job, ProjectRef, StageResult, feature_of
-from factory.queue.mergeq import MergeQueue, plugin_verifier
+from factory.queue.mergeq import MergeOutcome, MergeQueue, plugin_verifier
 from factory.queue.sqlite import QueueConfig, SqliteQueue
-from factory.queue.worktrees import WorktreeManager
+from factory.queue.worktrees import WorktreeManager, commit_message
 from factory.worker import owner_name
 
 log = logging.getLogger(__name__)
 
-MERGE_DONE = "merge.done"
-MERGE_FAILED = "merge.failed"  # data: task, feature, reason, detail, route="human", cancelled
+TASK_MERGED = "task.merged"  # data: task, feature, sha — the join / next fan-out batch may run
+MERGE_FAILED = (
+    "merge.failed"  # data: task, feature, reason, detail, route="human" (+ `escalated`, cause merge)
+)
+JOB_LEASE_LOST = "job.lease_lost"  # the heartbeat lost the lease: results are not completed or merged
+WORKTREE_COMMIT_FAILED = "worktree.commit_failed"  # a feature stage's output could not be committed
 
 
 class DurableWorker:
@@ -109,38 +114,65 @@ class DurableWorker:
         emit = orch.emit
         base = {"project": job.project, "subject": job.subject, "role": job.role, "job_id": job.id}
         emit(ev.JOB_LEASED, **base, attempt=job.attempts, owner=owner)
-        done = threading.Event()
-        beat = threading.Thread(target=self._heartbeat, args=(q, job.id, owner, done), daemon=True)
+        done, lost = threading.Event(), threading.Event()
+        beat = threading.Thread(target=self._heartbeat, args=(q, job.id, owner, done, lost), daemon=True)
         beat.start()
         try:
-            project = orch.cfg.project(job.project)
-            mgr = self._worktrees(orch)
-            job = self._place(mgr, project, job)
-            feature_lock = (
-                mgr.lock(project, job.subject) if mgr and FEATURE_RE.match(job.subject) else nullcontext()
-            )
-            with feature_lock:
-                res: StageResult = orch.run_stage(job)
-            if mgr is not None:
-                self._after(orch, mgr, project, job, res)
-        except Exception as e:
-            log.exception("stage job %s crashed", job.id)
-            err = f"{type(e).__name__}: {e}"
-            q.fail(job.id, err, retry=True, owner=owner)
-            emit(ev.JOB_FAILED, **base, error=err[:500])
-            return None
+            try:
+                project = orch.cfg.project(job.project)
+                mgr = self._worktrees(orch)
+                job = self._place(mgr, project, job)
+                res = self._run_stage(orch, mgr, project, job)
+            except Exception as e:
+                log.exception("stage job %s crashed", job.id)
+                err = f"{type(e).__name__}: {e}"
+                q.fail(job.id, err, retry=True, owner=owner)
+                emit(ev.JOB_FAILED, **base, error=err[:500])
+                return None
+            if mgr is not None and not lost.is_set():
+                self._after(orch, mgr, project, job, res)  # never raises: failures go to a human
         finally:
             done.set()
             beat.join()
-        q.complete(job.id, owner=owner)
+        if lost.is_set() or not q.complete(job.id, owner=owner):
+            emit(JOB_LEASE_LOST, **base, status=res.status)
+            return res
         emit(ev.JOB_DONE, **base, status=res.status, next_role=res.next_role)
         return res
 
-    def _heartbeat(self, q: SqliteQueue, job_id: str, owner: str, done: threading.Event) -> None:
+    def _run_stage(
+        self, orch: Any, mgr: WorktreeManager | None, project: ProjectRef, job: Job
+    ) -> StageResult:
+        if mgr is None or not FEATURE_RE.match(job.subject):
+            res: StageResult = orch.run_stage(job)
+            return res
+        with mgr.lock(project, job.subject):  # feature stages, task forks and merges never overlap
+            res = orch.run_stage(job)
+            try:  # the stage's output (spec, plan) becomes part of the feature branch tasks fork from
+                mgr.git.commit_all(
+                    mgr.path(project, job.subject), commit_message(job.subject, f"{job.role} output")
+                )
+            except Exception as e:  # task forks / merges commit again and fail closed if they cannot
+                log.exception("commit of %s worktree failed", job.subject)
+                err = f"{type(e).__name__}: {e}"[:500]
+                orch.emit(
+                    WORKTREE_COMMIT_FAILED,
+                    project=job.project,
+                    subject=job.subject,
+                    role=job.role,
+                    job_id=job.id,
+                    error=err,
+                )
+            return res
+
+    def _heartbeat(
+        self, q: SqliteQueue, job_id: str, owner: str, done: threading.Event, lost: threading.Event
+    ) -> None:
         while not done.wait(self.cfg.heartbeat_s):
             try:
                 if not q.heartbeat(job_id, owner, self.cfg.lease_s):
                     log.warning("job %s: lease lost by %s", job_id, owner)
+                    lost.set()
                     return
             except Exception:
                 log.exception("job %s: heartbeat failed", job_id)
@@ -152,22 +184,28 @@ class DurableWorker:
 
     @staticmethod
     def _place(mgr: WorktreeManager | None, project: ProjectRef, job: Job) -> Job:
-        """Feature/task subjects run in their own worktree (the payload's worktree is replaced)."""
+        """Feature/task subjects run in their own worktree (a payload worktree is replaced). `base` (the
+        verify diff base) is a task's own fork point; a base carried from another subject is dropped."""
         if mgr is None or not (FEATURE_RE.match(job.subject) or TASK_RE.match(job.subject)):
             return job
         feature = feature_of(job.subject)
         assert feature is not None
-        with mgr.lock(project, feature):  # serialises creation of the shared feature worktree
+        payload = dict(job.payload)
+        with mgr.lock(project, feature):  # serialises creation of the shared feature worktree / task forks
             wt = mgr.ensure(project, job.subject)
-        payload = {**job.payload, "worktree": str(wt)}
-        if "base" not in payload and TASK_RE.match(job.subject):  # diff base for verify: the fork point
-            payload["base"] = mgr.git.rev_parse(mgr.path(project, feature), "HEAD")
+            same_place = payload.get("worktree") == str(wt) and "base" in payload
+            if TASK_RE.match(job.subject) and not same_place:
+                payload["base"] = mgr.fork_point(project, job.subject)
+            elif not same_place:
+                payload.pop("base", None)
+        payload["worktree"] = str(wt)
         return job.model_copy(update={"payload": payload})
 
     def _after(
         self, orch: Any, mgr: WorktreeManager, project: ProjectRef, job: Job, res: StageResult
     ) -> None:
-        """qa `done` on a task (routed to pm) → merge the task into its feature before the join runs."""
+        """qa `done` on a task (routed to pm) → merge it into the feature. The pm join is held by the queue
+        until every task is merged, so a failure here only needs a human, not a cancel."""
         if not (
             job.role == "qa"
             and TASK_RE.match(job.subject)
@@ -176,30 +214,28 @@ class DurableWorker:
         ):
             return
         feature = feature_of(job.subject)
-        mq = MergeQueue(
-            orch.s.git,
-            orch.s.proc,
-            orch.s.sandbox,
-            mgr,
-            verifier=plugin_verifier(list(orch.cfg.plugins)),
-            fallback_verify=self.cfg.merge_verify,
-        )
-        out = mq.merge_task(project, job.subject)
-        data = {
-            "project": job.project,
-            "subject": job.subject,
-            "job_id": job.id,
-            "task": job.subject,
-            "feature": feature,
-        }
-        if out.ok:
-            assert out.sha is not None and feature is not None
-            q = orch.s.queue
-            q.repo.record_merge(job.project, feature, job.subject, out.sha, orch.s.clock.now())
-            orch.emit(MERGE_DONE, **data, sha=out.sha)
-            mgr.remove(project, job.subject)
-            return
-        cancelled = [j for j in res.enqueued if orch.s.queue.cancel(j)]  # no join on an unmerged task
-        orch.emit(
-            MERGE_FAILED, **data, reason=out.reason, detail=out.detail, route="human", cancelled=cancelled
-        )
+        assert feature is not None
+        data = {"project": job.project, "subject": job.subject, "role": job.role, "job_id": job.id}
+        try:
+            mq = MergeQueue(
+                orch.s.git,
+                orch.s.proc,
+                orch.s.sandbox,
+                mgr,
+                verifier=plugin_verifier(list(orch.cfg.plugins)),
+                fallback_verify=self.cfg.merge_verify,
+            )
+            out = mq.merge_task(project, job.subject)
+            if out.ok:
+                assert out.sha is not None
+                orch.s.queue.repo.record_merge(job.project, feature, job.subject, out.sha, orch.s.clock.now())
+                orch.emit(TASK_MERGED, **data, task=job.subject, feature=feature, sha=out.sha)
+                mgr.remove(project, job.subject)
+                return
+        except Exception as e:
+            log.exception("merge of %s failed", job.subject)
+            out = MergeOutcome(False, reason="error", detail=f"{type(e).__name__}: {e}"[:1000])
+        merge = {"task": job.subject, "feature": feature}
+        orch.emit(MERGE_FAILED, **data, **merge, reason=out.reason, detail=out.detail, route="human")
+        why = f"merge of {job.subject} into {feature} failed ({out.reason}): {out.detail[:300]}"
+        orch.emit(ev.ESCALATED, **data, cause="merge", reason=why)

@@ -23,7 +23,7 @@ def section(cfg: FactoryConfig) -> SandboxConfig:
 
 
 def _docker(cfg: FactoryConfig, d: Deps) -> Any:
-    return DockerSandbox(d.proc, section(cfg))
+    return DockerSandbox(d.proc, section(cfg), extra_deny=(str(cfg.state_dir),))  # db, transcripts
 
 
 def _provide(reg: HookRegistry, cfg: FactoryConfig) -> None:

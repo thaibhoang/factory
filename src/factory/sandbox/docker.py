@@ -25,6 +25,11 @@ log = logging.getLogger(__name__)
 
 SECRET_RE = re.compile(r"TOKEN|KEY|SECRET|PASSWORD", re.IGNORECASE)
 _VOLUME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+NOBODY = "65534:65534"
+# host paths never mounted (nor any ancestor of them: "/" or "/var" would expose /var/run/docker.sock)
+DENY_MOUNTS: tuple[str, ...] = (
+    "/run", "/var/run", "/var/lib/docker", "/proc", "/sys", "/dev", "/etc", "/boot", "/root"
+)  # fmt: skip
 STACK_MARKERS: tuple[tuple[str, str], ...] = (
     ("go.mod", "go"),
     ("Gemfile", "ruby"),
@@ -62,6 +67,7 @@ class SandboxConfig(BaseModel):
     env_allow: list[str] = Field(default_factory=lambda: list(DEFAULT_ENV_ALLOW))  # name globs
     pass_env: list[str] = Field(default_factory=list)  # host env names forwarded (still allowlisted)
     caches: dict[str, dict[str, str]] = Field(default_factory=lambda: dict(DEFAULT_CACHES))
+    deny_mounts: list[str] = Field(default_factory=list)  # extra host paths never mounted
     dockerfiles_dir: Path | None = None  # default: <repo>/docker
     build_args: list[str] = Field(default_factory=list)  # extra `docker build` args (e.g. --network host)
 
@@ -89,18 +95,34 @@ def detect_stack(cwd: Path) -> str | None:
 
 
 def owner_of(path: Path) -> str:
+    """uid:gid of the worktree owner; a root-owned worktree maps to nobody (the container never runs as root
+    unless `user` is set explicitly)."""
     st = path.stat()
-    return f"{st.st_uid}:{st.st_gid}"
+    return NOBODY if st.st_uid == 0 else f"{st.st_uid}:{st.st_gid}"
 
 
-def _mount(m: str) -> str:
+def _inside(p: str, root: str) -> bool:
+    return p == root or p.startswith(root.rstrip("/") + "/")
+
+
+def _mount(m: str, deny: tuple[str, ...] | list[str] = DENY_MOUNTS) -> str:
+    """Validated `-v` value: a named volume or an absolute host path that neither is, lies inside, nor
+    contains a denied path. Paths are normalised (`..`, `//`) before the check."""
     parts = m.split(":")
     if len(parts) not in (2, 3) or "," in m or (len(parts) == 3 and parts[2] not in ("ro", "rw")):
         raise SandboxError(f"bad mount {m!r} (want src:dst[:ro|rw])")
     src, dst = parts[0], parts[1]
-    if not (src.startswith("/") or _VOLUME_RE.match(src)) or not dst.startswith("/") or "docker.sock" in src:
+    if not dst.startswith("/"):
+        raise SandboxError(f"mount target must be absolute: {m!r}")
+    if _VOLUME_RE.match(src):
+        return m
+    if not src.startswith("/"):
+        raise SandboxError(f"mount source must be absolute or a volume name: {m!r}")
+    norm = os.path.normpath(src)
+    norm = "/" + norm.lstrip("/")  # normpath keeps a leading "//"
+    if "docker.sock" in norm or any(_inside(norm, d) or _inside(d, norm) for d in deny if d):
         raise SandboxError(f"mount not allowed: {m!r}")
-    return m
+    return ":".join([norm, *parts[1:]])
 
 
 class DockerSandbox:
@@ -111,11 +133,14 @@ class DockerSandbox:
         *,
         owner: Callable[[Path], str] = owner_of,
         host_env: Mapping[str, str] | None = None,
+        extra_deny: tuple[str, ...] = (),
     ) -> None:
         self.proc = proc
         self.cfg = cfg or SandboxConfig(kind="docker")
         self.owner = owner
         self.host_env = os.environ if host_env is None else host_env
+        home = self.host_env.get("HOME")
+        self.deny = (*DENY_MOUNTS, *self.cfg.deny_mounts, *extra_deny, *([home] if home else []))
 
     def image_for(self, spec: ExecSpec) -> tuple[str, str | None]:
         """(image, stack). `spec.image` may be a stack name or an image reference."""
@@ -127,12 +152,17 @@ class DockerSandbox:
         return stack, None  # an explicit image reference
 
     def argv(self, spec: ExecSpec, name: str) -> list[str]:
+        return self.command(spec, name)[0]
+
+    def command(self, spec: ExecSpec, name: str) -> tuple[list[str], dict[str, str]]:
+        """(argv, env for the docker CLI). Env values never go into argv (`ps`, ExecResult.cmd): the
+        container gets `-e NAME`, docker reads the value from its own environment."""
         if (spec.argv is None) == (spec.shell is None):
             raise SandboxError("ExecSpec needs exactly one of argv or shell")
         image, stack = self.image_for(spec)
         c = self.cfg
         user = self.owner(spec.cwd) if c.user == "auto" else c.user
-        out = [c.binary, "run", "--rm", "--init", "--name", name,
+        out = [c.binary, "run", "--rm", "--init", "--pull", "never", "--name", name,
                "--network", "none" if spec.network == "none" else "bridge",
                "--cpus", str(c.cpus), "--memory", c.memory, "--pids-limit", str(c.pids_limit),
                "--user", user, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -143,21 +173,23 @@ class DockerSandbox:
         for vol, dst in c.caches.get(stack or "", {}).items():
             out += ["-v", f"{_mount(f'{vol}:{dst}')}"]
         for m in spec.mounts:
-            out += ["-v", _mount(m)]
+            out += ["-v", _mount(m, self.deny)]
         host = {k: self.host_env[k] for k in c.pass_env if k in self.host_env}
         env, dropped = filter_env({**host, **spec.env}, c.env_allow)
         if dropped:
             log.info("sandbox env dropped: %s", ", ".join(dropped))  # names only, never values
-        for k, v in sorted({"HOME": "/tmp", **env}.items()):
-            out += ["-e", f"{k}={v}"]
+        env.pop("HOME", None)
+        out += ["-e", "HOME=/tmp"]  # a constant: HOME must not change for the docker CLI itself
+        for k in sorted(env):
+            out += ["-e", k]
         out.append(image)
         out += list(spec.argv) if spec.argv is not None else ["sh", "-c", spec.shell or ""]
-        return out
+        return out, env
 
     def exec(self, spec: ExecSpec) -> ExecResult:
         name = new_id("factory-sbx-").lower()
-        argv = self.argv(spec, name)
-        r = self.proc.run(argv, cwd=spec.cwd, timeout_s=spec.timeout_s)
+        argv, env = self.command(spec, name)
+        r = self.proc.run(argv, cwd=spec.cwd, env=env or None, timeout_s=spec.timeout_s)
         if r.timed_out:
             k = self.proc.run([self.cfg.binary, "kill", name], cwd=spec.cwd, timeout_s=30)
             log.warning("sandbox %s timed out after %ss; docker kill → %s", name, spec.timeout_s, k.exit_code)

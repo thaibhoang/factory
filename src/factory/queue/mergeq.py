@@ -1,6 +1,9 @@
-"""Merge queue: serial `--no-ff` merge of a finished task branch into its feature worktree, then verify.
+"""Merge queue: serial `--no-ff` merge of a finished task branch into its feature worktree, verified before it
+is committed.
 
-Conflict or red verify → the feature branch is reset to where it was (merge aborted), `merge.failed`.
+Under the feature lock: commit the task worktree and the feature worktree (factory commits; a tree that cannot
+be committed fails closed, reason `dirty`), `git merge --no-ff --no-commit`, verify, then commit the merge.
+Conflict, red verify or any error → `merge --abort` only (never reset/clean: no work is lost).
 Verify goes through an optional `MergeVerifier` (the verify plugin may expose one as
 `factory.verify.verify_worktree`); without it, `merge_verify` (default `make verify`) runs in the sandbox
 when the worktree has a Makefile.
@@ -16,7 +19,7 @@ from typing import Protocol
 
 from factory.models import ExecSpec, ProjectRef, feature_of
 from factory.ports import Git, Proc, Sandbox
-from factory.queue.worktrees import WorktreeManager, branch_of
+from factory.queue.worktrees import WorktreeManager, branch_of, commit_message
 from factory.system import GitError
 
 log = logging.getLogger(__name__)
@@ -34,7 +37,7 @@ class MergeVerifier(Protocol):
 class MergeOutcome:
     ok: bool
     sha: str | None = None
-    reason: str = ""  # "conflict" | "verify" | "" ; detail in `detail`
+    reason: str = ""  # "" | "dirty" | "conflict" | "verify"; detail in `detail`
     detail: str = ""
 
 
@@ -65,25 +68,41 @@ class MergeQueue:
         self.fallback_verify = fallback_verify if fallback_verify is not None else ["make", "verify"]
 
     def merge_task(self, project: ProjectRef, task: str) -> MergeOutcome:
-        """Commit the task worktree, merge its branch into the feature worktree, verify."""
         feature = feature_of(task)
         if feature is None or feature == task:
             raise ValueError(f"not a task id: {task!r}")
-        task_wt = self.worktrees.ensure(project, task)
-        self.git.commit_all(task_wt, f"{task}: work (factory)")
         with self.worktrees.lock(project, feature):
-            feat_wt = self.worktrees.ensure(project, feature)
-            before = self.git.rev_parse(feat_wt, "HEAD")
             try:
-                sha = self.git.merge_no_ff(feat_wt, branch_of(task), f"Merge {task} into {feature}")
+                task_wt = self.worktrees.ensure(project, task)
+                feat_wt = self.worktrees.ensure(project, feature)
+                self.git.commit_all(task_wt, commit_message(task, "work"))
+                self.git.commit_all(feat_wt, commit_message(feature, "before merging " + task))
             except GitError as e:
-                self._reset(feat_wt, before)
-                return MergeOutcome(False, reason="conflict", detail=str(e)[:1000])
-            passed, summary = self._verify(project, feat_wt, before)
-            if not passed:
-                self._reset(feat_wt, before)
-                return MergeOutcome(False, reason="verify", detail=summary[:1000])
-            return MergeOutcome(True, sha=sha, detail=summary[:1000])
+                return MergeOutcome(False, reason="dirty", detail=str(e)[:1000])
+            before = self.git.rev_parse(feat_wt, "HEAD")
+            msg = f"Merge {task} into {feature}"
+            r = self.proc.run(  # CORE-REQUEST: Git.merge_no_ff(..., commit=False)
+                ["git", "merge", "--no-ff", "--no-commit", "-m", msg, branch_of(task)],
+                cwd=feat_wt,
+                timeout_s=120,
+            )
+            if r.exit_code != 0:
+                self._abort(feat_wt)
+                return MergeOutcome(False, reason="conflict", detail=(r.stdout + r.stderr).strip()[-1000:])
+            if not self.worktrees.in_merge(feat_wt):  # nothing new on the task branch
+                return MergeOutcome(True, sha=before, detail="already merged")
+            try:
+                passed, summary = self._verify(project, feat_wt, before)
+                if not passed:
+                    self._abort(feat_wt)
+                    return MergeOutcome(False, reason="verify", detail=summary[-1000:])
+                c = self.proc.run(["git", "commit", "-q", "--no-edit"], cwd=feat_wt, timeout_s=120)
+                if c.exit_code != 0:
+                    raise GitError(f"git commit (merge {task}): {c.stderr.strip()[:500]}")
+            except BaseException:
+                self._abort(feat_wt)
+                raise
+            return MergeOutcome(True, sha=self.git.rev_parse(feat_wt, "HEAD"), detail=summary[-1000:])
 
     def _verify(self, project: ProjectRef, wt: Path, base: str) -> tuple[bool, str]:
         if self.verifier is not None:
@@ -94,9 +113,6 @@ class MergeQueue:
         tail = (r.stdout + r.stderr).strip().splitlines()[-30:]
         return r.exit_code == 0 and not r.timed_out, "\n".join(tail)
 
-    def _reset(self, wt: Path, sha: str) -> None:
-        """Abort an unfinished merge and drop a finished one: the feature branch is back at `sha`."""
-        self.proc.run(["git", "merge", "--abort"], cwd=wt, timeout_s=60)
-        r = self.proc.run(["git", "reset", "--hard", sha], cwd=wt, timeout_s=60)
-        if r.exit_code != 0:
-            raise GitError(f"git reset --hard {sha} in {wt}: {r.stderr.strip()[:500]}")
+    def _abort(self, wt: Path) -> None:
+        if self.worktrees.in_merge(wt):
+            self.worktrees.merge_abort(wt)

@@ -73,9 +73,15 @@ def test_env_allowlist_strips_secrets_and_host_env(tmp_path: Path) -> None:
         ),
         "n",
     )
-    env = pairs(argv, "-e")
-    assert env == ["BASE=abc", "GOFLAGS=-race", "HOME=/tmp", "LANG=C.UTF-8"]
-    assert not any(v in " ".join(argv) for v in ("t0k", "=k", "=p", "=s", "/usr/bin"))
+    assert pairs(argv, "-e") == [
+        "HOME=/tmp",
+        "BASE",
+        "GOFLAGS",
+        "LANG",
+    ]  # names only: values stay out of argv
+    _, env = s.command(spec(tmp_path, image="go", env={"BASE": "abc", "API_KEY": "k"}), "n")
+    assert env == {"BASE": "abc", "LANG": "C.UTF-8"}
+    assert not any(v in " ".join(argv) for v in ("t0k", "abc", "-race", "C.UTF-8", "/usr/bin"))
 
 
 def test_filter_env_reports_dropped_names() -> None:
@@ -117,15 +123,16 @@ def test_timeout_kills_container(tmp_path: Path) -> None:
     r = sbx(proc).exec(spec(tmp_path, image="go", timeout_s=3))
     assert r.timed_out
     run, kill = proc.calls
-    assert run["timeout_s"] == 3 and run["env"] is None
+    assert run["timeout_s"] == 3 and run["env"] is None  # nothing allowlisted to pass
     name = pairs(run["argv"], "--name")[0]
     assert kill["argv"] == ["docker", "kill", name] and name.startswith("factory-sbx-")
 
 
-def test_no_kill_when_finished(tmp_path: Path) -> None:
+def test_no_kill_when_finished_env_via_proc(tmp_path: Path) -> None:
     proc = FakeProc().on(["docker", "run"], exit_code=1, stdout="FAIL")
-    r = sbx(proc).exec(spec(tmp_path, image="go"))
+    r = sbx(proc).exec(spec(tmp_path, image="go", env={"CI": "1", "GITHUB_TOKEN": "x"}))
     assert r.exit_code == 1 and r.stdout == "FAIL" and len(proc.calls) == 1
+    assert proc.calls[0]["env"] == {"CI": "1"} and "CI" in proc.calls[0]["argv"]
 
 
 def test_plugin_provides_docker_sandbox(tmp_path: Path) -> None:
@@ -145,3 +152,30 @@ def test_cli_helpers(tmp_path: Path) -> None:
     assert all(not ok and "missing" in d for _, ok, d in checks[1:])
     down = doctor_checks(cfg, FakeProc().on(["docker", "version"], exit_code=1, stderr="no daemon"))
     assert down == [("docker daemon", False, "no daemon")]
+
+
+def test_mount_normalised_and_home_state_denied(tmp_path: Path) -> None:
+    cfg = SandboxConfig(kind="docker", deny_mounts=["/srv/secret"])
+    env = {"HOME": "/home/u"}
+    state = ("/srv/factory/state",)
+    s = DockerSandbox(FakeProc(), cfg, owner=lambda p: "1:1", host_env=env, extra_deny=state)
+    argv = s.argv(spec(tmp_path, image="go", mounts=("/data//fx/../fixtures:/fx:ro",)), "n")
+    assert "/data/fixtures:/fx:ro" in pairs(argv, "-v")
+    for bad in ("/home/u/.ssh:/k", "/home:/h", "/srv/secret/x:/x", "/srv/factory:/f", "/var:/v"):
+        with pytest.raises(SandboxError):
+            s.argv(spec(tmp_path, image="go", mounts=(bad,)), "n")
+
+
+def test_root_owned_worktree_runs_as_nobody(tmp_path: Path) -> None:
+    import os
+
+    from factory.sandbox.docker import NOBODY, owner_of
+
+    st = tmp_path.stat()
+    expected = NOBODY if st.st_uid == 0 else f"{st.st_uid}:{st.st_gid}"
+    assert owner_of(tmp_path) == expected
+    if os.geteuid() == 0:  # tmp_path is root-owned here
+        argv = DockerSandbox(FakeProc(), SandboxConfig(kind="docker")).argv(spec(tmp_path, image="go"), "n")
+        assert pairs(argv, "--user") == [NOBODY]
+    explicit = DockerSandbox(FakeProc(), SandboxConfig(kind="docker", user="0:0"))
+    assert pairs(explicit.argv(spec(tmp_path, image="go"), "n"), "--user") == ["0:0"]

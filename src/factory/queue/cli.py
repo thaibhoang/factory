@@ -57,3 +57,22 @@ def cancel(job_id: Annotated[str, typer.Argument()]) -> None:
 def reap() -> None:
     """Re-queue jobs whose lease expired (workers also do this on every lease)."""
     typer.echo(json.dumps({"reaped": _queue().reap()}))
+
+
+@app.command("mark-merged")
+def mark_merged(
+    project: Annotated[str, typer.Argument()],
+    task: Annotated[str, typer.Argument(help="Task id, e.g. T-012-03.")],
+    sha: Annotated[str, typer.Option(help="Merge commit (after a manual merge).")] = "manual",
+) -> None:
+    """Record a task as merged by hand (after `merge.failed`): releases the held pm join / next batch."""
+    from factory.models import TASK_RE, feature_of
+
+    if not TASK_RE.match(task):
+        typer.echo(f"not a task id: {task!r}", err=True)
+        raise typer.Exit(2)
+    q = _queue()
+    feature = feature_of(task)
+    assert feature is not None
+    q.repo.record_merge(project, feature, task, sha, q.clock.now())
+    typer.echo(f"{task} recorded as merged into {feature}")

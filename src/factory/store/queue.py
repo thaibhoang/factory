@@ -61,8 +61,8 @@ class QueueRepo:
         self.db = db
 
     # -- jobs
-    def insert(self, job: Job, now: datetime) -> Job:
-        """Insert unless the idempotency key (or id) exists; returns the stored job either way."""
+    def insert(self, job: Job, now: datetime) -> Job | None:
+        """Insert unless the idempotency key exists (→ the stored job). None: the id is taken (other key)."""
         with self.db.tx() as c:
             c.execute(
                 f"INSERT INTO queue_jobs({_COLS}, created_at, updated_at)"
@@ -93,7 +93,7 @@ class QueueRepo:
                 ).fetchone()
             else:
                 r = c.execute(f"SELECT {_COLS} FROM queue_jobs WHERE id=?", (job.id,)).fetchone()
-            return _job(r)
+            return _job(r) if r else None
 
     def get(self, job_id: str) -> Job | None:
         rows = self.db.query(f"SELECT {_COLS} FROM queue_jobs WHERE id=?", (job_id,))
@@ -104,35 +104,48 @@ class QueueRepo:
         rows = self.db.query(sql + " ORDER BY id LIMIT ?", (state, state, project, project, limit))
         return [_job(r) for r in rows]
 
-    def subject_jobs(self, project: str, subject_like: str, *, kind: str, role: str) -> list[Job]:
-        """Jobs of one kind/role whose subject matches a LIKE pattern (fan-out: the tasks of a feature)."""
+    def subject_jobs(self, project: str, subject_like: str, *, kind: str, role: str | None) -> list[Job]:
+        """Jobs of a kind (and role unless None) whose subject matches a LIKE pattern (a feature's tasks)."""
         rows = self.db.query(
-            f"SELECT {_COLS} FROM queue_jobs WHERE project=? AND subject LIKE ? AND kind=? AND role=?"
-            " ORDER BY id",
-            (project, subject_like, kind, role),
+            f"SELECT {_COLS} FROM queue_jobs WHERE project=? AND subject LIKE ? AND kind=?"
+            " AND (? IS NULL OR role=?) ORDER BY id",
+            (project, subject_like, kind, role, role),
         )
         return [_job(r) for r in rows]
 
-    def reap(self, now: datetime) -> list[str]:
-        """Expired leases → queued again (or dead when out of attempts). Returns the reaped job ids."""
+    def reap(self, now: datetime) -> list[Job]:
+        """Expired leases → queued again (or dead when out of attempts). Returns the reaped jobs."""
         with self.db.tx() as c:
             rows = c.execute(
                 "UPDATE queue_jobs SET"
                 " state = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,"
                 " last_error='lease expired (owner ' || COALESCE(lease_owner, '?') || ')',"
                 " lease_owner=NULL, lease_until=NULL, updated_at=?"
-                " WHERE state='leased' AND lease_until <= ? RETURNING id",
+                f" WHERE state='leased' AND lease_until <= ? RETURNING {_COLS}",
                 (ts(now), ts(now)),
             ).fetchall()
-            return [r["id"] for r in rows]
+            return [_job(r) for r in rows]
 
-    def candidates(self, kinds: list[str], now: datetime, limit: int) -> list[Job]:
-        """Ready queued jobs in lease order: priority, then not_before, then id."""
-        marks = ",".join("?" * len(kinds))
+    def candidates(
+        self,
+        kinds: list[str],
+        now: datetime,
+        *,
+        limit: int,
+        offset: int = 0,
+        skip_projects: list[str] | tuple[str, ...] = (),
+        skip_kinds: list[str] | tuple[str, ...] = (),
+    ) -> list[Job]:
+        """Ready queued jobs in lease order (priority, not_before, id), minus projects/kinds at limit."""
+        kinds = [k for k in kinds if k not in skip_kinds]
+        if not kinds:
+            return []
+        km, pm = ",".join("?" * len(kinds)), ",".join("?" * len(skip_projects))
         rows = self.db.query(
-            f"SELECT {_COLS} FROM queue_jobs WHERE state='queued' AND kind IN ({marks})"
-            " AND (not_before IS NULL OR not_before <= ?) ORDER BY priority DESC, not_before, id LIMIT ?",
-            (*kinds, ts(now), limit),
+            f"SELECT {_COLS} FROM queue_jobs WHERE state='queued' AND kind IN ({km})"
+            f" AND project NOT IN ({pm}) AND (not_before IS NULL OR not_before <= ?)"
+            " ORDER BY priority DESC, not_before, id LIMIT ? OFFSET ?",
+            (*kinds, *skip_projects, ts(now), limit, offset),
         )
         return [_job(r) for r in rows]
 

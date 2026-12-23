@@ -4,21 +4,23 @@ from __future__ import annotations
 
 import logging
 import random
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from factory.ids import new_id
-from factory.models import TASK_RE, Job, feature_of
-from factory.ports import Clock
-from factory.queue.fanout import FanoutError, admissible, decl_from_payload
-from factory.store.queue import LeaseCounts, QueueRepo
+from factory.models import FEATURE_RE, TASK_RE, Event, Job, feature_of
+from factory.ports import Clock, EventSink
+from factory.queue.fanout import FanoutError, TaskDecl, decl_from_payload, waiting_for
+from factory.store.queue import QueueRepo
 
 log = logging.getLogger(__name__)
 
 PAUSED = "paused"
-SCAN = 200  # candidates looked at per lease (limits / fan-out may skip some)
+SCAN = 200  # candidates per page while looking for an admissible job
+JOB_DEAD = "job.dead"  # data: error, attempts (out of attempts: reaped lease or failed retry)
 
 
 class QueueConfig(BaseModel):
@@ -29,7 +31,7 @@ class QueueConfig(BaseModel):
     kind: str = "memory"  # provider choice: `sqlite` selects SqliteQueue (core default: memory)
     workers: int = Field(1, ge=1)  # worker threads per `factory worker` process
     lease_s: float = Field(300, gt=0)  # renewed by heartbeats; a crashed worker's job is re-leased after it
-    heartbeat_s: float = Field(60, gt=0)
+    heartbeat_s: float = Field(60, gt=0)  # must be < lease_s
     poll_s: float = Field(2, gt=0)
     max_concurrent: int | None = Field(4, ge=1)  # leased jobs across all workers
     max_per_project: int | None = Field(None, ge=1)  # default per project
@@ -37,49 +39,97 @@ class QueueConfig(BaseModel):
     kind_limits: dict[str, int] = Field(default_factory=dict)  # per job kind
     backoff_base_s: float = Field(5, ge=0)
     backoff_max_s: float = Field(900, ge=0)
-    jitter: float = Field(0.25, ge=0, le=1)  # backoff *= 1 + jitter * U[0, 1)
-    worktrees: bool = True  # per-feature / per-task worktrees + merge queue
+    jitter: float = Field(0.25, ge=0, le=1)  # backoff *= 1 + jitter * U[0, 1), then capped
+    worktrees: bool = True  # per-feature / per-task worktrees + merge queue (+ join/fan-out holds)
     worktrees_dir: Path | None = None  # default: <state_dir>/wt
     fanout: bool = True  # gate parallel dev tasks by declared files (needs worktrees: merges unlock batches)
     merge_verify: list[str] = Field(default_factory=lambda: ["make", "verify"])  # fallback without verify
 
+    @model_validator(mode="after")
+    def _beat_inside_lease(self) -> QueueConfig:
+        if self.heartbeat_s >= self.lease_s:
+            raise ValueError(f"heartbeat_s ({self.heartbeat_s}) must be < lease_s ({self.lease_s})")
+        return self
+
 
 class SqliteQueue:
     def __init__(
-        self, repo: QueueRepo, clock: Clock, cfg: QueueConfig | None = None, rng: random.Random | None = None
+        self,
+        repo: QueueRepo,
+        clock: Clock,
+        cfg: QueueConfig | None = None,
+        rng: random.Random | None = None,
+        events: EventSink | None = None,
     ) -> None:
         self.repo = repo
         self.clock = clock
         self.cfg = cfg or QueueConfig()
         self.rng = rng or random.Random()
+        self.events = events
 
     # -- JobQueue port
     def enqueue(self, job: Job) -> Job:
-        if not job.id:
-            job = job.model_copy(update={"id": new_id("J", self.clock.now())})
-        return self.repo.insert(job, self.clock.now())
+        for _ in range(3):
+            if not job.id:
+                job = job.model_copy(update={"id": new_id("J", self.clock.now())})
+            stored = self.repo.insert(job, self.clock.now())
+            if stored is not None:
+                return stored
+            log.warning("enqueue: job id %s is taken under another key; using a new id", job.id)
+            job = job.model_copy(update={"id": ""})
+        raise RuntimeError("enqueue: could not allocate a job id")
 
     def lease(self, owner: str, kinds: list[str], lease_s: float) -> Job | None:
-        """Atomic (one BEGIN IMMEDIATE): reap, limits, fan-out gating, then one UPDATE … RETURNING."""
+        """Atomic (one BEGIN IMMEDIATE): reap, limits, holds (fan-out, join), then one UPDATE … RETURNING."""
         if self.paused():
             return None
         now = self.clock.now()
+        got: Job | None = None
+        c = self.cfg
         with self.repo.db.tx():
-            self.repo.reap(now)
+            reaped = self.repo.reap(now)
             counts = self.repo.leased_counts()
-            if self.cfg.max_concurrent is not None and counts.total >= self.cfg.max_concurrent:
-                return None
-            for job in self.repo.candidates(kinds, now, SCAN):
-                if self._admit(job, counts):
-                    return self.repo.take(job.id, owner, now + timedelta(seconds=lease_s), now)
-        return None
+            if c.max_concurrent is None or counts.total < c.max_concurrent:
+                full_p = [
+                    p
+                    for p, n in counts.project.items()
+                    if (lim := c.project_limits.get(p, c.max_per_project)) is not None and n >= lim
+                ]
+                full_k = [k for k, n in counts.kind.items() if k in c.kind_limits and n >= c.kind_limits[k]]
+                got = self._first_admissible(owner, kinds, now, lease_s, full_p, full_k)
+        self._dead_events(reaped)
+        return got
 
-    def complete(self, job_id: str, *, owner: str | None = None) -> None:
-        if not self.repo.settle(job_id, owner, "done", self.clock.now()):
+    def _first_admissible(
+        self,
+        owner: str,
+        kinds: list[str],
+        now: datetime,
+        lease_s: float,
+        full_p: list[str],
+        full_k: list[str],
+    ) -> Job | None:
+        offset = 0
+        while True:
+            page = self.repo.candidates(
+                kinds, now, limit=SCAN, offset=offset, skip_projects=full_p, skip_kinds=full_k
+            )
+            for job in page:
+                if self.hold_reason(job) is None:
+                    return self.repo.take(job.id, owner, now + timedelta(seconds=lease_s), now)
+            if len(page) < SCAN:
+                return None
+            offset += SCAN
+
+    def complete(self, job_id: str, *, owner: str | None = None) -> bool:
+        ok = self.repo.settle(job_id, owner, "done", self.clock.now())
+        if not ok:
             log.warning("complete(%s): not leased%s", job_id, f" by {owner}" if owner else "")
+        return ok
 
     def fail(self, job_id: str, error: str, *, retry: bool, owner: str | None = None) -> None:
         now = self.clock.now()
+        dead: Job | None = None
         with self.repo.db.tx():
             job = self.repo.get(job_id)
             if job is None or job.state != "leased" or (owner is not None and job.lease_owner != owner):
@@ -90,6 +140,8 @@ class SqliteQueue:
                 self.repo.settle(job_id, owner, "queued", now, error=error[:2000], not_before=at)
             else:
                 self.repo.settle(job_id, owner, "dead" if retry else "failed", now, error=error[:2000])
+                dead = job.model_copy(update={"state": "dead", "last_error": error[:500]}) if retry else None
+        self._dead_events([dead] if dead else [])
 
     # -- durable extras
     def heartbeat(self, job_id: str, owner: str, lease_s: float) -> bool:
@@ -101,11 +153,13 @@ class SqliteQueue:
         return self.repo.cancel(job_id, self.clock.now())
 
     def reap(self) -> list[str]:
-        return self.repo.reap(self.clock.now())
+        jobs = self.repo.reap(self.clock.now())
+        self._dead_events(jobs)
+        return [j.id for j in jobs]
 
     def backoff_s(self, attempts: int) -> float:
         base = self.cfg.backoff_base_s * 2 ** max(attempts - 1, 0)
-        return min(base, self.cfg.backoff_max_s) * (1 + self.cfg.jitter * self.rng.random())
+        return min(base * (1 + self.cfg.jitter * self.rng.random()), self.cfg.backoff_max_s)
 
     def pause(self) -> None:
         self.repo.set_flag(PAUSED, "1")
@@ -124,34 +178,69 @@ class SqliteQueue:
 
     def status(self) -> dict[str, object]:
         c = self.repo.leased_counts()
+        held = [
+            {"id": j.id, "subject": j.subject, "role": j.role, "reason": r}
+            for j in self.repo.jobs(state="queued")
+            if (r := self.hold_reason(j)) is not None
+        ]
         return {
             "paused": self.paused(),
             "states": self.repo.state_counts(),
             "leased_by_project": dict(c.project),
             "leased_by_kind": dict(c.kind),
+            "held": held[:50],
         }
 
-    # -- admission
-    def _admit(self, job: Job, counts: LeaseCounts) -> bool:
-        plimit = self.cfg.project_limits.get(job.project, self.cfg.max_per_project)
-        if plimit is not None and counts.project[job.project] >= plimit:
-            return False
-        klimit = self.cfg.kind_limits.get(job.kind)
-        if klimit is not None and counts.kind[job.kind] >= klimit:
-            return False
-        return not (self.cfg.fanout and self.cfg.worktrees and self._held_by_fanout(job))
-
-    def _held_by_fanout(self, job: Job) -> bool:
-        """A dev task waits until the tasks of earlier batches of its feature are merged."""
-        m = TASK_RE.match(job.subject)
-        if job.kind != "stage" or job.role != "dev" or m is None:
-            return False
+    # -- holds: jobs waiting for task merges (only with worktrees: the merge queue records merges)
+    def hold_reason(self, job: Job) -> str | None:
+        """Why a queued job may not be leased yet, or None. Join: a pm stage on a feature waits until every
+        task of the feature that has a job is merged. Fan-out: a dev task waits for earlier batches."""
+        if job.kind != "stage" or not self.cfg.worktrees:
+            return None
+        if job.role == "pm" and FEATURE_RE.match(job.subject):
+            tasks = {j.subject for j in self._task_jobs(job.project, job.subject, role=None)}
+            missing = sorted(tasks - self.repo.merged_tasks(job.project, job.subject))
+            return f"join waits for merge of {', '.join(missing)}" if missing else None
+        if job.role != "dev" or not TASK_RE.match(job.subject) or not self.cfg.fanout:
+            return None
         feature = feature_of(job.subject)
         assert feature is not None
-        siblings = self.repo.subject_jobs(job.project, f"T-{m.group(1)}-%", kind="stage", role="dev")
-        decls = {j.subject: decl_from_payload(j.subject, j.payload) for j in siblings}  # latest payload wins
+        decls = self._task_decls(job.project, feature)
         try:
-            return not admissible(job.subject, decls.values(), self.repo.merged_tasks(job.project, feature))
+            missing = waiting_for(job.subject, decls.values(), self.repo.merged_tasks(job.project, feature))
         except FanoutError as e:  # a cycle would hold every task forever: run in id order instead
             log.warning("fan-out of %s: %s", feature, e)
-            return False
+            return None
+        return f"fan-out waits for merge of {', '.join(missing)}" if missing else None
+
+    def _task_jobs(self, project: str, feature: str, *, role: str | None) -> list[Job]:
+        m = FEATURE_RE.match(feature)
+        assert m is not None
+        return self.repo.subject_jobs(project, f"T-{m.group(1)}-%", kind="stage", role=role)
+
+    def _task_decls(self, project: str, feature: str) -> dict[str, TaskDecl]:
+        """Tasks of a feature that got a dev job, with their declarations (latest payload wins)."""
+        jobs = self._task_jobs(project, feature, role="dev")
+        return {j.subject: decl_from_payload(j.subject, j.payload) for j in jobs}
+
+    def _dead_events(self, jobs: list[Job]) -> None:
+        for j in jobs:
+            if j.state == "dead":
+                self._emit(JOB_DEAD, j, error=j.last_error, attempts=j.attempts)
+
+    def _emit(self, kind: str, job: Job, **data: Any) -> None:
+        if self.events is None:
+            return
+        now = self.clock.now()
+        self.events.emit(
+            Event(
+                id=new_id("E", now),
+                ts=now,
+                kind=kind,
+                project=job.project,
+                subject=job.subject,
+                role=job.role,
+                job_id=job.id,
+                data=data,
+            )
+        )
