@@ -14,6 +14,7 @@ from factory.models import Event, ExecResult
 from factory.runners.fake import FakeRunner, FakeTurn
 from factory.services import Services, build_services
 from factory.store import Store
+from factory.system import GitError
 
 __all__ = [
     "FakeClock",
@@ -100,10 +101,16 @@ class FakeGit:
     branch: str = "main"
     worktrees: list[tuple[Path, str, str]] = field(default_factory=list)
     commits: list[str] = field(default_factory=list)
+    conflicts: set[str] = field(default_factory=set)  # branches whose merge_no_ff raises GitError
+    aborts: list[Path] = field(default_factory=list)
 
     def worktree_add(self, repo: Path, path: Path, branch: str, base: str) -> None:
         path.mkdir(parents=True, exist_ok=True)
         self.worktrees.append((path, branch, base))
+
+    def worktree_attach(self, repo: Path, path: Path, branch: str) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        self.worktrees.append((path, branch, branch))
 
     def worktree_remove(self, repo: Path, path: Path) -> None:
         self.worktrees = [w for w in self.worktrees if w[0] != path]
@@ -122,7 +129,12 @@ class FakeGit:
         return self.rev_parse(cwd, "HEAD")
 
     def merge_no_ff(self, cwd: Path, branch: str, message: str) -> str:
+        if branch in self.conflicts:
+            raise GitError(f"merge conflict with {branch}")
         return self.commit_all(cwd, message) or ""
+
+    def merge_abort(self, cwd: Path) -> None:
+        self.aborts.append(cwd)
 
     def current_branch(self, cwd: Path) -> str:
         return self.branch

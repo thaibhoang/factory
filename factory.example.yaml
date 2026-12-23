@@ -50,6 +50,34 @@ roles:
 
 # Block sections (verify:, cost:, trace:, sandbox:, queue:, evals:, learning:) are added by their groups.
 
+# cost (plugin factory.cost): budgets, model routing, loop detector. Uncomment with the plugin in `plugins:`.
+# cost:
+#   tz: UTC                      # day boundary of the daily budgets and of `day` in reports
+#   budget:                      # USD; ON by default with these values (cost/defaults.yaml); null disables
+#     per_run_usd: 10            # caps each run's --max-budget-usd
+#     per_task_usd: null         # off by default
+#     per_feature_usd: 60        # feature + its tasks (stops endless follow-up tasks)
+#     per_project_day_usd: 150
+#     global_day_usd: 300
+#     warn_ratio: 0.8            # budget.warning once per level/day at this share of a limit
+#     min_run_usd: 0.05          # deny rather than start a run with less than this left
+#   max_turns: {dev: 60}         # per-role turn cap (default: roles.<role>.max_turns)
+#   drift_ratio: 0.05            # reported vs computed cost mismatch → cost.drift event
+#   pricing:                     # USD per MTok, merged over src/factory/cost/defaults.yaml
+#     sonnet: {input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75}
+#   routing:                     # replaces the default rules; every matching rule applies, later wins
+#     - when: {role: [gate_spec, gate_plan, gate_code], finding_rounds_gte: 1}
+#       set: {model: opus}
+#     - when: {role: dev, verify_fails_gte: 2}
+#       set: {model: opus, effort: high}
+#     - when: {role: qa, labels: [trivial]}   # RunPlan.labels (job + task card labels)
+#       set: {model: haiku}
+#   loop: {enabled: true, same_call: 4, same_failure: 3, no_edit_turns: 15, turn_cap: {}}
+
+# trace (plugin factory.trace): transcript summaries and `factory trace report|run|export`.
+# trace:
+#   transcripts: true
+
 # Golden-task evals (plugin factory.evals): `factory evals run --suite smoke --variant NAME [--fake]`,
 # `factory evals compare A B`, `factory evals list`. Results go to the eval tables of this state dir.
 # evals:
