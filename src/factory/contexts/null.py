@@ -121,7 +121,8 @@ class NullContext:
         errs = validate_native(h, reviewed_from=self._reviewed_from(project.name, h.subject, h.from_role))
         for fid in h.resolves:
             got = self.repo.finding(project.name, qualify(fid, h.subject))
-            if got is None or got[0].state == "closed":
+            # a check finding may be closed already: the run's own green checks close it before this handoff
+            if got is None or (got[0].state == "closed" and got[0].source not in DETERMINISTIC_SOURCES):
                 errs.append(f"resolves: no open finding {fid}")
         for fid in h.closed:
             if self.repo.finding(project.name, qualify(fid, h.subject)) is None:

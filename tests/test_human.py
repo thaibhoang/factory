@@ -16,7 +16,7 @@ from factory import events as ev
 from factory.cli import app
 from factory.config import FactoryConfig
 from factory.human import HumanError, HumanService
-from factory.models import AgentRequest, AgentResult, Finding, GateOutcome, HumanRequest, Usage
+from factory.models import AgentRequest, AgentResult, Finding, GateOutcome, Handoff, HumanRequest, Usage
 from factory.orchestrator import Orchestrator
 from factory.runners.fake import FakeRunner
 from factory.services import Services
@@ -274,3 +274,31 @@ def test_cli_round_trip(tmp_path: Path) -> None:
     assert "FEAT-001 resumes at ba" in cli("answer", "ABCDEF", "xanh")
     cli("answer", "ZZZZZZ", "x", code=2)
     assert "nothing waits" in cli("inbox")
+
+
+def test_dev_may_resolve_the_verify_findings_its_green_run_closed(env: Any) -> None:
+    """A passing run closes the check findings before its handoff is stored; naming them in `resolves` (as the
+    prompt asks) must not get that handoff rejected. An unknown id still does."""
+    T = "T-001-01"
+    ok = {"verify": {"cmd": "t", "result": "pass"}}
+    done = ho(T, "dev", "gate_code", "ready_for_review", resolves=[f"{T}.V-build"], **ok)
+    svc, orch = env(Script(ho(T, "dev", "gate_code", "ready_for_review", **ok), done))
+    fail = GateOutcome(passed=False, findings=[Finding(id="V-build", sev="major", msg="b", source="verify")])
+    results = [fail, GateOutcome(passed=True)]
+    orch.s.hooks.add_after_agent(lambda c, r, h: results.pop(0))
+    svc._enqueue("demo", T, "dev", {}, "k")
+    run_next(orch)
+    _, res = run_next(orch)
+    assert res is not None and res.next_role == "gate_code" and svc.inbox() == []
+    bad = Handoff.model_validate(
+        {
+            "subject": T,
+            "from": "dev",
+            "to": "gate_code",
+            "status": "ready_for_review",
+            "resolves": ["F9"],
+            **ok,
+        }
+    )
+    project = orch.cfg.project("demo")
+    assert any("F9" in e for e in orch.s.context.validate(project, project.repo_path, bad))
