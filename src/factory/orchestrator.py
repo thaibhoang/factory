@@ -209,7 +209,7 @@ class Orchestrator:
                 [
                     role_prompt(plan.role),
                     pack.notes,
-                    instructions(plan.role, plan.subject),
+                    instructions(plan.role, plan.subject, ctxp.statuses(plan.role, plan.subject)),
                     fixup_instruction(errors, result.final_text),
                 ]
             )
@@ -373,7 +373,7 @@ class Orchestrator:
         if job.payload.get("check_notes"):
             notes = str(job.payload["check_notes"])[:CHECK_NOTES_MAX_CHARS]
             parts.append("## Factory checks on the previous stage (passed, with notes)\n" + notes)
-        parts.append(instructions(plan.role, plan.subject))
+        parts.append(instructions(plan.role, plan.subject, self.s.context.statuses(plan.role, plan.subject)))
         return "\n".join(parts)
 
     def _answers(self, plan: RunPlan) -> str:

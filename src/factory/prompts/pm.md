@@ -33,4 +33,7 @@ Statuses:
 - `ready_for_plan` → to `tech`: needs a technical plan
 - `needs_review` → to `gate_plan`: tasks written, ready for the plan gate
 - `ready_for_dev` → to `dev`: single small task, no plan review
+- `done` → to `human`: the feature is complete and ready for the human to review and merge. Only on a
+  feature, with every task done and `open` empty, and only if `done` is listed as allowed in this run.
+  Change requests after a finish need new task ids: done tasks are not run again.
 - `needs_human` → to `human`: you cannot decide; say why in `open`
