@@ -41,7 +41,7 @@ def create_app(svc: HumanService, auth: Auth, *, host: str) -> ASGIApp:
 
     # plain `def`: run in the threadpool, as they wait for scrypt and the database
     @app.post("/api/login")
-    def login(body: Login, response: Response):  # type: ignore[no-untyped-def]
+    def login(body: Login, response: Response) -> dict[str, str]:
         session = auth.login(body.password)
         response.set_cookie(
             COOKIE,
@@ -55,7 +55,7 @@ def create_app(svc: HumanService, auth: Auth, *, host: str) -> ASGIApp:
         return _expiry(session.expires_at)
 
     @app.get("/api/session")
-    def session(request: Request):  # type: ignore[no-untyped-def]
+    def session(request: Request) -> dict[str, str]:
         return _expiry(request.scope[SESSION_KEY][1])
 
     @app.post("/api/logout", status_code=204)

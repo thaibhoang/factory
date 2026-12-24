@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import importlib
 import ipaddress
 import warnings
 from typing import Annotated
@@ -51,8 +52,9 @@ def serve(
     if ctx.invoked_subcommand is not None:
         return
     try:
-        import fastapi  # noqa: F401
         import uvicorn
+
+        importlib.import_module("fastapi")  # fail here, before anything is opened
     except ImportError:
         raise _fail(
             "the web server needs the extra `web`: `uv sync --extra web` (or `pip install 'factory[web]'`)"

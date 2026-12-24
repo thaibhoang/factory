@@ -7,6 +7,7 @@ import logging
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -88,7 +89,7 @@ def test_the_session_ends(client: TestClient, auth: Auth, clock: FakeClock) -> N
 def test_a_restart_keeps_the_session(client: TestClient, db: Database, clock: FakeClock) -> None:
     token = _token(_login(client))
     other = Database(db.path)
-    restarted = create_app(None, Auth(other, clock), host="127.0.0.1")  # type: ignore[arg-type]
+    restarted = create_app(MagicMock(), Auth(other, clock), host="127.0.0.1")
     assert isinstance(restarted, Guard)
     assert _session(TestClient(restarted, base_url=BASE), token).status_code == 200
     other.close()
