@@ -6,6 +6,7 @@ import unicodedata
 from collections.abc import Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -104,7 +105,9 @@ def test_length_limits_are_allowed(auth: Auth, length: int) -> None:
 
 
 @pytest.mark.parametrize("set_form,login_form", [("NFC", "NFD"), ("NFD", "NFC")])
-def test_unicode_forms_are_the_same_password(auth: Auth, set_form: str, login_form: str) -> None:
+def test_unicode_forms_are_the_same_password(
+    auth: Auth, set_form: Literal["NFC", "NFD"], login_form: Literal["NFC", "NFD"]
+) -> None:
     password = "mật khẩu của tôi là bí mật, việc"
     auth.set_password(unicodedata.normalize(set_form, password))
     auth.login(unicodedata.normalize(login_form, password))
