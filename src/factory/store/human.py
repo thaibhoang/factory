@@ -33,6 +33,18 @@ class HumanRepo:
             n = max(n, int(r[0]["n"] or 0))
         return n
 
+    def seen_features(self, project: str) -> list[str]:
+        """Every FEAT id the factory has seen in the project (submitted, or run by hand, also as one of its
+        tasks), highest number first."""
+        rows = self.db.query(
+            "SELECT id AS subject FROM features WHERE project=:p"
+            " UNION SELECT subject FROM events WHERE project=:p"
+            " UNION SELECT subject FROM runs WHERE project=:p",
+            {"p": project},
+        )
+        found = {f for r in rows if (f := feature_of(str(r["subject"] or "")))}
+        return sorted(found, key=lambda f: (int(f.removeprefix("FEAT-")), f), reverse=True)
+
     def add_feature(self, project: str, fid: str, request: str, *, by: str, now: datetime) -> None:
         with self.db.tx() as c:
             c.execute(
@@ -43,6 +55,19 @@ class HumanRepo:
     def feature_request(self, project: str, fid: str) -> str | None:
         rows = self.db.query("SELECT request FROM features WHERE project=? AND id=?", (project, fid))
         return str(rows[0]["request"]) if rows else None
+
+    # -- submit keys
+    def submit_key(self, key: str) -> tuple[str, str] | None:
+        """`(project, feature id)` the key created."""
+        rows = self.db.query("SELECT project, feature_id FROM submit_keys WHERE key=?", (key,))
+        return (str(rows[0]["project"]), str(rows[0]["feature_id"])) if rows else None
+
+    def add_submit_key(self, key: str, project: str, fid: str, *, now: datetime) -> None:
+        with self.db.tx() as c:
+            c.execute(
+                "INSERT INTO submit_keys(key, project, feature_id, created_at) VALUES (?,?,?,?)",
+                (key, project, fid, now.isoformat()),
+            )
 
     # -- requests
     def open_from_event(self, e: Event) -> None:

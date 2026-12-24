@@ -1,7 +1,7 @@
 """`DurableWorker` (worker provider `durable`): N threads leasing from the durable queue, heartbeats while a
 job runs, per-feature/per-task worktrees, merge of finished tasks (the queue holds the pm join until every
-task is merged), graceful SIGTERM/SIGINT (no new leases; running jobs finish). Several `factory worker`
-processes may share one DB."""
+task is merged), graceful SIGTERM/SIGINT (no new leases; running jobs finish). While the queue is paused the
+workers wait and go on after a resume. Several `factory worker` processes may share one DB."""
 
 from __future__ import annotations
 
@@ -39,6 +39,7 @@ class DurableWorker:
         self.stop = threading.Event()
         self._count_lock = threading.Lock()
         self._leased = 0
+        self._paused = False  # last pause state logged, shared by the threads
 
     # -- Worker port
     def work(self, orch: Any, *, once: bool = False, max_jobs: int | None = None) -> int:
@@ -47,6 +48,7 @@ class DurableWorker:
             raise TypeError("worker kind 'durable' needs the durable queue (queue: {kind: sqlite})")
         self.stop.clear()
         self._leased = 0
+        self._paused = False
         reap = getattr(orch.s.sandbox, "reap_orphans", None)  # docker sandbox: containers of dead workers
         if callable(reap):
             try:
@@ -94,12 +96,18 @@ class DurableWorker:
         with self._count_lock:
             self._leased -= 1
 
+    def _log_pause(self, paused: bool) -> None:
+        """Logs the start and the end of a pause once each, not at every poll."""
+        with self._count_lock:
+            if paused == self._paused:
+                return
+            self._paused = paused
+        log.info("queue paused: no new jobs until it is resumed" if paused else "queue resumed")
+
     def _loop(self, orch: Any, q: SqliteQueue, i: int, once: bool, max_jobs: int | None) -> None:
         owner = f"{owner_name()}:{i}"
         while not self.stop.is_set():
-            if q.paused():
-                log.info("queue paused: %s stops", owner)
-                return
+            self._log_pause(q.paused())  # lease() gives nothing while paused: the thread polls
             if not self._take_slot(max_jobs):
                 return
             job = q.lease(owner, ["stage"], self.cfg.lease_s)

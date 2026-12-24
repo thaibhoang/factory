@@ -247,6 +247,14 @@ class HumanRequest(_Frozen):
         return [str(x) for x in q] if isinstance(q, list) else []
 
 
+class DaySpend(_Frozen):
+    """Money spent on one budget day, over all projects."""
+
+    day: str  # YYYY-MM-DD in the budget's time zone
+    spent_usd: float
+    limit_usd: float | None = None  # grants for the day included; None: no daily limit
+
+
 class Job(_Frozen):
     id: str
     kind: str = "stage"

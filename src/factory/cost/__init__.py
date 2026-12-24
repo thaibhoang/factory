@@ -8,18 +8,18 @@ from typing import Any
 
 from factory import events as ev
 from factory.config import FactoryConfig
-from factory.cost.budget import day_of, decide, levels
+from factory.cost.budget import Level, day_of, decide, levels
 from factory.cost.config import CostConfig
 from factory.cost.loopdetect import LoopDetector
 from factory.cost.pricing import cost_of, drifted, effective_cost
 from factory.cost.routing_policy import RouteInput, route
 from factory.hooks import HookRegistry, RunDenied, StageCtx
 from factory.ids import new_id
-from factory.models import Event, RunPlan, Usage, feature_of
+from factory.models import DaySpend, Event, RunPlan, Usage, feature_of
 from factory.plugins import Plugin
 from factory.ports import CONTINUE, Kill, StreamAction
 from factory.services import Services
-from factory.store.cost import CostRepo, RunCost
+from factory.store.cost import CostRepo, RunCost, Spent
 
 log = logging.getLogger(__name__)
 
@@ -59,16 +59,28 @@ class CostGovernor:
         """An event about the same run as `e`."""
         self.s.events.emit(e.model_copy(update={"id": new_id("E", e.ts), "kind": kind, "data": data}))
 
+    def _levels(self, project: str, subject: str, feature: str | None, spent: Spent, day: str) -> list[Level]:
+        """The configured levels with the human's top-ups."""
+        return [
+            replace(lv, limit=lv.limit + self.s.store.human.granted(lv.name, lv.key, day))
+            for lv in levels(self.c.budget, project, subject, feature, spent)
+        ]
+
+    def today(self) -> DaySpend:
+        """Spending and limit of the `global_day` level, as `plan_run` sees them."""
+        day = day_of(self.s.clock.now(), self.c.zone)
+        spent = self.repo.spent("", "", None, day)  # no project: only the global sum applies
+        lvs = self._levels("", "", None, spent, day)
+        limit = next((lv.limit for lv in lvs if lv.name == "global_day"), None)
+        return DaySpend(day=day, spent_usd=spent.global_day, limit_usd=limit)
+
     # -- plan_run: budgets, then model routing, then the turn cap
     def plan_run(self, plan: RunPlan, ctx: StageCtx) -> RunPlan:
         b = self.c.budget
         feature = feature_of(plan.subject)
         day = day_of(self.s.clock.now(), self.c.zone)
         spent = self.repo.spent(plan.project.name, plan.subject, feature, day)
-        lvs = [
-            replace(lv, limit=lv.limit + self.s.store.human.granted(lv.name, lv.key, day))  # human top-ups
-            for lv in levels(b, plan.project.name, plan.subject, feature, spent)
-        ]
+        lvs = self._levels(plan.project.name, plan.subject, feature, spent, day)
         d = decide(b, lvs, plan.max_cost_usd)
         if d.denied is not None:
             lv = d.denied
@@ -178,6 +190,7 @@ def register(reg: HookRegistry, services: Services, cfg: FactoryConfig) -> None:
     assert isinstance(ccfg, CostConfig)
     gov = CostGovernor(services, cfg, ccfg)
     reg.add_plan_run(gov.plan_run)
+    reg.set_day_spend(gov.today)
     if ccfg.loop.enabled:
         reg.add_on_stream(gov.on_stream)
     reg.add_on_event(gov.on_event)

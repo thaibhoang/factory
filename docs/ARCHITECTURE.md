@@ -22,7 +22,9 @@ change and say so in the commit message.
 ## 2. Stack and conventions
 
 - Python ≥ 3.12, `uv`, src layout `src/factory/`. Runtime deps: `typer`, `pydantic>=2`, `pyyaml`. Nothing else
-  without a reason in the commit message. Dev deps: `pytest`, `pytest-timeout`, `ruff`, `mypy`, `types-PyYAML`.
+  without a reason in the commit message. Optional extra
+  `web` (only `factory web` needs it): `fastapi`, `uvicorn`. Dev deps: `pytest`, `pytest-timeout`, `ruff`,
+  `mypy`, `types-PyYAML`, `httpx` and the extra `web`.
   Console script `factory = factory.cli:main` (mounts plugin CLIs, then runs the typer `app`).
 - `scripts/check.sh` = `ruff check src tests` + `mypy src` + `pytest -q -m "not live and not docker"`.
   Must be green before every handover. Integration tests: `-m docker` (needs Docker), `-m live` (real `claude`).
@@ -141,6 +143,9 @@ Plugin CLIs load the config with `factory.config.load_for_cli()`: it honours the
 then `$FACTORY_CONFIG`, then `./factory.yaml`, and exits 2 with a message on errors. `factory report [ARGS]`
 runs `factory trace report [ARGS]` when a plugin named `trace` with a CLI is loaded, with the plugin's exit code;
 otherwise it exits 2 with a hint. `factory.cli._cfg()` still honours `cli._state["config"]` (deprecated seam). Core does not import trace.
+
+A value a block offers to core has its own setter: `reg.set_day_spend(fn)` (cost) is read by
+`reg.day_spend() -> DaySpend | None` (today's money in `HumanService.state`; `None` without the block).
 
 Registration API: `reg.add_plan_run(fn)`, `reg.add_on_stream(fn)`, `reg.add_after_agent(fn)`,
 `reg.add_on_event(fn)`, `reg.provide(kind, name, fn)` with `fn(cfg, deps: Deps) -> impl` (`Deps` = clock,
@@ -292,11 +297,12 @@ Each plugin validates only its own section with its `config_model`. Unknown top-
 | 2 cost+trace | `src/factory/cost/**`, `src/factory/trace/**`, `src/factory/store/cost.py`, `src/factory/store/trace.py`, `tests/cost/**`, `tests/trace/**` | 020–029 | same |
 | 3 sandbox+queue | `src/factory/sandbox/**`, `src/factory/queue/**`, `src/factory/store/queue.py`, `docker/**`, `tests/sandbox/**`, `tests/queue/**`, `deploy/**` | 030–039 | same |
 | 4 evals+learning | `src/factory/evals/**`, `src/factory/learning/**`, `src/factory/store/learning.py`, `golden/**`, `tests/evals/**`, `tests/learning/**` | 040–049 | same |
+| 5 web | `src/factory/web/**`, `src/factory/store/web.py`, `tests/web/**` | 050–059 | same |
 
 A group that needs a core change (new hook arg, new port method) does **not** edit core: it writes the request
 in its handover notes ("CORE-REQUEST: …") and the coordinator applies it. Small additive fields on models are
 the usual answer.
 
 ## 9. Out of scope for v1
-Web UI (CLI + JSON reports only), multi-server, agent-in-container network egress proxy (design note only),
+Web UI in the browser (there is a web API, `factory web`; no frontend yet), multi-server, agent-in-container network egress proxy (design note only),
 non-Claude engines (runner port allows them later), automatic edits to rules/prompts (learning only proposes).

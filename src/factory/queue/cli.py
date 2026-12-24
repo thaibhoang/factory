@@ -31,14 +31,14 @@ def _queue() -> SqliteQueue:
 
 @app.command()
 def pause() -> None:
-    """Global kill switch: no new leases; workers stop after their current jobs."""
+    """Global kill switch: no new leases; workers finish their current jobs, then wait."""
     _queue().pause()
     typer.echo("queue paused")
 
 
 @app.command()
 def resume() -> None:
-    """Allow leases again (restart the workers that stopped)."""
+    """Allow leases again (waiting workers go on by themselves); also ends the wait for an outage."""
     _queue().resume()
     typer.echo("queue resumed")
 

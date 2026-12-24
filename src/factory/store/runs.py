@@ -9,6 +9,16 @@ from typing import Any
 from factory.models import AgentResult, RunPlan
 from factory.store.db import Database
 
+# runs of a feature and its tasks; parameters: `_feature_params`. One rule, so timeline costs add up.
+_OF_FEATURE = "project=? AND (subject=? OR subject GLOB ?)"
+
+
+def _feature_params(project: str, feature: str) -> tuple[str, str, str]:
+    return project, feature, f"T-{feature.removeprefix('FEAT-')}-*"
+
+
+_Rows = list[dict[str, Any]]  # `RunRepo.list` hides the builtin inside the class
+
 
 class RunRepo:
     def __init__(self, db: Database) -> None:
@@ -79,13 +89,19 @@ class RunRepo:
 
     def feature_cost(self, project: str, feature: str) -> float:
         """Reported spend of a feature and its tasks."""
-        num = feature.removeprefix("FEAT-")
         r = self.db.query(
-            "SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM runs"
-            " WHERE project=? AND (subject=? OR subject GLOB ?)",
-            (project, feature, f"T-{num}-*"),
+            f"SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM runs WHERE {_OF_FEATURE}",
+            _feature_params(project, feature),
         )
         return float(r[0]["usd"])
+
+    def feature_runs(self, project: str, feature: str) -> _Rows:
+        """Runs of a feature and its tasks, oldest first."""
+        rows = self.db.query(
+            f"SELECT * FROM runs WHERE {_OF_FEATURE} ORDER BY started_at, id",
+            _feature_params(project, feature),
+        )
+        return [dict(r) for r in rows]
 
     def list(self, project: str | None = None, subject: str | None = None) -> list[dict[str, Any]]:
         sql, params = "SELECT * FROM runs WHERE 1=1", []

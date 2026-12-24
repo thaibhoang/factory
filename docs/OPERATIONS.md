@@ -61,10 +61,51 @@ When `pm` says `done`, the pipeline stops and `factory inbox` shows a `feature_r
 
 Projects with `context: ctxkit` have no `done` and get no ready request.
 
+## Web API
+
+The inbox, submit, the feature list and pause are also an HTTP API with a login (a browser UI comes later).
+It needs the sqlite queue.
+
+1. Install the extra: `uv sync --extra web`. A later plain `uv sync` removes it again.
+2. Set the password (12 characters or more, asked twice): `factory web set-password`. Setting it again ends
+   every session and lifts a login block, also while the server runs.
+3. Start: `factory web` (127.0.0.1:8765; `--host`, `--port`). There is no TLS: keep it on loopback and reach
+   it from your machine with `ssh -L 8765:127.0.0.1:8765 you@server`.
+
+Log in with `POST /api/login {"password": …}`; the answer sets the session cookie, valid for 7 days. After 5
+wrong passwords login is blocked for 1 minute, doubling up to 15. Every request but GET needs an `Origin`
+header equal to the address it is sent to (`http://127.0.0.1:8765`), and a body must be `application/json`.
+Failures answer `{"error": {"code", "message", "data"}}`.
+
+| Endpoint | Does |
+|---|---|
+| `POST /api/login`, `GET /api/session`, `POST /api/logout` | log in; when does the session end; log out |
+| `GET /api/projects` | configured project names |
+| `POST /api/projects/{project}/features` `{key, request}` | submit; the same `key` (1–200 characters) creates nothing new |
+| `GET /api/projects/{project}/features` | features with cost and state |
+| `GET /api/projects/{project}/features/{feature}` | one feature with its runs and requests |
+| `GET /api/requests?project=` | the inbox |
+| `GET /api/requests/{id}` | one request, with the text of a spec to approve |
+| `POST /api/requests/{id}/answer` `{text, add_budget?}` | answer |
+| `POST /api/requests/{id}/approve`, `…/dismiss` `{note?}` | approve a spec; dismiss |
+| `GET /api/state` | paused, outage, jobs, today's spending and limit |
+| `POST /api/pause`, `POST /api/resume` | as `factory queue pause` / `resume` |
+
+Know the limits of the login:
+
+- **Cookies ignore the port.** Any other web server on the same host name that your browser visits receives
+  the session cookie and could then use the API from outside the browser. Open the factory as `127.0.0.1` and
+  other local apps as `localhost`, and log out when done.
+- **Agents run as the same user** as the web server and can read and write `factory.db`. The login protects
+  against other web pages and other users, not against the factory's own agents.
+- A worker in a long write transaction can delay an answer by 10 s; then it is 503: try again.
+
 ## Pause and kill switch
 
-- `factory queue pause`: no new leases; workers finish their current job and exit 0 (systemd keeps them
-  stopped). `factory queue resume`, then `systemctl start factory-worker`.
+- `factory queue pause`: no new leases; workers finish their current job, then wait (the process stays).
+  `factory queue resume`: they start queued jobs again by themselves. `factory worker --once` exits when
+  the queue is paused. Workers started before this update still exit on pause and keep the old code until
+  restarted: after updating, run `systemctl restart factory-worker` once.
 - Stop: `systemctl stop factory-worker` sends SIGTERM and lets running agents finish, so a stop or restart can
   take up to `TimeoutStopSec` (65 min). Stop now: `systemctl kill --signal=SIGKILL factory-worker`; the jobs
   are re-leased after `lease_s`. Leftover sandbox containers: `factory sandbox reap`.

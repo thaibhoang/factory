@@ -109,6 +109,15 @@ class QueueRepo:
         rows = self.db.query(sql + " ORDER BY id LIMIT ?", (state, state, project, project, limit))
         return [_job(r) for r in rows]
 
+    def live(self, project: str | None = None) -> list[Job]:
+        """All queued and leased jobs (no limit: they are what the factory still has to do)."""
+        rows = self.db.query(
+            f"SELECT {_COLS} FROM queue_jobs WHERE state IN ('queued', 'leased')"
+            " AND (? IS NULL OR project=?) ORDER BY id",
+            (project, project),
+        )
+        return [_job(r) for r in rows]
+
     def subject_jobs(self, project: str, subject_like: str, *, kind: str, role: str | None) -> list[Job]:
         """Jobs of a kind (and role unless None) whose subject matches a LIKE pattern (a feature's tasks)."""
         rows = self.db.query(
