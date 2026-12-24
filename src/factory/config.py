@@ -39,6 +39,9 @@ class RunnerConfig(_Strict):
     # the system prompt (`--exclude-dynamic-system-prompt-sections`) so the prompt cache is shared.
     restrict_tools: bool = True
     exclude_dynamic_prompt: bool = True
+    # Agents do not get the operator's MCP servers, claude.ai connectors, plugins or skills (user settings);
+    # the repo's own `.claude/` settings and, for contexts with MCP tools, its `.mcp.json` still apply.
+    isolate: bool = True
 
 
 class ContextConfig(_Strict):

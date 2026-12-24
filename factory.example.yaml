@@ -14,9 +14,10 @@ runner:
   kind: claude_code
   binary: claude            # path or name on PATH
   permission_mode: dontAsk  # `claude --permission-mode`; dontAsk denies tools not in allowed_tools
-  extra_args: []            # appended to every claude invocation (e.g. [--strict-mcp-config])
+  extra_args: []            # appended to every claude invocation (e.g. [--fallback-model, haiku])
   restrict_tools: true      # --tools: define only the allowed built-in tools (fewer prompt tokens)
   exclude_dynamic_prompt: true  # --exclude-dynamic-system-prompt-sections (prompt cache shared across worktrees)
+  isolate: true             # without your own MCP servers, claude.ai connectors, plugins, skills (~150k tokens a run)
   # script: golden/script.yaml   # fake runner only: YAML list of {role, subject?, text, status?, cost_usd?}
 
 # Context provider. kind: null (native packs/handoffs in the factory DB) | ctxkit (needs ctxkit installed)
