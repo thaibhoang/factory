@@ -24,6 +24,10 @@ Defaults chosen here. To change one, answer the approval request.
 5. If a submit got no clear answer and the owner then changes the text or project, the next send is a new feature
    (new key); the UI warns that the earlier one may have been created.
 6. FEAT-002.AC8 is narrowed: the session is needed for `/api` paths only.
+7. The gate has no browser, so the real-browser policy check of AC3 is done by hand, by you, before you approve the
+   merge.
+8. A budget accepts a dot or a comma as the decimal mark, at most two decimals and no thousands separators, so
+   `1.000` is refused rather than guessed.
 
 ## Acceptance criteria
 
@@ -49,7 +53,10 @@ Defaults chosen here. To change one, answer the approval request.
 - Then its `Content-Security-Policy` allows scripts, styles, images, fonts and connections from the same origin at
   most, nothing by default, no `unsafe-inline`, `unsafe-eval` or `data:`, no framing, no `<base>`, no native form
   submission
-- And the built UI works under it in a real browser: no violation on any view, dialogs included.
+- And the built UI works under it in a real browser: no violation on any view, dialogs included. Verified by the
+  owner before approving the merge: build, run `factory web`, open every view and the dismiss dialog with the
+  browser console open, and see no policy violation. `ui/README.md` lists these steps; automated tests cover the
+  header only.
 
 **FEAT-003.AC4: only the build is served**
 - Given a request path with `..`, encoded or repeated separators, an absolute path, a NUL, or a link in the build
@@ -71,7 +78,9 @@ Defaults chosen here. To change one, answer the approval request.
 - Then they see the login screen, and after the right password the view of that address
 - And a wrong password shows a clear message
 - And a blocked login (429) says so with the time still to wait (from `Retry-After`)
-- And "log out" ends the session, returns to the login screen and discards loaded data and typed text.
+- And "log out" ends the session, returns to the login screen and discards loaded data, typed text and submit keys
+- And if the logout call fails, other than with 401 (the session is already gone), the UI stays logged in, keeps
+  data and typed text, and says that the logout did not happen.
 
 **FEAT-003.AC7: the session expires**
 - Given the owner has typed into a form (answer, note, budget or new request)
@@ -79,6 +88,11 @@ Defaults chosen here. To change one, answer the approval request.
 - Then the login screen appears and no loaded data stays visible
 - And after logging in again the same view still holds the typed text and the submit key
 - And the failed action is not sent again by itself. Text lost by reloading the page is accepted.
+- And moving between views inside the app (links, Back, a changed address) keeps them too: each request has its own
+  drafts (never shown on another request) and the new-request form keeps its project, text and key, until a
+  successful send or logout
+- And a send still under way when the owner leaves a view is still shown as under way on return, cannot be sent a
+  second time meanwhile, and its result (e.g. the `FEAT-…` id and an empty form) is shown there.
 
 **FEAT-003.AC8: errors**
 - Given a call that fails
@@ -146,14 +160,18 @@ Defaults chosen here. To change one, answer the approval request.
 - Then the matching endpoint is called once, also after a double click, and the page shows the result, with the
   resumed role and job if any
 - And a refusal (e.g. empty text where one is needed, budget not positive) shows the server's message and keeps
-  the input; an entry that is not a number is not sent as "no budget"
+  the input
+- And the extra budget, trimmed, is empty (no extra budget) or digits with an optional dot or comma and one or two
+  decimals (`5`, `2.5`, `2,50`); anything else (`1.000`, `1,000.5`, `-1`, `abc`) is not sent, neither as a number
+  nor as "no budget", and the UI says what format is expected
 - And dismissing first asks for confirmation and says it is final; cancelling sends nothing.
 
 **FEAT-003.AC16: decided already**
 - Given a request that is closed
-- When the owner sends a decision (409 `already_closed`) or opens it
+- When the owner sends a decision (409 `already_closed`), opens it, or has it open while a refresh (polling, or
+  after logging in again) finds it closed
 - Then the page shows how it was closed (state, answer or note, by whom, when) and offers no actions
-- And after a 409 the typed text is still visible, so it can be copied.
+- And any text or budget typed for it and not sent successfully stays visible, so it can be copied.
 
 ### Submit
 **FEAT-003.AC17: new request**
@@ -166,7 +184,11 @@ Defaults chosen here. To change one, answer the approval request.
 - Given a filled-in form
 - When it is double clicked, or sent again after an error, a lost answer or a new login
 - Then the same key is used while project and text are unchanged, so at most one feature is created
-- And a changed project or text, or the next form after success, gets a new key (decision 5).
+- And a changed project or text, or the next form after success, gets a new key (decision 5)
+- And after a send with no clear answer (no response, a response without the server's error body, or any 5xx),
+  changing the project or text shows, before the next send, a warning that the earlier request may already have
+  been created and that sending now may create a second one. Restoring exactly the sent project and text removes
+  the warning and uses the earlier key.
 
 ### Tests and documentation
 **FEAT-003.AC19: tests**
