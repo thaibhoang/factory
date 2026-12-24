@@ -44,6 +44,19 @@ class HumanRepo:
         rows = self.db.query("SELECT request FROM features WHERE project=? AND id=?", (project, fid))
         return str(rows[0]["request"]) if rows else None
 
+    # -- submit keys
+    def submit_key(self, key: str) -> tuple[str, str] | None:
+        """`(project, feature id)` the key created."""
+        rows = self.db.query("SELECT project, feature_id FROM submit_keys WHERE key=?", (key,))
+        return (str(rows[0]["project"]), str(rows[0]["feature_id"])) if rows else None
+
+    def add_submit_key(self, key: str, project: str, fid: str, *, now: datetime) -> None:
+        with self.db.tx() as c:
+            c.execute(
+                "INSERT INTO submit_keys(key, project, feature_id, created_at) VALUES (?,?,?,?)",
+                (key, project, fid, now.isoformat()),
+            )
+
     # -- requests
     def open_from_event(self, e: Event) -> None:
         """One open request per job: a job that escalates again (a re-run after a crash) updates its own.
