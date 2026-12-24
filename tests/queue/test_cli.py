@@ -10,7 +10,7 @@ import yaml
 
 def factory(cfg: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [str(Path(sys.executable).parent / "factory"), "-c", str(cfg), *args],
+        [sys.executable, "-m", "factory.cli", "-c", str(cfg), *args],
         capture_output=True, text=True, check=False, timeout=60,
     )  # fmt: skip
 
