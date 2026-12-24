@@ -298,3 +298,64 @@ test("after an expired session and a new login the text is there and nothing is 
   expect(answerBox().value).toBe("still here")
   expect(server.count(ANSWER)).toBe(1)
 })
+
+test.each([
+  ["answered", "Đã trả lời"],
+  ["approved", "Đã duyệt"],
+  ["dismissed", "Đã bỏ qua"],
+] as const)("opening an %s request shows how it was closed and no actions", async (state, label) => {
+  const closed = { state, answer: "the note", closed_by: "cli", closed_at: "2026-12-02T10:00:00Z" }
+  renderApp("#/requests/r1", { [GET]: json(details({ ...closed, cause: "approve_spec" })) })
+  const section = await screen.findByRole("region", { name: "Yêu cầu đã đóng" })
+  for (const part of [label, "the note", "cli", "2/12/26"]) expect(section.textContent).toContain(part)
+  expect(screen.queryByRole("textbox")).toBeNull()
+  noActions()
+})
+
+test("a failed background refresh keeps the request and the typed text", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const { user } = renderApp("#/requests/r1", { [GET]: [json(details()), "offline"] })
+  await loaded()
+  await user.type(answerBox(), "keep me")
+  await act(() => vi.advanceTimersByTimeAsync(10_000))
+  expect((await screen.findByRole("alert")).textContent).toContain("nội dung có thể đã cũ")
+  expect(screen.getByText("why it stopped")).toBeTruthy()
+  expect(answerBox().value).toBe("keep me")
+})
+
+test("a session that expires while polling, then a login that finds the request closed", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const { user, server } = renderApp("#/requests/r1", {
+    [GET]: [json(details()), fail(401, "unauthorized", "log in"), json(details(CLOSED as Partial<HumanRequest>))],
+  })
+  await loaded()
+  await user.type(answerBox(), "copy me")
+  await act(() => vi.advanceTimersByTimeAsync(10_000))
+  const password = await screen.findByLabelText(/mật khẩu/i)
+  expect(screen.queryByText("why it stopped")).toBeNull()
+  await user.type(password, "pw{Enter}")
+  await screen.findByRole("region", { name: "Yêu cầu đã đóng" })
+  expect(answerBox().value).toBe("copy me")
+  expect(answerBox().readOnly).toBe(true)
+  noActions()
+  expect(server.calls.filter((c) => c.method === "POST" && c.body && "text" in (c.body as object))).toEqual([])
+})
+
+test("after a decision the inbox is read again", async () => {
+  const open = details().request
+  const { user, server } = renderApp("#/", {
+    "GET /api/requests": [json([open]), json([])],
+    "GET /api/projects": json([]),
+    [GET]: json(details()),
+    [ANSWER]: DECIDED,
+  })
+  await screen.findByText("why it stopped")
+  await go("#/requests/r1")
+  await loaded()
+  await user.type(answerBox(), "go on")
+  await user.click(button("Gửi câu trả lời"))
+  await screen.findByRole("status")
+  await go("#/")
+  await waitFor(() => expect(screen.queryByText("why it stopped")).toBeNull())
+  expect(server.count("GET /api/requests")).toBe(2)
+})
