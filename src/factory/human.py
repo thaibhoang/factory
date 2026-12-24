@@ -67,6 +67,25 @@ def resume_role(r: HumanRequest) -> str | None:
     return to if to in ROLES and to != HUMAN else r.role
 
 
+def _state(requests: list[HumanRequest], jobs: list[Job]) -> tuple[str, list[dict[str, Any]]]:
+    """State of a feature and the stages behind it: the first that fits. `requests` (all, oldest first) and
+    `jobs` (queued and leased) are those of the feature and its tasks. Run rows do not count: the one of a
+    killed worker stays `running` for ever."""
+    if waiting := [r for r in requests if r.state == "open"]:
+        return "waiting", [
+            {"subject": r.subject, "role": r.role, "request": r.id, "cause": r.cause} for r in waiting
+        ]
+    for state, job_state in (("running", "leased"), ("queued", "queued")):
+        if found := [j for j in jobs if j.state == job_state]:
+            return state, [
+                {"subject": j.subject, "role": j.role, "request": None, "cause": None} for j in found
+            ]
+    newest = requests[-1] if requests else None
+    if newest and newest.cause == READY_CAUSE and newest.state == "dismissed":
+        return "finished", []
+    return "stopped", []
+
+
 class HumanService:
     def __init__(self, cfg: FactoryConfig, services: Services) -> None:
         self.cfg = cfg
@@ -184,7 +203,7 @@ class HumanService:
                 {"subject": a.subject, "questions": a.questions, "answer": a.answer}
                 for a in self.repo.answers(r.project, r.subject)
             ],
-            "cost_usd": round(self.s.store.runs.feature_cost(r.project, feature), 4),
+            "cost_usd": self._feature_cost(r.project, feature),
             "worktree": str(wt),
             **extra,
         }
@@ -210,6 +229,115 @@ class HumanService:
             text, reason = read_text(wt, path)
             out.append({"path": path, "text": text, "reason": reason})
         return {"files": out, "error": None}
+
+    # -- features and factory state (each answer is read in one snapshot: a stage that moves on between two
+    # queries would otherwise show up as `stopped`)
+    def features(self, project: str) -> list[dict[str, Any]]:
+        """Every feature seen in the project, highest number first, with its cost, state and stages."""
+        self._project(project)
+        with self.s.store.db.snapshot():
+            requests = self._by_feature(self.repo.requests(state=None, project=project))
+            jobs = self._by_feature(self._live(project))
+            return [
+                self._feature_entry(project, fid, requests.get(fid, []), jobs.get(fid, []))
+                for fid in self.repo.seen_features(project)
+            ]
+
+    def feature(self, project: str, fid: str) -> dict[str, Any]:
+        """One entry of `features` plus `runs` (the timeline) and `requests` (open and closed)."""
+        self._project(project)
+        with self.s.store.db.snapshot():
+            if fid not in self.repo.seen_features(project):
+                raise NotFound(f"no feature {fid!r} in project {project!r}")
+            requests = self._by_feature(self.repo.requests(state=None, project=project)).get(fid, [])
+            jobs = self._by_feature(self._live(project)).get(fid, [])
+            return {
+                **self._feature_entry(project, fid, requests, jobs),
+                "runs": self._runs(project, fid),
+                "requests": [r.model_dump(mode="json") for r in requests],
+            }
+
+    def state(self) -> dict[str, Any]:
+        """Paused or not, the outage, the jobs and today's money (all null without the cost block)."""
+        with self.s.store.db.snapshot():
+            paused = getattr(self.s.queue, "paused", None)  # not in the port, like `hold`
+            jobs = self._live()
+            running = [j for j in jobs if j.state == "leased"]
+            outage = self.outage()
+            today = self.s.hooks.day_spend()
+            return {
+                "paused": bool(paused and paused()),
+                "outage": {**outage, "until": outage["until"].isoformat()} if outage else None,
+                "jobs": {"queued": len(jobs) - len(running), "running": len(running)},
+                "running": [
+                    {"project": j.project, "subject": j.subject, "role": j.role, "job": j.id} for j in running
+                ],
+                "today": today.model_dump() if today else {"day": None, "spent_usd": None, "limit_usd": None},
+            }
+
+    def pause(self) -> None:
+        """No new job starts; running ones finish."""
+        self._queue_control("pause")
+
+    def resume(self) -> None:
+        """Jobs start again; also ends the wait for a current outage."""
+        self._queue_control("resume")
+
+    def _queue_control(self, name: str) -> None:
+        action = getattr(self.s.queue, name, None)  # not in the port, like `hold`
+        if action is None:
+            raise HumanError(f"this queue cannot {name}: set `queue.kind: sqlite`")
+        action()
+
+    def _live(self, project: str | None = None) -> list[Job]:
+        """Queued and running stored jobs."""
+        live = getattr(self.s.queue, "live", None)  # not in the port, like `hold`
+        return live(project) if live else []
+
+    @staticmethod
+    def _by_feature[T: (HumanRequest, Job)](items: list[T]) -> dict[str, list[T]]:
+        """Items of a feature and its tasks under the feature id, order kept."""
+        out: dict[str, list[T]] = {}
+        for item in items:
+            if fid := feature_of(item.subject):
+                out.setdefault(fid, []).append(item)
+        return out
+
+    def _feature_entry(
+        self, project: str, fid: str, requests: list[HumanRequest], jobs: list[Job]
+    ) -> dict[str, Any]:
+        state, stages = _state(requests, jobs)
+        return {
+            "feature": fid,
+            "request": self.repo.feature_request(project, fid),
+            "cost_usd": self._feature_cost(project, fid),
+            "state": state,
+            "stages": stages,
+        }
+
+    def _feature_cost(self, project: str, feature: str) -> float:
+        return round(self.s.store.runs.feature_cost(project, feature), 4)
+
+    def _runs(self, project: str, fid: str) -> list[dict[str, Any]]:
+        # the last accepted handoff of a run wins: a system handoff may come before its own
+        accepted = self.s.store.events.subject_tree(project, fid, [ev.HANDOFF_ACCEPTED])
+        status = {e.run_id: e.data.get("status") for e in accepted if e.run_id}
+        out = []
+        for run in self.s.store.runs.feature_runs(project, fid):
+            finished = run["finished_at"]
+            out.append(
+                {
+                    "subject": run["subject"],
+                    "role": run["role"],
+                    "model": run["model_used"] or run["model"],
+                    "start": run["started_at"],
+                    "end": finished,
+                    "status": run["status"],
+                    "handoff_status": status.get(run["id"]),
+                    "cost_usd": run["cost_usd"] if finished else None,
+                }
+            )
+        return out
 
     # -- answer / dismiss
     def answer(
