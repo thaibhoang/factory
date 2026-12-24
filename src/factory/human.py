@@ -6,20 +6,24 @@ request and enqueues the next stage in one transaction, so a double click resume
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from pathlib import Path
 from typing import Any
 
 from factory import events as ev
-from factory.config import FactoryConfig
+from factory.config import ConfigError, FactoryConfig
 from factory.ids import new_id
-from factory.models import HUMAN, ROLES, Event, HumanRequest, Job, feature_of
+from factory.models import HUMAN, ROLES, Event, HumanRequest, Job, ProjectRef, feature_of
 from factory.orchestrator import JOIN_KEY
+from factory.review import read_text
 from factory.routing import APPROVING
 from factory.services import Services
 from factory.store.human import READY_CAUSE, SPEC_CAUSE
 from factory.system import GitError
+
+log = logging.getLogger(__name__)
 
 # resuming these without new information only loops
 NEEDS_TEXT = frozenset({"needs_human", "rounds", SPEC_CAUSE, READY_CAUSE})
@@ -27,7 +31,27 @@ _FEAT_FILE = re.compile(r"^FEAT-(\d{3,})")
 
 
 class HumanError(ValueError):
-    """The action is not possible; the message is for the human."""
+    """The action is not possible; the message is for the human. Raised as such for bad input."""
+
+
+class NotFound(HumanError):
+    """No such request, project or feature."""
+
+
+class AlreadyClosed(HumanError):
+    """Somebody decided the request first; `request` says how."""
+
+    def __init__(self, request: HumanRequest) -> None:
+        super().__init__(f"{request.id} is already closed")
+        self.request = request
+
+
+class KeyConflict(HumanError):
+    """The submit key already stands for another project or text."""
+
+
+class RepoUnreadable(HumanError):
+    """Git cannot read the project's repository (the message names its path)."""
 
 
 def resume_role(r: HumanRequest) -> str | None:
@@ -50,30 +74,66 @@ class HumanService:
         self.repo = services.store.human
 
     # -- submit
+    def projects(self) -> list[str]:
+        return list(self.cfg.projects)
+
     def submit(self, project: str, request: str, *, by: str = "human", priority: int = 0) -> tuple[str, Job]:
         """Allocate the next FEAT id, keep the request text and enqueue the `ba` stage."""
-        request = request.strip()
-        if not request:
-            raise HumanError("the request is empty")
-        ref = self.cfg.project(project)
-        in_repo = self._top_in_repo(ref.repo_path)  # git/files: read before the write transaction
+        request = self._request_text(request)
+        # git/files: read before the write transaction
+        in_repo = self._top_in_repo(self._project(project).repo_path)
         with self.s.store.db.tx():
-            n = max(self.repo.top_feature_number(project), in_repo) + 1
-            fid = f"FEAT-{n:03d}"
-            now = self.s.clock.now()
-            self.repo.add_feature(project, fid, request, by=by, now=now)
-            key, payload = f"submit:{project}:{fid}", {"instructions": request}
-            job = self._enqueue(project, fid, "ba", payload, key, priority)
-            self._emit(ev.FEATURE_SUBMITTED, project, fid, job_id=job.id, by=by)
+            return self._create(project, request, in_repo, by=by, priority=priority)
+
+    def submit_once(self, project: str, request: str, *, key: str, by: str = "human") -> str:
+        """`submit` that a client may repeat: the same key gives the same feature id and creates nothing."""
+        request = self._request_text(request)
+        repo = self._project(project).repo_path
+        if fid := self._submitted(key, project, request):  # before git: a repeat works when git fails
+            return fid
+        in_repo = self._top_in_repo(repo)
+        with self.s.store.db.tx():
+            if fid := self._submitted(key, project, request):
+                return fid
+            fid, _ = self._create(project, request, in_repo, by=by)
+            self.repo.add_submit_key(key, project, fid, now=self.s.clock.now())
+        return fid
+
+    def _request_text(self, request: str) -> str:
+        if not (request := request.strip()):
+            raise HumanError("the request is empty")
+        return request
+
+    def _submitted(self, key: str, project: str, request: str) -> str | None:
+        found = self.repo.submit_key(key)
+        if not found:
+            return None
+        if found[0] != project or self.repo.feature_request(*found) != request:
+            raise KeyConflict("this submit key was already used for another project or text")
+        return found[1]
+
+    def _create(
+        self, project: str, request: str, in_repo: int, *, by: str, priority: int = 0
+    ) -> tuple[str, Job]:
+        """Inside a transaction."""
+        n = max(self.repo.top_feature_number(project), in_repo) + 1
+        fid = f"FEAT-{n:03d}"
+        self.repo.add_feature(project, fid, request, by=by, now=self.s.clock.now())
+        key, payload = f"submit:{project}:{fid}", {"instructions": request}
+        job = self._enqueue(project, fid, "ba", payload, key, priority)
+        self._emit(ev.FEATURE_SUBMITTED, project, fid, job_id=job.id, by=by)
         return fid, job
 
     def _top_in_repo(self, repo: Path) -> int:
         """Highest FEAT number in the repo: `ctx/FEAT-*` branches and ctxkit docs in the checkout."""
-        r = self.s.proc.run(
-            ["git", "for-each-ref", "--format=%(refname)", "refs/heads/ctx/"], cwd=repo, timeout_s=60
-        )
+        try:
+            r = self.s.proc.run(
+                ["git", "for-each-ref", "--format=%(refname)", "refs/heads/ctx/"], cwd=repo, timeout_s=60
+            )
+        except OSError as e:  # the repo directory is gone
+            raise RepoUnreadable(f"cannot read the branches of {repo}: {e}") from e
         if r.exit_code != 0:
-            raise HumanError(f"cannot read the branches of {repo}: {r.stderr.strip()[:300]}")
+            raise RepoUnreadable(f"cannot read the branches of {repo}: {r.stderr.strip()[:300]}")
         names = [line.rsplit("/", 1)[-1] for line in r.stdout.splitlines()]
         names += [p.name for p in (repo / ".ctx" / "product").glob("FEAT-*.md")]
         return max((int(m.group(1)) for n in names if (m := _FEAT_FILE.match(n))), default=0)
@@ -90,17 +150,27 @@ class HumanService:
     def get(self, ref: str) -> HumanRequest:
         found = self.repo.find(ref)
         if len(found) != 1:
-            raise HumanError(f"no request {ref!r}" if not found else f"{ref!r} matches several requests")
+            if not found:
+                raise NotFound(f"no request {ref!r}")
+            raise HumanError(f"{ref!r} matches several requests")
         return found[0]
 
-    def details(self, ref: str) -> dict[str, Any]:
-        """Everything needed to decide without opening a log."""
+    def details(self, ref: str, *, with_files: bool = False) -> dict[str, Any]:
+        """Everything needed to decide without opening a log. `with_files` adds `review`: the text of the
+        files of a spec to approve (None for other requests)."""
         r = self.get(ref)
-        project = self.cfg.project(r.project)
+        project = self._project(r.project)
         wt = self._worktree(r)
         h = self.s.context.latest_handoff(project, wt, r.subject)
         findings = [f for f in self.s.context.findings(project, wt, r.subject) if f.state != "closed"]
         feature = feature_of(r.subject) or r.subject
+        extra: dict[str, Any] = {"review": None} if with_files else {}
+        if r.cause == SPEC_CAUSE:
+            files, error = self._changed(r, wt)
+            # the CLI shows absolute paths, and git's message in their place
+            extra["to_review"] = [f"(git: {error})"] if error else [str(wt / f) for f in files or []]
+            if with_files:
+                extra["review"] = self._review(wt, files, error)
         return {
             "request": r.model_dump(mode="json"),
             "resumes": resume_role(r),
@@ -116,18 +186,30 @@ class HumanService:
             ],
             "cost_usd": round(self.s.store.runs.feature_cost(r.project, feature), 4),
             "worktree": str(wt),
-            **({"to_review": self._to_review(r, wt)} if r.cause == SPEC_CAUSE else {}),
+            **extra,
         }
 
-    def _to_review(self, r: HumanRequest, wt: Path) -> list[str]:
-        """Files the feature changed so far: the spec, by absolute path."""
-        project = self.cfg.project(r.project)
+    def _changed(self, r: HumanRequest, wt: Path) -> tuple[list[str] | None, GitError | None]:
+        """Files the feature changed so far (the spec), relative to `wt`. None without a feature worktree."""
+        project = self._project(r.project)
         if wt == project.repo_path:
-            return []  # the feature worktree is gone (or was never made): nothing to compare
+            return None, None  # the feature worktree is gone (or was never made): nothing to compare
         try:
-            return [str(wt / f) for f in self.s.git.changed_files(wt, project.base_branch)]
+            return self.s.git.changed_files(wt, project.base_branch), None
         except GitError as e:
-            return [f"(git: {e})"]
+            return None, e
+
+    def _review(self, wt: Path, files: list[str] | None, error: GitError | None) -> dict[str, Any]:
+        if error:
+            log.warning("cannot list the files to review in %s: %s", wt, error)
+            return {"files": [], "error": "the files cannot be shown: git failed (see the log)"}
+        if files is None:
+            return {"files": [], "error": "the files cannot be shown: the feature worktree is gone"}
+        out = []
+        for path in files:
+            text, reason = read_text(wt, path)
+            out.append({"path": path, "text": text, "reason": reason})
+        return {"files": out, "error": None}
 
     # -- answer / dismiss
     def answer(
@@ -141,7 +223,7 @@ class HumanService:
     ) -> Job:
         """Close the request and resume the work. The text reaches every later stage of the subject (and, on a
         feature, of its tasks) through the prompt."""
-        r, text = self.get(ref), text.strip()
+        r, text = self._open(ref), text.strip()
         if r.cause in NEEDS_TEXT and not text:
             raise HumanError(f"{r.cause}: write an answer; without new information the agents stop again")
         to = role or resume_role(r)
@@ -153,11 +235,11 @@ class HumanService:
         now = self.s.clock.now()
         with self.s.store.db.tx():
             if not self.repo.close(r.id, "answered", answer=text, by=by, now=now):
-                raise HumanError(f"{r.id} is already closed")
+                raise AlreadyClosed(self.get(r.id))
             if add_budget is not None:
                 level, key, day = self._budget_level(r)
                 self.repo.grant(level, key, day, add_budget, request_id=r.id, now=now)
-            self.s.context.reset_rounds(self.cfg.project(r.project), self._worktree(r), r.subject)
+            self.s.context.reset_rounds(self._project(r.project), self._worktree(r), r.subject)
             job = self._enqueue(r.project, r.subject, to, payload, f"human:{r.id}")
             self.repo.set_next_job(r.id, job.id)
             self._emit(
@@ -175,13 +257,13 @@ class HumanService:
 
     def approve(self, ref: str, note: str = "", *, by: str = "human") -> Job:
         """Approve a spec: `pm` goes on. A note reaches every later stage, like an answer."""
-        r = self.get(ref)
+        r = self._open(ref)
         if r.cause != SPEC_CAUSE:
             raise HumanError(f"{r.id} is not a spec to approve ({r.cause}): use answer or dismiss")
         payload = self._payload(r, same_role=r.role == "pm")
         with self.s.store.db.tx():
             if not self.repo.close(r.id, "approved", answer=note.strip(), by=by, now=self.s.clock.now()):
-                raise HumanError(f"{r.id} is already closed")
+                raise AlreadyClosed(self.get(r.id))
             job = self._enqueue(r.project, r.subject, "pm", payload, f"human:{r.id}")
             self.repo.set_next_job(r.id, job.id)
             self._emit(ev.HUMAN_APPROVED, r.project, r.subject, role="pm", job_id=job.id, request=r.id, by=by)
@@ -189,13 +271,26 @@ class HumanService:
 
     def dismiss(self, ref: str, note: str = "", *, by: str = "human") -> None:
         """Close the request without running anything (solved by hand, or abandoned)."""
-        r = self.get(ref)
+        r = self._open(ref)
         with self.s.store.db.tx():
             if not self.repo.close(r.id, "dismissed", answer=note.strip(), by=by, now=self.s.clock.now()):
-                raise HumanError(f"{r.id} is already closed")
+                raise AlreadyClosed(self.get(r.id))
             self._emit(ev.HUMAN_DISMISSED, r.project, r.subject, request=r.id, cause=r.cause, by=by)
 
     # -- helpers
+    def _project(self, name: str) -> ProjectRef:
+        try:
+            return self.cfg.project(name)
+        except ConfigError as e:
+            raise NotFound(str(e)) from e
+
+    def _open(self, ref: str) -> HumanRequest:
+        """The request to decide. Checked before anything else, so the loser of a race learns it lost."""
+        r = self.get(ref)
+        if r.state != "open":
+            raise AlreadyClosed(r)
+        return r
+
     def _job(self, r: HumanRequest) -> Job | None:
         get = getattr(self.s.queue, "get", None)  # not in the port: a stage run by hand has no stored job
         try:
@@ -219,7 +314,7 @@ class HumanService:
     def _worktree(self, r: HumanRequest) -> Path:
         job = self._job(r)
         wt = Path(str(job.payload["worktree"])) if job and job.payload.get("worktree") else None
-        return wt if wt and wt.is_dir() else self.cfg.project(r.project).repo_path
+        return wt if wt and wt.is_dir() else self._project(r.project).repo_path
 
     def _budget_level(self, r: HumanRequest) -> tuple[str, str, str]:
         """The level that denied the run, else the feature's."""
