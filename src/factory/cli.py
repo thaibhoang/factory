@@ -32,6 +32,7 @@ from factory.ids import new_id
 from factory.models import Job
 from factory.plugins import PluginError
 from factory.ports import Outage
+from factory.web.cli import app as web_app
 
 if TYPE_CHECKING:
     from factory.human import HumanService
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 app = typer.Typer(
     help="Self-hosted multi-agent software factory.", no_args_is_help=True, pretty_exceptions_enable=False
 )
+app.add_typer(web_app, name="web")
 _state: dict[str, str | None] = {"config": None}
 
 
