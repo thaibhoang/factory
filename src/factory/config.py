@@ -67,6 +67,7 @@ class ProjectConfig(_Strict):
     repo_path: Path
     base_branch: str = "main"
     stack: str = ""
+    approve_spec: bool = True  # a human approves every feature's spec before pm plans it (`factory approve`)
 
 
 class RoleConfig(_Strict):

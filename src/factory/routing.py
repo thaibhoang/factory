@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from factory.models import HUMAN, SYSTEM
 
+SPEC_READY = frozenset({("gate_spec", "approved"), ("ba", "spec_ready")})  # the spec leaves the spec phase
 REVIEWED_FROM = "$reviewed.from"  # gate_plan sends changes back to whoever asked for the review
 SAME_ROLE = "$same"  # system verify_failed goes back to the author role
 NEEDS_HUMAN = "needs_human"

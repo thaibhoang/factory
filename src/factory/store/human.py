@@ -11,6 +11,7 @@ from factory import events as ev
 from factory.models import Event, HumanRequest, feature_of
 from factory.store.db import Database
 
+SPEC_CAUSE = "approve_spec"  # a spec waiting for a human; not an escalation
 _TOP = "CAST(substr({col}, 6) AS INTEGER)"
 
 
@@ -49,6 +50,13 @@ class HumanRepo:
         reason = str(e.data.get("reason") or e.data.get("error") or "")
         data = {k: v for k, v in e.data.items() if k not in ("cause", "reason")}
         with self.db.tx() as c:
+            if (
+                e.kind == ev.JOB_DEAD
+                and c.execute(
+                    "SELECT 1 FROM human_requests WHERE job_id=? AND cause=?", (e.job_id, SPEC_CAUSE)
+                ).fetchone()
+            ):
+                return  # the stage did its work: the spec already waits (or waited) for the human
             c.execute(
                 "INSERT INTO human_requests(id, project, subject, role, cause, reason, data, run_id, job_id,"
                 " created_at) VALUES (?,?,?,?,?,?,?,?,?,?)"
@@ -84,7 +92,7 @@ class HumanRepo:
         return [_request(r) for r in rows]
 
     def close(self, rid: str, state: str, *, answer: str, by: str, now: datetime) -> bool:
-        """open → answered | dismissed. False when somebody else closed it first."""
+        """open → answered | approved | dismissed. False when somebody else closed it first."""
         with self.db.tx() as c:
             n = c.execute(
                 "UPDATE human_requests SET state=?, answer=?, closed_by=?, closed_at=?"
@@ -100,11 +108,21 @@ class HumanRepo:
     def answers(self, project: str, subject: str) -> list[HumanRequest]:
         """Answers that bind work on `subject`: its own and, for a task, its feature's (oldest first)."""
         rows = self.db.query(
-            "SELECT * FROM human_requests WHERE project=? AND subject IN (?, ?) AND state='answered'"
+            "SELECT * FROM human_requests WHERE project=? AND subject IN (?, ?)"
+            " AND state IN ('answered', 'approved')"
             " AND answer <> '' ORDER BY closed_at, id",
             (project, subject, feature_of(subject) or subject),
         )
         return [_request(r) for r in rows]
+
+    def spec_approved(self, project: str, feature: str) -> bool:
+        """The newest approval request of the feature was approved (a rewritten spec needs a new one)."""
+        rows = self.db.query(
+            "SELECT state FROM human_requests WHERE project=? AND subject=? AND cause=?"
+            " ORDER BY created_at DESC, id DESC LIMIT 1",
+            (project, feature, SPEC_CAUSE),
+        )
+        return bool(rows) and rows[0]["state"] == "approved"
 
     # -- budget grants
     def grant(

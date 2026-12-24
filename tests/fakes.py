@@ -162,7 +162,7 @@ def make_config(tmp_path: Path, **user: Any) -> FactoryConfig:
     repo.mkdir(exist_ok=True)
     data: dict[str, Any] = {
         "state_dir": str(tmp_path / "state"),
-        "projects": {"demo": {"repo_path": str(repo), "stack": "go"}},
+        "projects": {"demo": {"repo_path": str(repo), "stack": "go", "approve_spec": False}},
     }
     data.update(user)
     return config_from_dict(data, base_dir=tmp_path)

@@ -35,8 +35,9 @@ from factory.models import (
 )
 from factory.ports import HandoffError, StreamAction, StreamCallback
 from factory.progress import visits_without_progress
-from factory.routing import NEEDS_HUMAN
+from factory.routing import NEEDS_HUMAN, SPEC_READY
 from factory.services import Services
+from factory.store.human import SPEC_CAUSE
 
 log = logging.getLogger(__name__)
 
@@ -163,6 +164,9 @@ class Orchestrator:
         if job.kind != "stage" or not job.role:
             raise ValueError(f"run_stage needs a stage job with a role, got kind={job.kind} role={job.role}")
         project = self.cfg.project(job.project)
+        waiting = self._already_waiting(job)
+        if waiting is not None:
+            return waiting
         worktree = Path(job.payload.get("worktree") or project.repo_path)
         plan = self._plan(job, project, worktree)
         self._emit(ev.RUN_PLANNED, plan, job, model=plan.model, effort=plan.effort, max_turns=plan.max_turns)
@@ -255,6 +259,8 @@ class Orchestrator:
         self.s.store.runs.set_handoff(plan.run_id, handoff.id)
 
         next_role = ctxp.route(project, worktree, handoff)
+        if next_role != HUMAN and self._needs_spec_approval(project.name, handoff):
+            return self._ask_approval(plan, job, handoff)
         self._emit(ev.ROUTE_DECIDED, plan, job, handoff_id=handoff.id, next_role=next_role)
         if next_role == HUMAN:
             asked = handoff.status == NEEDS_HUMAN or (bool(handoff.open) and plan.role == "pm")
@@ -279,6 +285,43 @@ class Orchestrator:
             status="verify_failed" if verify_failed else "routed",
             enqueued=enqueued,
         )
+
+    # -- spec approval
+    def _needs_spec_approval(self, project: str, h: Handoff) -> bool:
+        """A finished spec always waits for the human. `pm` may not go on either while the feature has no
+        approved spec (it can get there without one, e.g. to look at the BA's open questions)."""
+        if not self.cfg.projects[project].approve_spec or not FEATURE_RE.match(h.subject):
+            return False
+        if (h.from_role, h.status) in SPEC_READY:
+            return True
+        return h.from_role == "pm" and not self.s.store.human.spec_approved(project, h.subject)
+
+    def _ask_approval(self, plan: RunPlan, job: Job, h: Handoff) -> StageResult:
+        """Stop here: nothing is enqueued, the human's `approve` (or `answer`) enqueues the next stage."""
+        with self.s.store.db.tx():
+            self._emit(ev.ROUTE_DECIDED, plan, job, handoff_id=h.id, next_role=HUMAN)
+            self._emit(
+                ev.APPROVAL_REQUESTED,
+                plan,
+                job,
+                cause=SPEC_CAUSE,
+                reason=f"the spec of {plan.subject} is ready for your approval",
+                handoff_id=h.id,
+                questions=list(h.open),
+                worktree=str(plan.worktree),
+            )
+        return self._human(plan, h.id, "waiting")
+
+    def _already_waiting(self, job: Job) -> StageResult | None:
+        """A re-run (crash before the job completed) of the job that asked for an approval does nothing."""
+        for e in self.s.store.events.list(
+            kind=ev.APPROVAL_REQUESTED, project=job.project, subject=job.subject
+        ):
+            if e.job_id == job.id:
+                return StageResult(
+                    run_id=e.run_id, handoff_id=e.data["handoff_id"], next_role=HUMAN, status="waiting"
+                )
+        return None
 
     def _plan_run(self, plan: RunPlan, ctx: StageCtx, job: Job) -> RunPlan | StageResult:
         try:

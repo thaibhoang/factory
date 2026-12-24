@@ -51,6 +51,7 @@ projects:
     repo_path: /srv/repos/demo
     base_branch: main
     stack: go
+    # approve_spec: true      # you approve each spec before planning (`factory inbox` / `approve`); false = no stop
 
 # Per-role overrides of defaults.yaml (merged per key). Keys: model, effort, max_turns, timeout_s,
 # max_cost_usd, allowed_tools. Roles: ba, pm, tech, dev, gate_spec, gate_plan, gate_code, qa.

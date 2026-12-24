@@ -210,7 +210,8 @@ class Event(_Frozen):
 
 
 class HumanRequest(_Frozen):
-    """Something only a human can move on: an escalation or a dead job (`cause`: ESCALATION_CAUSES | dead)."""
+    """Something only a human can move on: an escalation, a dead job or a spec to approve
+    (`cause`: ESCALATION_CAUSES | dead | approve_spec)."""
 
     id: str
     project: str
@@ -221,7 +222,7 @@ class HumanRequest(_Frozen):
     data: dict[str, Any] = Field(default_factory=dict)  # the event's data: questions, status, to, worktree, …
     run_id: str | None = None
     job_id: str | None = None
-    state: Literal["open", "answered", "dismissed"] = "open"
+    state: Literal["open", "answered", "approved", "dismissed"] = "open"
     created_at: datetime
     answer: str | None = None
     closed_by: str | None = None
@@ -272,5 +273,5 @@ class StageResult(_Frozen):
     run_id: str | None
     handoff_id: str | None
     next_role: str | None
-    status: Literal["routed", "escalated", "denied", "verify_failed", "done"]
+    status: Literal["routed", "escalated", "denied", "verify_failed", "waiting", "done"]
     enqueued: list[str] = Field(default_factory=list)

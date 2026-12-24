@@ -191,6 +191,18 @@ def answer(
 
 
 @app.command()
+def approve(
+    request: Annotated[str, typer.Argument(help="Request id or its last characters.")],
+    note: Annotated[str, typer.Argument(help="Optional remark for the later stages; `-` reads stdin.")] = "",
+) -> None:
+    """Approve a spec: planning starts. To ask for changes instead, use `answer`."""
+    svc = _human()
+    with _human_errors():
+        job = svc.approve(request, _text(note), by=getuser())
+    typer.echo(f"{job.subject} approved, goes on at {job.role} ({job.id})")
+
+
+@app.command()
 def dismiss(
     request: Annotated[str, typer.Argument(help="Request id or its last characters.")],
     note: Annotated[str, typer.Argument()] = "",

@@ -12,6 +12,9 @@ HANDOFF_ACCEPTED = "handoff.accepted"  # data: handoff_id, status, to, findings 
 HANDOFF_INVALID = "handoff.invalid"
 ROUTE_DECIDED = "route.decided"
 ESCALATED = "escalated"  # data: cause (orchestrator.ESCALATION_CAUSES), reason; opens a human request
+# a spec waits for a human: data cause (store.human.SPEC_CAUSE), reason, handoff_id, questions, worktree; opens a
+# human request. Not an escalation.
+APPROVAL_REQUESTED = "approval.requested"
 TASK_DONE = "task.done"
 FEATURE_DONE = "feature.done"  # every task done (and merged, with a merge queue): the pm join job starts
 HOOK_ERROR = "hook.error"
@@ -22,6 +25,7 @@ JOB_FAILED = "job.failed"
 JOB_DEAD = "job.dead"  # data: error, attempts (out of attempts: reaped lease or failed retry)
 FEATURE_SUBMITTED = "feature.submitted"  # data: by
 HUMAN_ANSWERED = "human.answered"  # role: who resumes; data: request, cause, by, add_budget
+HUMAN_APPROVED = "human.approved"  # role: who goes on; data: request, by
 HUMAN_DISMISSED = "human.dismissed"  # data: request, cause, by
 BUDGET_EXCEEDED = "budget.exceeded"
 LOOP_DETECTED = "loop.detected"

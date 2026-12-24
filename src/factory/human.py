@@ -18,8 +18,10 @@ from factory.models import HUMAN, ROLES, Event, HumanRequest, Job, feature_of
 from factory.orchestrator import JOIN_KEY
 from factory.routing import APPROVING
 from factory.services import Services
+from factory.store.human import SPEC_CAUSE
+from factory.system import GitError
 
-NEEDS_TEXT = frozenset({"needs_human", "rounds"})  # resuming these without new information only loops
+NEEDS_TEXT = frozenset({"needs_human", "rounds", SPEC_CAUSE})  # resuming these without new information only loops
 _FEAT_FILE = re.compile(r"^FEAT-(\d{3,})")
 
 
@@ -30,6 +32,8 @@ class HumanError(ValueError):
 def resume_role(r: HumanRequest) -> str | None:
     """Who continues after an answer: the stage that stopped, except after `rounds`, where the stopped stage
     did its job and the work goes on to whoever its handoff names."""
+    if r.cause == SPEC_CAUSE:
+        return "ba"  # an answer (not an approval) asks for a changed spec
     if r.cause != "rounds" or r.data.get("status") in APPROVING:
         return r.role  # an approval may fan out: re-running the gate is the safe way to do that
     if r.data.get("questions") and r.role != "pm":
@@ -106,7 +110,18 @@ class HumanService:
             ],
             "cost_usd": round(self.s.store.runs.feature_cost(r.project, feature), 4),
             "worktree": str(wt),
+            **({"to_review": self._to_review(r, wt)} if r.cause == SPEC_CAUSE else {}),
         }
+
+    def _to_review(self, r: HumanRequest, wt: Path) -> list[str]:
+        """Files the feature changed so far: the spec, by absolute path."""
+        project = self.cfg.project(r.project)
+        if wt == project.repo_path:
+            return []  # the feature worktree is gone (or was never made): nothing to compare
+        try:
+            return [str(wt / f) for f in self.s.git.changed_files(wt, project.base_branch)]
+        except GitError as e:
+            return [f"(git: {e})"]
 
     # -- answer / dismiss
     def answer(
@@ -149,6 +164,22 @@ class HumanService:
                 cause=r.cause,
                 by=by,
                 add_budget=add_budget,
+            )
+        return job
+
+    def approve(self, ref: str, note: str = "", *, by: str = "human") -> Job:
+        """Approve a spec: `pm` goes on. A note reaches every later stage, like an answer."""
+        r = self.get(ref)
+        if r.cause != SPEC_CAUSE:
+            raise HumanError(f"{r.id} is not a spec to approve ({r.cause}): use answer or dismiss")
+        payload = self._payload(r, same_role=r.role == "pm")
+        with self.s.store.db.tx():
+            if not self.repo.close(r.id, "approved", answer=note.strip(), by=by, now=self.s.clock.now()):
+                raise HumanError(f"{r.id} is already closed")
+            job = self._enqueue(r.project, r.subject, "pm", payload, f"human:{r.id}")
+            self.repo.set_next_job(r.id, job.id)
+            self._emit(
+                ev.HUMAN_APPROVED, r.project, r.subject, role="pm", job_id=job.id, request=r.id, by=by
             )
         return job
 
