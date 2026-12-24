@@ -316,6 +316,10 @@ class SqliteQueue:
     def jobs(self, *, state: str | None = None) -> list[Job]:
         return self.repo.jobs(state=state)
 
+    def live(self, project: str | None = None) -> list[Job]:
+        """All queued and leased jobs, without the limit of `jobs()`."""
+        return self.repo.live(project)
+
     def status(self) -> dict[str, object]:
         c = self.repo.leased_counts()
         queued = self.repo.jobs(state="queued")

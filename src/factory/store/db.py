@@ -39,6 +39,7 @@ class Database:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._reading = False  # inside `snapshot()`
         self.conn = sqlite3.connect(
             str(path), isolation_level=None, check_same_thread=False, timeout=BUSY_TIMEOUT_MS / 1000
         )
@@ -92,6 +93,8 @@ class Database:
     def tx(self) -> Iterator[sqlite3.Connection]:
         """Write transaction (BEGIN IMMEDIATE). Nested calls join the outer transaction."""
         with self._lock:
+            if self._reading:  # joining the read transaction would silently lose the write
+                raise RuntimeError("tx() inside snapshot(): a snapshot only reads")
             if self.conn.in_transaction:
                 yield self.conn
                 return
@@ -102,6 +105,22 @@ class Database:
                 self.conn.execute("ROLLBACK")
                 raise
             self.conn.execute("COMMIT")
+
+    @contextmanager
+    def snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Read transaction: every query inside sees one state of the database. Inside a transaction it
+        joins it. `tx()` inside raises. Keep it short (it holds the lock): no git, no other I/O."""
+        with self._lock:
+            if self.conn.in_transaction:
+                yield self.conn
+                return
+            self.conn.execute("BEGIN")
+            self._reading = True
+            try:
+                yield self.conn
+            finally:
+                self._reading = False
+                self.conn.execute("ROLLBACK")
 
     def query(self, sql: str, params: tuple[object, ...] | dict[str, object] = ()) -> list[sqlite3.Row]:
         with self._lock:

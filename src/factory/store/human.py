@@ -33,6 +33,18 @@ class HumanRepo:
             n = max(n, int(r[0]["n"] or 0))
         return n
 
+    def seen_features(self, project: str) -> list[str]:
+        """Every FEAT id the factory has seen in the project (submitted, or run by hand, also as one of its
+        tasks), highest number first."""
+        rows = self.db.query(
+            "SELECT id AS subject FROM features WHERE project=:p"
+            " UNION SELECT subject FROM events WHERE project=:p"
+            " UNION SELECT subject FROM runs WHERE project=:p",
+            {"p": project},
+        )
+        found = {f for r in rows if (f := feature_of(str(r["subject"] or "")))}
+        return sorted(found, key=lambda f: (int(f.removeprefix("FEAT-")), f), reverse=True)
+
     def add_feature(self, project: str, fid: str, request: str, *, by: str, now: datetime) -> None:
         with self.db.tx() as c:
             c.execute(

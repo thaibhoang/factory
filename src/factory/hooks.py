@@ -13,7 +13,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from factory.models import AgentResult, Event, Finding, GateOutcome, Handoff, Job, ProjectRef, RunPlan
+from factory.models import (
+    AgentResult,
+    DaySpend,
+    Event,
+    Finding,
+    GateOutcome,
+    Handoff,
+    Job,
+    ProjectRef,
+    RunPlan,
+)
 from factory.ports import CONTINUE, Kill, Outage, StreamAction
 
 if TYPE_CHECKING:
@@ -46,6 +56,7 @@ PlanRunHook = Callable[[RunPlan, StageCtx], RunPlan]
 OnStreamHook = Callable[[RunPlan, dict[str, Any]], StreamAction]
 AfterAgentHook = Callable[[StageCtx, AgentResult, Handoff | None], GateOutcome | None]
 OnEventHook = Callable[[Event], None]
+DaySpendFn = Callable[[], DaySpend]
 ProviderFn = Callable[["FactoryConfig", "Deps"], Any]
 
 PROVIDER_KINDS = ("sandbox", "queue", "context", "runner", "worker")
@@ -61,6 +72,7 @@ class HookRegistry:
         self._on_stream: list[OnStreamHook] = []
         self._after_agent: list[AfterAgentHook] = []
         self._on_event: list[OnEventHook] = []
+        self._day_spend: DaySpendFn | None = None
         self._providers: dict[str, dict[str, ProviderFn]] = {k: {} for k in PROVIDER_KINDS}
 
     # -- registration
@@ -91,6 +103,14 @@ class HookRegistry:
     @property
     def has_on_stream(self) -> bool:
         return bool(self._on_stream)
+
+    def set_day_spend(self, fn: DaySpendFn) -> None:
+        """Who knows today's spending and limit (the cost block). `fn` only reads the database."""
+        self._day_spend = fn
+
+    def day_spend(self) -> DaySpend | None:
+        """None when nobody registered."""
+        return self._day_spend() if self._day_spend else None
 
     # -- dispatch
     def run_plan_run(self, plan: RunPlan, ctx: StageCtx) -> RunPlan:
