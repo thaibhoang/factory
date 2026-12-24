@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
+from typer.testing import CliRunner
 
 from factory import events as ev
+from factory.cli import app
 from factory.contexts.ctxkit import CtxkitContext
 from factory.human import HumanError, HumanService
 from factory.models import Event, Handoff, HumanRequest, Job, ProjectRef, StageResult
@@ -15,8 +19,11 @@ from factory.orchestrator import Orchestrator
 from factory.progress import visits_without_progress
 from factory.runners.fake import FakeRunner
 from factory.services import Services
+from factory.store import Store
 from factory.store.trace import TraceRepo
 from factory.trace.metrics import report
+from factory.worker import run_next
+from tests.fakes import FakeClock, make_config, make_services
 from tests.helpers import ho, stage_job
 
 F = "FEAT-001"
@@ -190,3 +197,41 @@ def test_ctxkit_never_finishes(tmp_path: Path) -> None:
     project = ProjectRef(name="demo", repo_path=tmp_path)
     handoff = Handoff(subject=F, from_role="pm", to_role="human", status="done")
     assert ctx.finishes(project, tmp_path, handoff) is False
+
+
+def test_ready_request_through_worker_and_cli(tmp_path: Path) -> None:
+    """AC5, AC6, AC8 end to end: the worker completes the job, the CLI shows and dismisses the request."""
+    (tmp_path / "repo").mkdir()
+    doc = {
+        "state_dir": "./state",
+        "plugins": ["factory.queue"],
+        "queue": {"kind": "sqlite"},
+        "projects": {"demo": {"repo_path": "./repo", "stack": "go"}},
+    }
+    conf = tmp_path / "factory.yaml"
+    conf.write_text(yaml.safe_dump(doc))
+
+    def cli(*args: str) -> str:
+        res = CliRunner().invoke(app, ["--config", str(conf), *args])
+        assert res.exit_code == 0, res.output
+        return res.output
+
+    cfg = make_config(tmp_path)
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    store = Store.open(tmp_path / "state/factory.db")
+    runner = FakeRunner().add("qa", ho(F, "qa", "pm", "done"), subject=F).add("pm", DONE, subject=F)
+    services = make_services(tmp_path, cfg, store=store, clock=FakeClock(), runner=runner)
+    o = Orchestrator(cfg, services)
+    o.run_stage(stage_job(F, "qa"))
+    while run_next(o)[0]:
+        pass
+    (done,) = [e for e in _events(services, ev.JOB_DONE) if e.role == "pm"]
+    assert done.data["status"] == "done"
+    store.close()
+
+    (item,) = json.loads(cli("inbox", "--json"))
+    assert (item["cause"], item["role"], item["subject"]) == ("feature_ready", "pm", F)
+    for out in (cli("inbox"), cli("show", item["id"])):
+        assert "feature_ready" in out and f"ctx/{F}" in out
+    cli("dismiss", item["id"], "merged")
+    assert "nothing waits" in cli("inbox")
