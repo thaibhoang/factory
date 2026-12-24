@@ -63,8 +63,8 @@ Projects with `context: ctxkit` have no `done` and get no ready request.
 
 ## Web UI and API
 
-`factory web` serves a browser UI (log in, inbox, decide, submit) and, under `/api`, an HTTP API with a login
-that also has the feature list and pause. It needs the sqlite queue.
+`factory web` serves a browser UI (log in, inbox, decide, submit, follow features, pause and resume) and, under
+`/api`, an HTTP API with a login. It needs the sqlite queue.
 
 1. Install the extra: `uv sync --extra web`. A later plain `uv sync` removes it again.
 2. Set the password (12 characters or more, asked twice): `factory web set-password`. Setting it again ends
@@ -76,6 +76,11 @@ that also has the feature list and pause. It needs the sqlite queue.
    it from your machine with `ssh -L 8765:127.0.0.1:8765 you@server`.
 5. Open `http://127.0.0.1:8765` in a browser and log in. Without a build that page says how to build; reload
    after building, no restart is needed.
+
+In the UI, "Tính năng" lists a project's features; a feature's page shows its request, state and a timeline of
+runs and requests. Above every view the factory state shows paused or not, an outage (reason and next try), the
+running and queued jobs and today's spending, with "Tạm dừng" (as `factory queue pause`) and "Chạy tiếp"
+(as `factory queue resume`). Both act on one press.
 
 Only `/api` paths need the session; the files of the build are served without one. For the API, log in with `POST /api/login {"password": …}`; the answer sets the session cookie, valid for 7 days. After 5
 wrong passwords login is blocked for 1 minute, doubling up to 15. Every request but GET needs an `Origin`

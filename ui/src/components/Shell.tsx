@@ -6,6 +6,7 @@ import { ErrorBoundary } from "@/components/ErrorBoundary"
 import { ErrorNote } from "@/components/ErrorNote"
 import { createQueryClient } from "@/components/query"
 import { useServices } from "@/components/services"
+import { StateArea } from "@/components/StateArea"
 import { Button } from "@/components/ui/button"
 import type { ApiError } from "@/lib/api"
 import { href, useRoute } from "@/lib/route"
@@ -58,6 +59,9 @@ export function Shell() {
               ))}
             </nav>
             <Logout />
+          </div>
+          <div className="mx-auto w-full max-w-3xl px-4 pb-4">
+            <StateArea />
           </div>
         </header>
         <main className="mx-auto w-full max-w-3xl p-4">
