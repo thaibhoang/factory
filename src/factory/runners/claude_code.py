@@ -121,9 +121,12 @@ def build_argv(
     system_prompt_file: Path | None = None,
     restrict_tools: bool = False,
     exclude_dynamic_prompt: bool = False,
+    isolate: bool = False,
 ) -> list[str]:
     """`restrict_tools`: also pass `--tools` so only the allowed built-ins are *defined* (fewer prompt
-    tokens). `exclude_dynamic_prompt`: per-worktree sections leave the system prompt (better cache reuse)."""
+    tokens). `exclude_dynamic_prompt`: per-worktree sections leave the system prompt (better cache reuse).
+    `isolate`: none of the operator's own MCP servers, claude.ai connectors, plugins and skills. Connectors
+    alone add ~150k tokens of tool definitions to every run, whatever `--tools` says."""
     argv = [binary, "-p", "--output-format", "stream-json", "--verbose"]
     argv += ["--model", req.model, "--max-turns", str(req.max_turns)]
     if req.effort:
@@ -136,6 +139,11 @@ def build_argv(
             argv += ["--tools", ",".join(builtin_tools(req.allowed_tools))]
     if exclude_dynamic_prompt:
         argv += ["--exclude-dynamic-system-prompt-sections"]
+    if isolate:
+        argv += ["--strict-mcp-config", "--setting-sources", "project,local"]
+        project_mcp = req.cwd / ".mcp.json"  # e.g. ctxkit; only when the run may use an MCP tool
+        if project_mcp.is_file() and any(t.startswith("mcp__") for t in req.allowed_tools):
+            argv += ["--mcp-config", str(project_mcp)]
     if system_prompt_file is not None:
         argv += ["--append-system-prompt-file", str(system_prompt_file)]
     argv += ["--permission-mode", permission_mode, "--no-session-persistence"]
@@ -157,6 +165,7 @@ class ClaudeCodeRunner:
         base_env: dict[str, str] | None = None,
         restrict_tools: bool = False,
         exclude_dynamic_prompt: bool = False,
+        isolate: bool = False,
     ) -> None:
         self.binary = binary
         self.permission_mode = permission_mode
@@ -166,6 +175,7 @@ class ClaudeCodeRunner:
         self.base_env = base_env
         self.restrict_tools = restrict_tools
         self.exclude_dynamic_prompt = exclude_dynamic_prompt
+        self.isolate = isolate
 
     def run(self, req: AgentRequest, on_stream: StreamCallback | None = None) -> AgentResult:
         transcript = req.transcript_path
@@ -182,6 +192,7 @@ class ClaudeCodeRunner:
             system_prompt_file=sys_file,
             restrict_tools=self.restrict_tools,
             exclude_dynamic_prompt=self.exclude_dynamic_prompt,
+            isolate=self.isolate,
         )
         env = {**(self.base_env if self.base_env is not None else os.environ), **req.env}
         stderr_path = transcript.with_suffix(".stderr.log")

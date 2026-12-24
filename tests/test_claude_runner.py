@@ -209,3 +209,18 @@ def test_wall_clock_timeout_real_process(tmp_path: Path) -> None:
     start = time.monotonic()
     res = ClaudeCodeRunner(binary=str(binary), kill_grace_s=1).run(req(tmp_path, timeout_s=0.5))
     assert res.status == "timeout" and time.monotonic() - start < 4
+
+
+def test_isolate_keeps_the_operators_connectors_out(tmp_path: Path) -> None:
+    req = AgentRequest(
+        prompt="p", cwd=tmp_path, model="sonnet", max_turns=1, timeout_s=1, allowed_tools=("Read",),
+        transcript_path=tmp_path / "t.jsonl",
+    )  # fmt: skip
+    argv = build_argv(req, isolate=True)
+    assert "--strict-mcp-config" in argv and argv[argv.index("--setting-sources") + 1] == "project,local"
+    (tmp_path / ".mcp.json").write_text("{}")
+    assert "--mcp-config" not in build_argv(req, isolate=True)  # this run may not use MCP tools anyway
+    ctx = req.model_copy(update={"allowed_tools": ("Read", "mcp__ctxkit")})
+    argv = build_argv(ctx, isolate=True)
+    assert argv[argv.index("--mcp-config") + 1] == str(tmp_path / ".mcp.json")
+    assert "--strict-mcp-config" not in build_argv(ctx)

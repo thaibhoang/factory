@@ -74,6 +74,7 @@ def _claude_code(cfg: FactoryConfig, d: Deps) -> Any:
         extra_args=r.extra_args,
         restrict_tools=r.restrict_tools,
         exclude_dynamic_prompt=r.exclude_dynamic_prompt,
+        isolate=r.isolate,
     )
 
 
