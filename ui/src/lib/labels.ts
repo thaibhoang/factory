@@ -1,0 +1,19 @@
+// Vietnamese names of the causes of a request (`ESCALATION_CAUSES` and the others of `HumanRequest`).
+const CAUSES: Record<string, string> = {
+  needs_human: "Cần người quyết định",
+  max_visits: "Một bước đã chạy quá số lần cho phép",
+  rounds: "Quá số vòng sửa",
+  denied: "Lượt chạy bị từ chối",
+  overflow: "Ngữ cảnh quá lớn",
+  no_handoff: "Không có bàn giao",
+  after_agent: "Lỗi sau khi agent chạy xong",
+  submit: "Bàn giao bị từ chối",
+  merge: "Gộp nhánh thất bại",
+  dead: "Công việc đã hỏng hẳn",
+  approve_spec: "Duyệt đặc tả",
+  feature_ready: "Tính năng đã sẵn sàng",
+}
+
+export function causeLabel(cause: string): string {
+  return Object.hasOwn(CAUSES, cause) ? CAUSES[cause]! : cause
+}

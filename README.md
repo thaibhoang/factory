@@ -63,7 +63,7 @@ systemd: `deploy/factory-worker.service` (see `docs/OPERATIONS.md`).
 | trace | `trace report [--by role\|model\|feature\|task\|day] [--since] [--json]`, `trace run RUN_ID`, `trace export` |
 | sandbox | `sandbox build-images`, `sandbox doctor`, `sandbox reap` |
 | queue | `queue pause` / `resume` (kill switch), `queue status`, `queue cancel JOB`, `queue reap`, `queue mark-merged PROJECT TASK` |
-| web | `web` (API server with login), `web set-password` (see OPERATIONS "Web API") |
+| web | `web` (browser UI and API with login), `web set-password` (see OPERATIONS "Web UI and API") |
 | evals | `evals run --suite smoke --variant NAME [--fake] [--config VARIANT.yaml]`, `evals compare A B`, `evals list` |
 | learning | `learning mine`, `learning list`, `learning accept ID` (prints the patch, applies nothing), `learning reject ID` |
 

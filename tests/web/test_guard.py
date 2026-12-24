@@ -62,11 +62,6 @@ def _refused(response: Any, status: int, code: str) -> None:
         ("GET", "/api/login"),
         ("PUT", "/api/login"),
         ("POST", "/api/login/"),
-        ("GET", "/"),
-        ("GET", "/nothing"),
-        ("GET", "/docs"),
-        ("GET", "/redoc"),
-        ("GET", "/openapi.json"),
     ],
 )
 @pytest.mark.parametrize("cookie", [None, "unknown"])
@@ -82,6 +77,28 @@ def test_everything_but_login_needs_a_session(
     assert r.status_code == 401
     if method != "HEAD":
         _refused(r, 401, "no_session")
+    assert not touched and not service.method_calls
+
+
+@pytest.mark.parametrize(
+    "path,status",
+    [("/", 200), ("/nothing", 404), ("/docs", 404), ("/redoc", 404), ("/openapi.json", 404)],
+)
+@pytest.mark.parametrize("cookie", [None, "unknown"])
+def test_outside_api_needs_no_session_and_reaches_no_endpoint(
+    client: TestClient,
+    touched: list[str],
+    service: MagicMock,
+    path: str,
+    status: int,
+    cookie: str | None,
+) -> None:
+    r = client.get(path, headers=_auth(cookie) if cookie else {})
+    assert r.status_code == status
+    if status == 404:
+        _refused(r, 404, "not_found")
+    else:
+        assert r.headers["content-type"].startswith("text/html")
     assert not touched and not service.method_calls
 
 
@@ -181,8 +198,8 @@ def test_foreign_host_names_are_refused(
     ],
 )
 def test_the_host_option_adds_only_itself(auth: Auth, bound: str, host: str, allowed: bool) -> None:
-    client = TestClient(Guard(MagicMock(), auth, host=bound), base_url=BASE)
-    r = client.get("/", headers={"Host": host})
+    client = TestClient(Guard(MagicMock(), auth, host=bound, pages=MagicMock()), base_url=BASE)
+    r = client.get("/api/session", headers={"Host": host})
     assert r.status_code == (401 if allowed else 400)
 
 
