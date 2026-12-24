@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from factory.human import HumanService
 from factory.orchestrator import Orchestrator
+from factory.runners.fake import FakeRunner
 from factory.web.app import create_app
 from factory.web.auth import Auth
 from tests.cost.helpers import PLUGINS, turn
@@ -25,6 +26,7 @@ def test_submit_run_answer_and_read_over_http(tmp_path: Path) -> None:
     s = make_services(tmp_path, cfg)
     orch = Orchestrator(cfg, s)
     fake = s.runner
+    assert isinstance(fake, FakeRunner)
     svc = HumanService(cfg, s)
     auth = Auth(s.store.db, s.clock)
     auth.set_password(PASSWORD)
