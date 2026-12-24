@@ -136,6 +136,13 @@ def _text(value: str) -> str:
     return sys.stdin.read() if value == "-" else value
 
 
+def _whoami() -> str:
+    try:
+        return getuser()
+    except (KeyError, OSError):  # a container uid without a passwd entry and no $USER
+        return "human"
+
+
 @app.command()
 def submit(
     project: Annotated[str, typer.Argument()],
@@ -145,7 +152,7 @@ def submit(
     """Give the factory a new feature (starts at the ba stage)."""
     svc = _human()
     with _human_errors():
-        fid, job = svc.submit(project, _text(request), by=getuser(), priority=priority)
+        fid, job = svc.submit(project, _text(request), by=_whoami(), priority=priority)
     typer.echo(f"{fid} queued ({job.id})")
 
 
@@ -186,7 +193,7 @@ def answer(
     """Answer a request: the work resumes and every later stage sees the answer."""
     svc = _human()
     with _human_errors():
-        job = svc.answer(request, _text(text), by=getuser(), role=role, add_budget=add_budget)
+        job = svc.answer(request, _text(text), by=_whoami(), role=role, add_budget=add_budget)
     typer.echo(f"{job.subject} resumes at {job.role} ({job.id})")
 
 
@@ -198,7 +205,7 @@ def dismiss(
     """Close a request without running anything (you solved it by hand, or drop the work)."""
     svc = _human()
     with _human_errors():
-        svc.dismiss(request, note, by=getuser())
+        svc.dismiss(request, note, by=_whoami())
     typer.echo("dismissed")
 
 

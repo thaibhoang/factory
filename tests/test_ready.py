@@ -10,7 +10,7 @@ import pytest
 from factory import events as ev
 from factory.contexts.ctxkit import CtxkitContext
 from factory.human import HumanError, HumanService
-from factory.models import Event, HumanRequest, Job, StageResult
+from factory.models import Event, Handoff, HumanRequest, Job, ProjectRef, StageResult
 from factory.orchestrator import Orchestrator
 from factory.progress import visits_without_progress
 from factory.runners.fake import FakeRunner
@@ -174,7 +174,7 @@ def test_repeated_finding_wins_over_done(orch: Orchestrator, svc: HumanService) 
     finding = {"id": "F1", "sev": "blocker", "msg": "broken", "ref": "AC1"}
     for _ in range(3):
         text = ho(F, "gate_code", "dev", "changes_requested", findings=[finding])
-        orch.s.runner.add("gate_code", text, subject=F)  # type: ignore[attr-defined]
+        _runner(orch).add("gate_code", text, subject=F)
         orch.run_stage(stage_job(F, "gate_code"))
     _runner(orch).add("qa", ho(F, "qa", "pm", "done"), subject=F)
     orch.run_stage(stage_job(F, "qa").model_copy(update={"id": "J-qa-2"}))
@@ -187,4 +187,6 @@ def test_repeated_finding_wins_over_done(orch: Orchestrator, svc: HumanService) 
 
 def test_ctxkit_never_finishes(tmp_path: Path) -> None:
     ctx = object.__new__(CtxkitContext)  # needs no instance state (ctxkit is optional)
-    assert ctx.finishes(None, tmp_path, None) is False  # type: ignore[arg-type]
+    project = ProjectRef(name="demo", repo_path=tmp_path)
+    handoff = Handoff(subject=F, from_role="pm", to_role="human", status="done")
+    assert ctx.finishes(project, tmp_path, handoff) is False

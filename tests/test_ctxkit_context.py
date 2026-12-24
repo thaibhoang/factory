@@ -9,18 +9,18 @@ from typing import Any
 
 import pytest
 
-ctxkit = pytest.importorskip("ctxkit")
+from factory import events as ev
+from factory.contexts.ctxkit import CtxkitContext
+from factory.contexts.null import NullContext
+from factory.handoff import synthetic_handoff
+from factory.models import AgentRequest, AgentResult, Finding, GateOutcome, Handoff, ProjectRef
+from factory.orchestrator import Orchestrator
+from factory.runners.fake import FakeRunner
+from factory.store import Store
+from tests.fakes import FakeClock, make_config, make_services
+from tests.helpers import ho, stage_job
 
-from factory import events as ev  # noqa: E402
-from factory.contexts.ctxkit import CtxkitContext  # noqa: E402
-from factory.contexts.null import NullContext  # noqa: E402
-from factory.handoff import synthetic_handoff  # noqa: E402
-from factory.models import AgentRequest, AgentResult, Finding, GateOutcome, Handoff, ProjectRef  # noqa: E402
-from factory.orchestrator import Orchestrator  # noqa: E402
-from factory.runners.fake import FakeRunner  # noqa: E402
-from factory.store import Store  # noqa: E402
-from tests.fakes import FakeClock, make_config, make_services  # noqa: E402
-from tests.helpers import ho, stage_job  # noqa: E402
+ctxkit = pytest.importorskip("ctxkit")
 
 CTXKIT = str(Path(sys.executable).parent / "ctxkit")
 
