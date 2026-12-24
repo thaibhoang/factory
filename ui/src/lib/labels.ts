@@ -17,3 +17,15 @@ const CAUSES: Record<string, string> = {
 export function causeLabel(cause: string): string {
   return Object.hasOwn(CAUSES, cause) ? CAUSES[cause]! : cause
 }
+
+const FEATURE_STATES: Record<string, string> = {
+  waiting: "Đang chờ bạn",
+  running: "Đang chạy",
+  queued: "Đang xếp hàng",
+  finished: "Đã xong",
+  stopped: "Đã dừng",
+}
+
+export function featureStateLabel(state: string): string {
+  return Object.hasOwn(FEATURE_STATES, state) ? FEATURE_STATES[state]! : state
+}

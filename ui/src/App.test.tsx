@@ -72,7 +72,7 @@ test("the navigation offers the existing views and moves the focus to the headin
   const { user } = renderApp("")
   const first = await heading("Hộp thư")
   expect(document.activeElement).not.toBe(first)
-  expect(screen.getAllByRole("link").map((a) => a.textContent)).toEqual(["Hộp thư", "Yêu cầu mới"])
+  expect(screen.getAllByRole("link").map((a) => a.textContent)).toEqual(["Hộp thư", "Tính năng", "Yêu cầu mới"])
   await user.click(screen.getByRole("link", { name: "Yêu cầu mới" }))
   const next = await heading("Yêu cầu mới")
   expect(document.activeElement).toBe(next)

@@ -65,6 +65,42 @@ export type RequestDetails = {
   review: Review | null
 }
 
+export type FeatureState = "waiting" | "running" | "queued" | "finished" | "stopped"
+
+/** `request` and `cause` are set for a waiting feature only. */
+export type Stage = { subject: string; role: string | null; request: string | null; cause: string | null }
+
+export type Feature = {
+  feature: string
+  request: string | null
+  cost_usd: number
+  state: FeatureState
+  stages: Stage[]
+}
+
+export type Run = {
+  subject: string
+  role: string
+  model: string | null
+  start: string
+  /** null: not finished */
+  end: string | null
+  status: string
+  handoff_status: string | null
+  cost_usd: number | null
+}
+
+export type FeatureDetails = Feature & { runs: Run[]; requests: HumanRequest[] }
+
+export type FactoryState = {
+  paused: boolean
+  outage: { until: string; kind: string; reason: string } | null
+  jobs: { queued: number; running: number }
+  running: { project: string; subject: string; role: string | null; job: string }[]
+  today: { day: string | null; spent_usd: number | null; limit_usd: number | null }
+}
+
+export type Paused = { paused: boolean }
 export type Session = { expires_at: string }
 export type Decided = { request: string; role: string | null; job: string | null }
 export type Submitted = { feature: string }

@@ -1,4 +1,14 @@
-import { path, type Decided, type HumanRequest, type RequestDetails, type Submitted } from "@/lib/api"
+import {
+  path,
+  type Decided,
+  type FactoryState,
+  type Feature,
+  type FeatureDetails,
+  type HumanRequest,
+  type Paused,
+  type RequestDetails,
+  type Submitted,
+} from "@/lib/api"
 import { SessionStore } from "@/lib/session"
 import { Workspace } from "@/lib/workspace"
 
@@ -18,6 +28,12 @@ export function createServices() {
     dismiss: (ref: string, body: { note: string }) => call<Decided>("POST", path`/api/requests/${ref}/dismiss`, body),
     submit: (project: string, body: { key: string; request: string }) =>
       call<Submitted>("POST", path`/api/projects/${project}/features`, body),
+    features: (project: string) => call<Feature[]>("GET", path`/api/projects/${project}/features`),
+    feature: (project: string, id: string) =>
+      call<FeatureDetails>("GET", path`/api/projects/${project}/features/${id}`),
+    state: () => call<FactoryState>("GET", "/api/state"),
+    pause: () => call<Paused>("POST", "/api/pause"),
+    resume: () => call<Paused>("POST", "/api/resume"),
   }
   return { session, workspace, api }
 }
