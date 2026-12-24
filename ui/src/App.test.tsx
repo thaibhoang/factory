@@ -5,7 +5,7 @@ import { ErrorBoundary } from "@/components/ErrorBoundary"
 import { POLL } from "@/components/query"
 import { useServices } from "@/components/services"
 import { renderApp, SESSION } from "@/test/render"
-import { fail, held, noContent } from "@/test/server"
+import { fail, held, json, noContent } from "@/test/server"
 import { VIEWS } from "@/views"
 import { ReviewFiles } from "@/views/review/ReviewFiles"
 
@@ -96,7 +96,11 @@ test("logout returns to login and discards typed text", async () => {
 })
 
 test("a logout that fails says so and stays logged in", async () => {
-  const { user } = renderApp("", { "POST /api/logout": "offline" })
+  const { user } = renderApp("", {
+    "GET /api/requests": json([]),
+    "GET /api/projects": json([]),
+    "POST /api/logout": "offline",
+  })
   await heading("Hộp thư")
   await user.click(screen.getByRole("button", { name: "Đăng xuất" }))
   expect((await screen.findByRole("alert")).textContent).toContain("Chưa đăng xuất được")

@@ -35,7 +35,7 @@ Spec: `docs/specs/FEAT-003.md`. No migration, no new config, no new package, no 
   after: [T-003-02]
 - id: T-003-04
   acs: [FEAT-003.AC9, FEAT-003.AC10, FEAT-003.AC11, FEAT-003.AC14, FEAT-003.AC19]
-  code: [ui/src/views/inbox/**]
+  code: [ui/src/views/inbox/**, ui/src/App.test.tsx]
   after: [T-003-03]
 - id: T-003-05
   acs: [FEAT-003.AC9, FEAT-003.AC13, FEAT-003.AC14, FEAT-003.AC19]
@@ -177,6 +177,10 @@ several unclear pairs and back to the first.
 - Server order is oldest first: do not sort. Failed refresh with data → list plus "may be out of date"; without data →
   error. A failed project list must not hide the inbox.
 - Reason is `PlainText`; the entry links to `#/requests/{id}`.
+- `ui/src/App.test.tsx`: only the logout-failure test may change: add `json([])` mocks for `GET /api/requests` and
+  `GET /api/projects`, and the `json` import. Assertions stay as they are.
+- **Before handoff (dev and qa):** `npm ci` in `ui/` is allowed for testing; the last step before the handoff is
+  `rm -rf ui/node_modules ui/dist`. Do not change `.gitignore`, the verify block or the package files for this.
 
 ## T-003-05: files and Markdown
 - Replaces the placeholder `ReviewFiles` and keeps its contract (T-003-03). Tests render `<ReviewFiles review={…} />`
@@ -191,6 +195,8 @@ several unclear pairs and back to the first.
 - Table alignment arrives as a `style` prop: map it to classes in `th` and `td`. Do not pass `node` to the DOM. Tables
   and `pre` scroll in their own box.
 - Memoize by text: the page is read again every 10 s. Paths and reasons are text; the five reasons get Vietnamese names.
+- **Before handoff (dev and qa):** `npm ci` in `ui/` is allowed for testing; the last step before the handoff is
+  `rm -rf ui/node_modules ui/dist`. Do not change `.gitignore`, the verify block or the package files for this.
 
 ## T-003-06: request page
 - Polls until the request is closed. **Drafts are keyed by `request.id` of the answer, not by the address**, which may be
@@ -209,12 +215,16 @@ several unclear pairs and back to the first.
   `Tệp cần duyệt` with a heading for every path; one with `review.error` shows the error; another cause (`review: null`)
   has no such section. Assert only the contract of T-003-03, not file texts, and use `.txt` files in the answer, so the
   test passes before and after T-003-05 is merged.
+- **Before handoff (dev and qa):** `npm ci` in `ui/` is allowed for testing; the last step before the handoff is
+  `rm -rf ui/node_modules ui/dist`. Do not change `.gitignore`, the verify block or the package files for this.
 
 ## T-003-07: new request
 - A single configured project is preselected without writing it into the draft; the attempt gets the effective one.
 - The `FEAT-…` id stays visible until the next send. The warning follows `duplicateRisk` while typing; it does not block.
 - Tests: double click, lost answer then same text, changed text, changed back, 5xx, 401 then login, leaving and coming
   back during a send.
+- **Before handoff (dev and qa):** `npm ci` in `ui/` is allowed for testing; the last step before the handoff is
+  `rm -rf ui/node_modules ui/dist`. Do not change `.gitignore`, the verify block or the package files for this.
 
 ## Risks
 - **The policy is proven only by the owner's check** (decision 7). Known sources of violations are excluded: no Radix
