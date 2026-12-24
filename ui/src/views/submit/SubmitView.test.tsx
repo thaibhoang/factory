@@ -148,3 +148,38 @@ test("a send under way is still shown after leaving and coming back", async () =
   expect(textBox().value).toBe("")
   expect(server.count(POST)).toBe(1)
 })
+
+test("a failed project list says so with the server's message and nothing is sent", async () => {
+  const { server, user } = renderApp("#/new", { [PROJECTS]: fail(422, "invalid", "bad config") })
+  await screen.findByText("bad config", undefined, { timeout: 10_000 })
+  expect(screen.getByText("Không tải được danh sách dự án")).toBeTruthy()
+  await user.type(textBox(), "text")
+  await user.click(sendButton())
+  expect(screen.getByText("Hãy chọn dự án.")).toBeTruthy()
+  expect(sent(server.calls)).toEqual([])
+})
+
+test("an unsent form is kept when the view is left", async () => {
+  const { user } = await open({ "GET /api/requests": json([]) }, ["alpha", "beta"])
+  await user.selectOptions(projectBox(), "beta")
+  await user.type(textBox(), "draft")
+  await go("#/inbox")
+  await go("#/new")
+  await screen.findByRole("option", { name: "beta" })
+  expect(projectBox().value).toBe("beta")
+  expect(textBox().value).toBe("draft")
+})
+
+test("a send that fails while the view is left is shown on return, and is not repeated", async () => {
+  const answer = held()
+  const { server, user } = await open({ [POST]: answer.reply, "GET /api/requests": json([]) })
+  await user.type(textBox(), "slow")
+  await user.click(sendButton())
+  await go("#/inbox")
+  await act(async () => answer.release("offline"))
+  await go("#/new")
+  await screen.findByText("Chưa gửi được yêu cầu")
+  expect(textBox().value).toBe("slow")
+  expect(sendButton().disabled).toBe(false)
+  expect(server.count(POST)).toBe(1)
+})
