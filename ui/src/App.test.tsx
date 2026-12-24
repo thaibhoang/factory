@@ -31,7 +31,7 @@ test("login shows the view of the address", async () => {
   await logIn(user)
   await heading("Yêu cầu mới")
   expect(window.location.hash).toBe("#/new")
-  expect(server.calls.at(-1)?.body).toEqual({ password: "secret" })
+  expect(server.calls.find((c) => c.path === "/api/login")?.body).toEqual({ password: "secret" })
 })
 
 test("a wrong password says so, and one login is sent at a time", async () => {

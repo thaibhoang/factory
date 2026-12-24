@@ -48,7 +48,7 @@ Spec: `docs/specs/FEAT-003.md`. No migration, no new config, no new package, no 
   after: [T-003-03]
 - id: T-003-07
   acs: [FEAT-003.AC7, FEAT-003.AC8, FEAT-003.AC9, FEAT-003.AC17, FEAT-003.AC18, FEAT-003.AC19]
-  code: [ui/src/views/submit/**]
+  code: [ui/src/views/submit/**, ui/src/App.test.tsx]
   after: [T-003-03]
 ```
 
@@ -223,6 +223,9 @@ several unclear pairs and back to the first.
 - The `FEAT-…` id stays visible until the next send. The warning follows `duplicateRisk` while typing; it does not block.
 - Tests: double click, lost answer then same text, changed text, changed back, 5xx, 401 then login, leaving and coming
   back during a send.
+- `ui/src/App.test.tsx`: only the test `login shows the view of the address` may change, and only its last line: take the
+  body of the `/api/login` call (`server.calls.find((c) => c.path === "/api/login")?.body`), not of the last call, since
+  the new request view reads data after login. The expected value stays.
 - **Before handoff (dev and qa):** `npm ci` in `ui/` is allowed for testing; the last step before the handoff is
   `rm -rf ui/node_modules ui/dist`. Do not change `.gitignore`, the verify block or the package files for this.
 
