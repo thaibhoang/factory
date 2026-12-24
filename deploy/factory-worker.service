@@ -1,7 +1,7 @@
 # systemd unit for the durable worker. Install: copy to /etc/systemd/system/ (or ~/.config/systemd/user/),
 # adjust User/WorkingDirectory/paths, then `systemctl enable --now factory-worker`.
-# Pause: `factory queue pause` — workers exit (status 0) after their current jobs and stay stopped;
-# after `factory queue resume`, `systemctl start factory-worker`. Crashes (non-zero exit) are restarted.
+# Pause: `factory queue pause` — workers finish their current jobs, then wait; `factory queue resume` lets
+# them go on (no restart needed). Crashes (non-zero exit) are restarted.
 [Unit]
 Description=factory durable worker
 After=network-online.target docker.service

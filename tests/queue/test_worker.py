@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import logging
 import os
 import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+
+import pytest
 
 from factory import events as ev
 from factory.config import FactoryConfig
@@ -63,22 +69,97 @@ def test_threads_run_each_job_once(tmp_path: Path) -> None:
     assert all(j.state == "done" and j.attempts == 1 for j in _q(s).jobs())
 
 
-def test_pause_stops_worker_after_current_job(qservices: tuple[FactoryConfig, Services]) -> None:
+def _on_idle_poll(q: SqliteQueue, monkeypatch: pytest.MonkeyPatch, nth: int, act: Callable[[], None]) -> None:
+    """Runs `act` on the nth lease that finds the queue paused (the worker is then waiting in `work()`)."""
+    lease = q.lease
+    polls = []
+
+    def spy(owner: str, kinds: list[str], lease_s: float) -> Job | None:
+        job = lease(owner, kinds, lease_s)
+        if job is None and q.paused():
+            polls.append(1)
+            if len(polls) == nth:
+                act()
+        return job
+
+    monkeypatch.setattr(q, "lease", spy)
+
+
+@contextmanager
+def _watchdog(worker: DurableWorker) -> Iterator[None]:
+    """A worker that waits forever fails the test instead of hanging it."""
+    timer = threading.Timer(10, worker.stop.set)
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+
+
+def test_paused_worker_waits_and_resume_starts_the_next_job(
+    qservices: tuple[FactoryConfig, Services],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     cfg, s = qservices
     q = _q(s)
+    assert isinstance(s.worker, DurableWorker)
     q.enqueue(qjob(id="J1", subject="FEAT-001"))
     q.enqueue(qjob(id="J2", subject="FEAT-002"))
 
-    def pause_then_ok(job: Job) -> StageResult:
-        q.pause()  # `factory queue pause` from another process while the job runs
+    def pause_first(job: Job) -> StageResult:
+        if job.id == "J1":
+            q.pause()  # `factory queue pause` from another process while the job runs
         return ok_result(job)
 
-    orch = StubOrch(s, cfg, pause_then_ok)
-    assert s.worker.work(orch) == 1  # no `once`/max_jobs: it returns only because of the pause
-    assert q.get("J1").state == "done" and q.get("J2").state == "queued"  # type: ignore[union-attr]
-    assert s.worker.work(orch) == 0
-    q.resume()
-    assert s.worker.work(orch, once=True) == 1
+    states = []
+
+    def resume() -> None:
+        states.extend([q.get("J1").state, q.get("J2").state])  # type: ignore[union-attr]
+        q.resume()
+
+    _on_idle_poll(q, monkeypatch, 5, resume)
+    caplog.set_level(logging.INFO, logger="factory.queue.worker")
+    with _watchdog(s.worker):
+        assert s.worker.work(StubOrch(s, cfg, pause_first), max_jobs=2) == 2  # one call runs both
+    assert states == ["done", "queued"]
+    assert q.get("J2").state == "done"  # type: ignore[union-attr]
+    messages = [r.getMessage() for r in caplog.records]
+    assert sum("queue paused" in m for m in messages) == 1
+    assert sum("queue resumed" in m for m in messages) == 1
+
+
+def test_once_returns_while_paused(qservices: tuple[FactoryConfig, Services]) -> None:
+    cfg, s = qservices
+    q = _q(s)
+    assert isinstance(s.worker, DurableWorker)
+    q.enqueue(qjob(id="J1"))
+    q.pause()
+    q.pause()
+    with _watchdog(s.worker):
+        assert s.worker.work(StubOrch(s, cfg, ok_result), once=True) == 0
+        assert not s.worker.stop.is_set()  # it returned by itself
+    assert q.get("J1").state == "queued"  # type: ignore[union-attr]
+
+
+def test_sigterm_stops_paused_worker(
+    qservices: tuple[FactoryConfig, Services], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, s = qservices
+    q = _q(s)
+    assert isinstance(s.worker, DurableWorker)
+    q.enqueue(qjob(id="J1"))
+    q.pause()
+    signalled = []
+
+    def term() -> None:
+        signalled.append(True)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    _on_idle_poll(q, monkeypatch, 3, term)
+    with _watchdog(s.worker):
+        assert s.worker.work(StubOrch(s, cfg, ok_result)) == 0
+    assert signalled and q.get("J1").state == "queued"  # type: ignore[union-attr]
 
 
 def test_crashing_stage_is_retried(qservices: tuple[FactoryConfig, Services]) -> None:
