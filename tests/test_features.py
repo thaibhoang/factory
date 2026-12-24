@@ -13,6 +13,7 @@ from factory import events as ev
 from factory.human import HumanError, HumanService, NotFound
 from factory.ids import new_id
 from factory.models import AgentResult, DaySpend, Event, Job, OutageInfo, RunPlan, Usage
+from factory.queue.sqlite import SqliteQueue
 from factory.store.human import READY_CAUSE
 from tests.fakes import make_config, make_services
 
@@ -23,6 +24,11 @@ def svc(tmp_path: Path) -> Iterator[HumanService]:
     s = make_services(tmp_path, cfg)
     yield HumanService(cfg, s)
     s.store.close()
+
+
+def queue(svc: HumanService) -> SqliteQueue:
+    assert isinstance(svc.s.queue, SqliteQueue)
+    return svc.s.queue
 
 
 def emit(svc: HumanService, kind: str, subject: str, *, run_id: str | None = None, **data: Any) -> Event:
@@ -118,7 +124,7 @@ def test_stopped_and_dead_job(svc: HumanService) -> None:
     run(svc, "R1", "FEAT-001")  # a run left `running` by a killed worker decides nothing
     assert (only(svc)["state"], only(svc)["stages"]) == ("stopped", [])
     j = job(svc, "FEAT-001")
-    svc.s.queue.cancel(j.id)
+    queue(svc).cancel(j.id)
     assert only(svc)["state"] == "stopped"
 
 
@@ -127,7 +133,8 @@ def test_queued_running_waiting(svc: HumanService) -> None:
     job(svc, "T-001-02", "qa")
     queued = only(svc)
     assert queued["state"] == "queued"
-    assert [(s["subject"], s["role"], s["request"]) for s in queued["stages"]] == [
+    # jobs enqueued within one millisecond have no defined order
+    assert sorted((s["subject"], s["role"], s["request"]) for s in queued["stages"]) == [
         ("T-001-01", "dev", None),
         ("T-001-02", "qa", None),
     ]
@@ -223,7 +230,7 @@ def test_state_pause_and_outage(svc: HumanService) -> None:
     assert got["today"] == {"day": None, "spent_usd": None, "limit_usd": None}  # no cost block
 
     until = svc.s.clock.now() + timedelta(hours=1)
-    svc.s.queue.postpone(leased.id, OutageInfo(kind="api", reason="down", until=until), owner="w")
+    queue(svc).postpone(leased.id, OutageInfo(kind="api", reason="down", until=until), owner="w")
     assert svc.state()["outage"]["kind"] == "api"
     svc.pause()
     svc.pause()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import json
 from datetime import datetime
 from typing import Any
@@ -16,6 +15,9 @@ _OF_FEATURE = "project=? AND (subject=? OR subject GLOB ?)"
 
 def _feature_params(project: str, feature: str) -> tuple[str, str, str]:
     return project, feature, f"T-{feature.removeprefix('FEAT-')}-*"
+
+
+_Rows = list[dict[str, Any]]  # `RunRepo.list` hides the builtin inside the class
 
 
 class RunRepo:
@@ -93,7 +95,7 @@ class RunRepo:
         )
         return float(r[0]["usd"])
 
-    def feature_runs(self, project: str, feature: str) -> builtins.list[dict[str, Any]]:
+    def feature_runs(self, project: str, feature: str) -> _Rows:
         """Runs of a feature and its tasks, oldest first."""
         rows = self.db.query(
             f"SELECT * FROM runs WHERE {_OF_FEATURE} ORDER BY started_at, id",
