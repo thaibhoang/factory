@@ -392,7 +392,8 @@ def prepare_deps(
         stamp_file.write_text(_stamp(target))
     if link is not None and spec.link:
         _remove(link)
-        link.symlink_to(target / spec.link)
+        if (target / spec.link).is_dir():  # a profile may cover a part of the repo that is not there
+            link.symlink_to(target / spec.link)
     env_out = {
         "VERIFY_DEPS": str(target),
         **{k: v.replace("{deps}", str(target)) for k, v in spec.env.items()},

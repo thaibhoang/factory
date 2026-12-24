@@ -11,3 +11,4 @@ dist/
 /factory.*.yaml
 !/factory.example.yaml
 /state-*/
+node_modules/

@@ -143,19 +143,20 @@ def _finding(rule: str, sev: Severity, f: FileDiff, line: int, msg: str) -> Find
     )
 
 
-def blank_comments(text: str, profile: Profile) -> str:
+def blank_comments(text: str, profile: Profile, path: str = "") -> str:
     """`text` with comment contents replaced by spaces (line numbers kept). Not string-aware: good enough to
     stop `// t.Errorf(…)` from counting as an assertion."""
+    line, block = profile.comments(path)
     out, i, n = [], 0, len(text)
     while i < n:
-        hit = next(((o, c) for o, c in profile.block_comments if text.startswith(o, i)), None)
+        hit = next(((o, c) for o, c in block if text.startswith(o, i)), None)
         if hit:
             end = text.find(hit[1], i + len(hit[0]))
             end = n if end < 0 else end + len(hit[1])
             out.append(re.sub(r"[^\n]", " ", text[i:end]))
             i = end
             continue
-        if any(text.startswith(lc, i) for lc in profile.line_comments):
+        if any(text.startswith(lc, i) for lc in line):
             end = text.find("\n", i)
             end = n if end < 0 else end
             out.append(" " * (end - i))
@@ -295,7 +296,7 @@ def _tamper_rules(f: FileDiff, profile: Profile, protected_dirs: set[str]) -> li
             line = f.first_line() if f.added or f.removed or not f.old else 0
         elif r.pattern:
             if not code_h:
-                code_b, code_h = blank_comments(f.base, profile), blank_comments(f.head, profile)
+                code_b, code_h = blank_comments(f.base, profile, path), blank_comments(f.head, profile, path)
             base, head = (f.base, f.head) if r.raw else (code_b, code_h)
             if r.whole:
                 if re.search(r.pattern, head) and not re.search(r.pattern, base):
@@ -344,7 +345,7 @@ def _test_rules(f: FileDiff, r: _Rules) -> list[Finding]:
         msg = f"test file {f.old} renamed to a non-test name (restore it)"
         return [_finding("deleted", "major", f, 1, msg)]
     out: list[Finding] = []
-    base_c, head_c = blank_comments(f.base, p), blank_comments(f.head, p)
+    base_c, head_c = blank_comments(f.base, p, f.path), blank_comments(f.head, p, f.path)
     head_skips = sorted(_hits(head_c, r.skip) + _hits(f.head, r.raw_skip))
     if len(head_skips) > len(_hits(base_c, r.skip)) + len(_hits(f.base, r.raw_skip)):
         lines = f.head.splitlines()

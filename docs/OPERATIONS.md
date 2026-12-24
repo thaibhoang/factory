@@ -14,7 +14,7 @@
    Keep `state_dir` outside `/root`, `/etc`, `/run`: the docker sandbox refuses to mount from there.
 4. `uv run factory sandbox build-images` (needs registry and GitHub access once), then
    `factory sandbox doctor`. Without the images every check exits 125. The image is the project's `stack`
-   (`ts` → node, `rails` → ruby); marker files (`go.mod`, `package.json`, …) only when no stack is known.
+   (`ts` → node, `rails` → ruby; `python-ts`: Python plus a TypeScript UI in `ui/`); marker files (`go.mod`, `package.json`, …) only when no stack is known.
 5. `sudo cp deploy/factory-worker.service /etc/systemd/system/`, adjust `User`, `WorkingDirectory`,
    `FACTORY_CONFIG`, then `sudo systemctl enable --now factory-worker`. Logs: `journalctl -u factory-worker`.
 6. Smoke test before real work, as `factory`: `uv run factory evals run --suite smoke --variant base --fake`

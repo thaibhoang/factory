@@ -62,6 +62,6 @@ steps:
     timeout_s: 300
     parser: mypy
   # -P + cwd appended last: the real pytest is imported before any repo module can shadow it
-  - {name: test, kind: test, scope: changed, timeout_s: 900, parser: pytest, evidence: '\b(\d+) passed\b',
+  - {name: test, kind: test, scope: changed, files: ['*.py'], timeout_s: 900, parser: pytest, evidence: '\b(\d+) passed\b',
      cmd: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" "${VERIFY_PYTHON:-python}" -B -P -c "$VERIFY_PYTEST" -q --tb=line -p no:cacheprovider {tests}',
      collect: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" "${VERIFY_PYTHON:-python}" -B -P -c "$VERIFY_PYTEST" -q --collect-only -p no:cacheprovider {tests}'}
