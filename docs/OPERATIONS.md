@@ -71,6 +71,23 @@ Projects with `context: ctxkit` have no `done` and get no ready request.
 - One job: `factory queue cancel JOB_ID`. A failed merge (`merge.failed`): fix it in the feature worktree,
   then `factory queue mark-merged PROJECT TASK`.
 
+## Outages: the factory waits by itself
+
+When something outside the work is broken, the stage stops without a verdict on the agent's work, its job goes
+back to the queue and no job starts until the time shown by `factory inbox` and `factory queue status`
+(event `factory.paused`). Files the agent already changed stay in its worktree. A running worker goes on by
+itself. Fixed it earlier? `factory queue resume`.
+
+| kind | seen as | tries again | costs an attempt |
+|---|---|---|---|
+| `usage_limit` | Claude's usage or billing limit | 1 min after the reset; 15 min if unknown | no |
+| `auth` | Claude is not logged in | every 5 min | no |
+| `docker` | the daemon does not answer before a run | every 5 min | no |
+| `docker` | the daemon dies, or an image is missing, during a check | every 5 min | yes |
+| `api`, `claude` | API 5xx or overload; `claude` does not start | every 5 min | yes |
+
+A job out of attempts (3) opens a request in the inbox, as any dead job.
+
 ## Where things live (`state_dir`, default `./state` next to the config)
 
 `factory.db` (SQLite, WAL: jobs, runs, events, handoffs, cost, evals, learning) · `transcripts/<run>.jsonl`

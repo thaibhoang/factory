@@ -19,8 +19,8 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from factory.ids import new_id
-from factory.models import ExecResult, ExecSpec
-from factory.ports import Proc
+from factory.models import ExecResult, ExecSpec, OutageInfo
+from factory.ports import Outage, Proc
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,9 @@ class SandboxConfig(BaseModel):
     deny_mounts: list[str] = Field(default_factory=list)  # extra host paths never mounted
     dockerfiles_dir: Path | None = None  # default: <repo>/docker
     build_args: list[str] = Field(default_factory=list)  # extra `docker build` args (e.g. --network host)
+
+
+_DAEMON_RE = re.compile(r"docker (API|daemon)|response from daemon", re.I)
 
 
 class SandboxError(ValueError):
@@ -208,7 +211,20 @@ class DockerSandbox:
         if r.timed_out:
             k = self.proc.run([self.cfg.binary, "kill", name], cwd=spec.cwd, timeout_s=30)
             log.warning("sandbox %s timed out after %ss; docker kill → %s", name, spec.timeout_s, k.exit_code)
+        elif r.exit_code in (125, 127) or (r.exit_code != 0 and _DAEMON_RE.search(r.stderr)):
+            self.check(counts=True)  # docker or the checked code? The code can print anything: ask docker
+            if r.exit_code == 125 and "response from daemon" in r.stderr:  # e.g. the image is missing
+                raise Outage(OutageInfo(kind="docker", reason=r.stderr.strip()[:300], counts=True))
         return r
+
+    def check(self, *, counts: bool = False) -> None:
+        """Raise Outage when the docker daemon does not answer."""
+        r = self.proc.run(
+            [self.cfg.binary, "version", "--format", "{{.Server.Version}}"], cwd=Path.cwd(), timeout_s=30
+        )
+        if r.exit_code != 0:
+            why = f"docker does not answer: {(r.stderr or r.stdout).strip()[:250]}"
+            raise Outage(OutageInfo(kind="docker", reason=why, counts=counts))
 
     def reap_orphans(self) -> list[str]:
         """Kill sandbox containers whose owner process (on this host) is gone, e.g. after a SIGKILLed worker.

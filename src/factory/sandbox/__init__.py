@@ -13,8 +13,9 @@ from factory.sandbox.docker import DockerSandbox, SandboxConfig
 
 if TYPE_CHECKING:
     from factory.config import FactoryConfig
-    from factory.hooks import HookRegistry
-    from factory.services import Deps
+    from factory.hooks import HookRegistry, StageCtx
+    from factory.models import RunPlan
+    from factory.services import Deps, Services
 
 
 def section(cfg: FactoryConfig) -> SandboxConfig:
@@ -33,6 +34,18 @@ def _provide(reg: HookRegistry, cfg: FactoryConfig) -> None:
     reg.provide("sandbox", "docker", _docker)
 
 
-PLUGIN = Plugin(name="sandbox", config_model=SandboxConfig, cli=app, provide=_provide)
+def _register(reg: HookRegistry, services: Services, cfg: FactoryConfig) -> None:
+    sandbox = services.sandbox
+    if not isinstance(sandbox, DockerSandbox):
+        return
+
+    def docker_answers(plan: RunPlan, ctx: StageCtx) -> RunPlan:
+        sandbox.check()  # before the agent is paid for work that nothing can check
+        return plan
+
+    reg.add_plan_run(docker_answers)
+
+
+PLUGIN = Plugin(name="sandbox", config_model=SandboxConfig, cli=app, provide=_provide, register=_register)
 
 __all__ = ["PLUGIN", "DockerSandbox", "SandboxConfig"]

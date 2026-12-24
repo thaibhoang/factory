@@ -87,6 +87,17 @@ class Usage(_Frozen):
     num_turns: int = 0
 
 
+class OutageInfo(_Frozen):
+    """Something outside the work is broken: no agent and no check can succeed until it is back."""
+
+    kind: Literal["usage_limit", "auth", "api", "claude", "docker"]
+    reason: str  # for the human
+    until: datetime | None = None  # when it is back, if known
+    # The try costs one of the job's attempts. For faults a job may cause itself or that only show after paid
+    # work: retried a few times, then a human decides.
+    counts: bool = False
+
+
 class AgentResult(_Frozen):
     status: RunStatus
     exit_code: int | None = None
@@ -100,6 +111,7 @@ class AgentResult(_Frozen):
     # True when no `result` event arrived and usage was summed from assistant messages (cost has no
     # total_cost_usd then: price it from tokens).
     usage_estimated: bool = False
+    outage: OutageInfo | None = None  # the run failed for a reason outside the work
     subtype: str | None = None  # `result.subtype` (success, error_max_turns, error_max_budget_usd, …)
 
 

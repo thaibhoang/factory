@@ -10,6 +10,7 @@ from factory import events as ev
 from factory.config import FactoryConfig
 from factory.models import StageResult
 from factory.orchestrator import Orchestrator
+from factory.ports import Outage
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +43,20 @@ def run_next(orch: Orchestrator, owner: str | None = None) -> tuple[bool, StageR
     )
     try:
         res = orch.run_stage(job)
+    except Outage as e:
+        until = s.queue.postpone(job.id, e.info)
+        log.warning("paused until %s: %s", until.isoformat(timespec="minutes"), e)
+        orch.emit(
+            ev.FACTORY_PAUSED,
+            project=job.project,
+            subject=job.subject,
+            role=job.role,
+            job_id=job.id,
+            outage=e.info.kind,
+            reason=e.info.reason,
+            until=until.isoformat(),
+        )
+        return True, None
     except Exception as e:
         log.exception("stage job %s crashed", job.id)
         s.queue.fail(job.id, f"{type(e).__name__}: {e}", retry=True)

@@ -31,6 +31,7 @@ from factory.config import (
 from factory.ids import new_id
 from factory.models import Job
 from factory.plugins import PluginError
+from factory.ports import Outage
 
 if TYPE_CHECKING:
     from factory.human import HumanService
@@ -107,6 +108,9 @@ def run_stage(
     except ConfigError as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(2) from e
+    except Outage as e:
+        typer.echo(f"outage ({e.info.kind}): {e}", err=True)
+        raise typer.Exit(3) from e
     typer.echo(res.model_dump_json(indent=2))
 
 
@@ -162,10 +166,15 @@ def inbox(
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Work that waits for you (oldest first)."""
-    items = _human().inbox(project)
+    svc = _human()
+    items = svc.inbox(project)
     if as_json:
         typer.echo(json.dumps([r.model_dump(mode="json") for r in items], indent=2))
         return
+    if stop := svc.outage():
+        at = stop["until"].astimezone().strftime("%Y-%m-%d %H:%M")
+        typer.echo(f"PAUSED until {at} ({stop['kind']}): {stop['reason']}")
+        typer.echo("        goes on by itself; fixed it already? `factory queue resume`")
     if not items:
         typer.echo("nothing waits for you")
     for r in items:

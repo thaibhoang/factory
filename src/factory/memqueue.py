@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from factory.ids import new_id
-from factory.models import Job
+from factory.models import Job, OutageInfo
+from factory.outage import resume_at
 from factory.ports import Clock
 
 RETRY_BACKOFF_S = 5.0
@@ -18,6 +19,7 @@ class MemoryQueue:
         self._jobs: dict[str, Job] = {}
         self._keys: dict[str, str] = {}
         self._lock = threading.Lock()
+        self._hold: datetime | None = None
 
     def enqueue(self, job: Job) -> Job:
         with self._lock:
@@ -32,6 +34,8 @@ class MemoryQueue:
     def lease(self, owner: str, kinds: list[str], lease_s: float) -> Job | None:
         now = self.clock.now()
         with self._lock:
+            if self._hold is not None and now < self._hold:
+                return None
             ready = [
                 j
                 for j in self._jobs.values()
@@ -72,6 +76,19 @@ class MemoryQueue:
             self._jobs[job_id] = job.model_copy(
                 update={**upd, "last_error": error[:2000], "lease_owner": None, "lease_until": None}
             )
+
+    def postpone(self, job_id: str, info: OutageInfo) -> datetime:
+        now = self.clock.now()
+        if info.counts:
+            self.fail(job_id, info.reason, retry=True)
+        with self._lock:
+            until = resume_at(info, now)
+            self._hold = max(until, self._hold or until)
+            if not info.counts:
+                job = self._jobs[job_id]
+                upd = {"state": "queued", "attempts": job.attempts - 1, "last_error": info.reason}
+                self._jobs[job_id] = job.model_copy(update={**upd, "lease_owner": None, "lease_until": None})
+            return self._hold
 
     # -- inspection (not part of the port)
     def get(self, job_id: str) -> Job:

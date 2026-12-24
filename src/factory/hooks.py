@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from factory.models import AgentResult, Event, Finding, GateOutcome, Handoff, Job, ProjectRef, RunPlan
-from factory.ports import CONTINUE, Kill, StreamAction
+from factory.ports import CONTINUE, Kill, Outage, StreamAction
 
 if TYPE_CHECKING:
     from factory.config import FactoryConfig
@@ -94,11 +94,11 @@ class HookRegistry:
 
     # -- dispatch
     def run_plan_run(self, plan: RunPlan, ctx: StageCtx) -> RunPlan:
-        """Chain; RunDenied propagates. Any other exception denies the run (fail closed)."""
+        """Chain; RunDenied and Outage propagate. Any other exception denies the run (fail closed)."""
         for fn in self._plan_run:
             try:
                 plan = fn(plan, ctx)
-            except RunDenied:
+            except (RunDenied, Outage):
                 raise
             except Exception as e:
                 log.exception("plan_run hook %s failed", _name(fn))
@@ -120,11 +120,13 @@ class HookRegistry:
     def run_after_agent(
         self, ctx: StageCtx, result: AgentResult, handoff: Handoff | None
     ) -> list[GateOutcome]:
-        """All hooks run. A raising hook yields a failed outcome (fail closed)."""
+        """All hooks run. A raising hook yields a failed outcome (fail closed); Outage propagates."""
         out: list[GateOutcome] = []
         for fn in self._after_agent:
             try:
                 o = fn(ctx, result, handoff)
+            except Outage:  # the check could not run: no verdict
+                raise
             except Exception as e:
                 log.exception("after_agent hook %s failed", _name(fn))
                 msg = f"after_agent hook {_name(fn)} failed: {type(e).__name__}: {e}"[:300]

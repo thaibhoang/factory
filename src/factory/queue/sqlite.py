@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import random
 import threading
@@ -17,7 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from factory import events as ev
 from factory.ids import new_id
-from factory.models import FEATURE_RE, TASK_RE, Event, Job, feature_of
+from factory.models import FEATURE_RE, TASK_RE, Event, Job, OutageInfo, feature_of
+from factory.outage import resume_at
 from factory.ports import Clock, EventSink
 from factory.queue.fanout import FanoutError, TaskDecl, decl_from_payload, waiting_for
 from factory.store.queue import QueueRepo
@@ -25,6 +27,7 @@ from factory.store.queue import QueueRepo
 log = logging.getLogger(__name__)
 
 PAUSED = "paused"
+HOLD = "hold"  # an outage: {until, kind, reason}; ends by itself
 SCAN = 200  # candidates per page while looking for an admissible job
 JOIN_MARK = ":tasks-done:"  # in the key of the orchestrator's pm join on a feature
 TaskMeta = Callable[[str, str], Mapping[str, Any]]  # (project, task) -> task card ({} unknown)
@@ -190,7 +193,7 @@ class SqliteQueue:
 
     def lease(self, owner: str, kinds: list[str], lease_s: float) -> Job | None:
         """Atomic (one BEGIN IMMEDIATE): reap, limits, holds (fan-out, join), then one UPDATE … RETURNING."""
-        if self.paused():
+        if self.paused() or self.hold() is not None:
             return None
         snap = self._snapshot(self.repo.hold_features(kinds))  # git runs here, never inside the transaction
         now = self.clock.now()
@@ -254,6 +257,29 @@ class SqliteQueue:
                 dead = job.model_copy(update={"state": "dead", "last_error": error[:500]}) if retry else None
         self._dead_events([dead] if dead else [])
 
+    def postpone(self, job_id: str, info: OutageInfo, *, owner: str | None = None) -> datetime:
+        now = self.clock.now()
+        with self.repo.db.tx():
+            if info.counts:
+                self.fail(job_id, info.reason, retry=True, owner=owner)
+            elif not self.repo.settle(job_id, owner, "queued", now, error=info.reason, refund=True):
+                log.warning("postpone(%s): not leased%s", job_id, f" by {owner}" if owner else "")
+            until, old = resume_at(info, now), self.hold()
+            if old is not None and old["until"] >= until:
+                return old["until"]  # another job already reported a longer outage
+            hold = {"until": until.isoformat(), "kind": info.kind, "reason": info.reason}
+            self.repo.set_flag(HOLD, json.dumps(hold))
+        return until
+
+    def hold(self) -> dict[str, Any] | None:
+        """The outage that stops all leases now: {until (datetime), kind, reason}."""
+        raw = self.repo.get_flag(HOLD)
+        if not raw:
+            return None
+        h: dict[str, Any] = json.loads(raw)
+        h["until"] = datetime.fromisoformat(h["until"])
+        return h if self.clock.now() < h["until"] else None
+
     # -- durable extras
     def heartbeat(self, job_id: str, owner: str, lease_s: float) -> bool:
         """Extend the lease; False when `owner` no longer holds it."""
@@ -276,7 +302,10 @@ class SqliteQueue:
         self.repo.set_flag(PAUSED, "1")
 
     def resume(self) -> None:
-        self.repo.set_flag(PAUSED, "0")
+        """Allow leases, also when an outage is still on (e.g. fixed by hand)."""
+        with self.repo.db.tx():
+            self.repo.set_flag(PAUSED, "0")
+            self.repo.set_flag(HOLD, "")
 
     def paused(self) -> bool:
         return self.repo.get_flag(PAUSED) == "1"
@@ -298,6 +327,7 @@ class SqliteQueue:
         ]
         return {
             "paused": self.paused(),
+            "outage": {**h, "until": h["until"].isoformat()} if (h := self.hold()) else None,
             "states": self.repo.state_counts(),
             "leased_by_project": dict(c.project),
             "leased_by_kind": dict(c.kind),

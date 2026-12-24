@@ -33,7 +33,7 @@ from factory.models import (
     StageResult,
     feature_of,
 )
-from factory.ports import HandoffError, StreamAction, StreamCallback
+from factory.ports import HandoffError, Outage, StreamAction, StreamCallback
 from factory.progress import visits_without_progress
 from factory.routing import NEEDS_HUMAN, SPEC_READY
 from factory.services import Services
@@ -194,6 +194,7 @@ class Orchestrator:
         before = ctxp.latest_handoff(project, worktree, plan.subject)
         result = self._run_agent(plan, self._prompt(plan, pack, job), pack, job)
         handoff, stored, errors = self._collect(project, worktree, plan, result, before)
+        self._raise_outage(result, handoff)
         if handoff is None and _retryable(result):
             self._emit(ev.HANDOFF_INVALID, plan, job, errors=errors[:10])
             fix = plan.model_copy(
@@ -219,6 +220,7 @@ class Orchestrator:
             )
             result = self._run_agent(plan, fix_prompt, pack, job)
             handoff, stored, errors = self._collect(project, worktree, plan, result, before)
+            self._raise_outage(result, handoff)
         if handoff is None:
             self._emit(ev.HANDOFF_INVALID, plan, job, errors=errors[:10], run_status=result.status)
             self._escalate(plan, job, "no_handoff", f"no valid handoff (run {result.status})")
@@ -371,6 +373,11 @@ class Orchestrator:
                 worktree=str(plan.worktree),
             )
         return self._human(plan, h.id, "done")
+
+    @staticmethod
+    def _raise_outage(result: AgentResult, handoff: Handoff | None) -> None:
+        if result.outage is not None and handoff is None:  # a handoff stored before the outage still counts
+            raise Outage(result.outage)
 
     def _plan_run(self, plan: RunPlan, ctx: StageCtx, job: Job) -> RunPlan | StageResult:
         try:

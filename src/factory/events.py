@@ -30,5 +30,6 @@ FEATURE_SUBMITTED = "feature.submitted"  # data: by
 HUMAN_ANSWERED = "human.answered"  # role: who resumes; data: request, cause, by, add_budget
 HUMAN_APPROVED = "human.approved"  # role: who goes on; data: request, by
 HUMAN_DISMISSED = "human.dismissed"  # data: request, cause, by
+FACTORY_PAUSED = "factory.paused"  # an outage: no job starts before data.until; data: outage (kind), reason
 BUDGET_EXCEEDED = "budget.exceeded"
 LOOP_DETECTED = "loop.detected"

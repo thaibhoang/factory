@@ -17,6 +17,7 @@ from factory.models import (
     Finding,
     Handoff,
     Job,
+    OutageInfo,
     Pack,
     ProjectRef,
 )
@@ -107,6 +108,9 @@ class JobQueue(Protocol):
     def lease(self, owner: str, kinds: list[str], lease_s: float) -> Job | None: ...
     def complete(self, job_id: str) -> None: ...
     def fail(self, job_id: str, error: str, *, retry: bool) -> None: ...
+    def postpone(self, job_id: str, info: OutageInfo) -> datetime: ...
+
+    # an outage: the job waits in the queue again and NO job is leased before the returned time
 
 
 class Worker(Protocol):
@@ -118,6 +122,15 @@ class Worker(Protocol):
 
 class EventSink(Protocol):
     def emit(self, e: Event) -> None: ...
+
+
+class Outage(Exception):
+    """Stops a stage without a verdict on its work: the worker postpones the job (`JobQueue.postpone`). Hooks
+    let it through."""
+
+    def __init__(self, info: OutageInfo) -> None:
+        super().__init__(info.reason)
+        self.info = info
 
 
 class HandoffError(ValueError):

@@ -16,6 +16,7 @@ from typing import Any
 
 from factory import events as ev
 from factory.models import FEATURE_RE, TASK_RE, Job, ProjectRef, StageResult, feature_of
+from factory.ports import Outage
 from factory.queue.mergeq import MergeOutcome, MergeQueue, plugin_verifier
 from factory.queue.sqlite import QueueConfig, SqliteQueue
 from factory.queue.worktrees import WorktreeManager, commit_message
@@ -133,14 +134,20 @@ class DurableWorker:
                 mgr = self._worktrees(orch)
                 job = self._place(mgr, project, job)
                 res = self._run_stage(orch, mgr, project, job, owner, fence)
+                if mgr is not None and not lost.is_set():
+                    self._after(orch, mgr, project, job, res, fence)  # raises only Outage
+            except Outage as e:
+                until = q.postpone(job.id, e.info, owner=owner)
+                log.warning("paused until %s: %s", until.isoformat(timespec="minutes"), e)
+                data = {"outage": e.info.kind, "reason": e.info.reason, "until": until.isoformat()}
+                emit(ev.FACTORY_PAUSED, **base, **data)
+                return None
             except Exception as e:
                 log.exception("stage job %s crashed", job.id)
                 err = f"{type(e).__name__}: {e}"
                 q.fail(job.id, err, retry=True, owner=owner)
                 emit(ev.JOB_FAILED, **base, error=err[:500])
                 return None
-            if mgr is not None and not lost.is_set():
-                self._after(orch, mgr, project, job, res, fence)  # never raises: failures go to a human
         finally:
             done.set()
             beat.join()
@@ -280,6 +287,8 @@ class DurableWorker:
                 now = orch.s.clock.now()
                 q.repo.record_merge(job.project, feature, job.subject, out.sha, now, task_head=out.task_head)
                 orch.emit(TASK_MERGED, **data, task=job.subject, feature=feature, sha=out.sha)
+        except Outage:  # the merge was not checked: qa runs again and merges then
+            raise
         except Exception as e:
             log.exception("merge of %s failed", job.subject)
             out = MergeOutcome(False, reason="error", detail=f"{type(e).__name__}: {e}"[:1000])

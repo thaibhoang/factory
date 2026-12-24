@@ -17,15 +17,20 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Protocol
 
-from factory.models import AgentRequest, AgentResult, RunStatus, Usage
+from factory.models import AgentRequest, AgentResult, OutageInfo, RunStatus, Usage
 from factory.ports import Kill, StreamCallback
 
 log = logging.getLogger(__name__)
 
 KILL_GRACE_S = 5.0
+# `error` of an assistant message that stands for a failed API call
+LIMIT_ERRORS = frozenset({"rate_limit", "billing_error"})
+AUTH_ERRORS = frozenset({"authentication_failed", "oauth_org_not_allowed"})
+API_ERRORS = frozenset({"server_error", "overloaded"})
 
 
 class ProcessHandle(Protocol):
@@ -201,7 +206,13 @@ class ClaudeCodeRunner:
                 argv, cwd=req.cwd, env=env, stdin_text=req.prompt, stderr_path=stderr_path
             )
         except OSError as e:
-            return AgentResult(status="error", final_text=f"spawn failed: {e}", transcript_path=transcript)
+            why = f"cannot start {self.binary}: {e}"
+            return AgentResult(
+                status="error",
+                final_text=f"spawn failed: {e}",
+                transcript_path=transcript,
+                outage=OutageInfo(kind="claude", reason=why, counts=True),  # maybe only this cwd
+            )
 
         lines: queue.Queue[object] = queue.Queue()
 
@@ -258,6 +269,8 @@ class ClaudeCodeRunner:
                 exit_code = self._stop(handle)
         res = _result(status, kill_reason, exit_code, result_ev, transcript, stderr_path)
         update: dict[str, Any] = {"model": facts.model}
+        if res.status == "error" and result_ev is not None:
+            update["outage"] = facts.outage(result_ev)
         if result_ev is None and facts.messages:
             update |= {"usage": facts.usage(), "usage_estimated": True}
         return res.model_copy(update=update)
@@ -272,22 +285,47 @@ class ClaudeCodeRunner:
 
 
 class StreamFacts:
-    """Model id (`system/init`) and per-message usage, for runs that end without a `result` event."""
+    """Model id (`system/init`), per-message usage (for runs that end without a `result` event) and what the
+    stream says about usage limits and API errors."""
 
     def __init__(self) -> None:
         self.model: str | None = None
         self.messages: dict[str, dict[str, Any]] = {}
+        self.limit_reset: datetime | None = None  # of the last rejected usage window
+        self.limited = False
+        self.error: str | None = None  # `error` of the last assistant message, e.g. authentication_failed
 
     def observe(self, ev: dict[str, Any]) -> None:
         if ev.get("type") == "system" and ev.get("subtype") == "init" and ev.get("model"):
             self.model = str(ev["model"])
+        elif ev.get("type") == "rate_limit_event":
+            info = ev.get("rate_limit_info")
+            if isinstance(info, dict):
+                self.limited = info.get("status") == "rejected"
+                self.limit_reset = _epoch(info.get("resetsAt")) if self.limited else None
         elif ev.get("type") == "assistant":
+            self.error = str(ev["error"]) if ev.get("error") else None
             msg = ev.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
                 # one API message can span several events: keep its last usage only
                 self.messages[str(msg.get("id") or f"#{len(self.messages)}")] = msg["usage"]
                 if msg.get("model") and not self.model:
                     self.model = str(msg["model"])
+
+    def outage(self, result: dict[str, Any]) -> OutageInfo | None:
+        """Why a failed run is not the agent's fault, or None. Only structured fields decide: the text of a
+        run is the agent's and proves nothing."""
+        if not result.get("is_error"):
+            return None
+        code = result.get("api_error_status")
+        reason = str(result.get("result") or self.error or f"API error {code}")[:300]
+        if code == 429 or self.error in LIMIT_ERRORS:
+            return OutageInfo(kind="usage_limit", reason=reason, until=self.limit_reset)
+        if code == 401 or self.error in AUTH_ERRORS:
+            return OutageInfo(kind="auth", reason=reason)
+        if (isinstance(code, int) and code >= 500) or self.error in API_ERRORS:
+            return OutageInfo(kind="api", reason=reason, counts=True)
+        return None
 
     def usage(self) -> Usage:
         def total(key: str) -> int:
@@ -300,6 +338,13 @@ class StreamFacts:
             cache_write_tokens=total("cache_creation_input_tokens"),
             num_turns=len(self.messages),
         )
+
+
+def _epoch(v: object) -> datetime | None:
+    try:
+        return datetime.fromtimestamp(float(v), UTC) if isinstance(v, int | float) else None
+    except (OverflowError, ValueError, OSError):
+        return None
 
 
 def parse_usage(ev: dict[str, Any]) -> Usage:

@@ -82,6 +82,11 @@ class HumanService:
     def inbox(self, project: str | None = None) -> list[HumanRequest]:
         return self.repo.requests(project=project)
 
+    def outage(self) -> dict[str, Any] | None:
+        """The outage the factory waits out now ({until, kind, reason}); it goes on by itself."""
+        hold = getattr(self.s.queue, "hold", None)  # not in the port: only a durable queue outlives a worker
+        return hold() if hold else None
+
     def get(self, ref: str) -> HumanRequest:
         found = self.repo.find(ref)
         if len(found) != 1:
@@ -179,9 +184,7 @@ class HumanService:
                 raise HumanError(f"{r.id} is already closed")
             job = self._enqueue(r.project, r.subject, "pm", payload, f"human:{r.id}")
             self.repo.set_next_job(r.id, job.id)
-            self._emit(
-                ev.HUMAN_APPROVED, r.project, r.subject, role="pm", job_id=job.id, request=r.id, by=by
-            )
+            self._emit(ev.HUMAN_APPROVED, r.project, r.subject, role="pm", job_id=job.id, request=r.id, by=by)
         return job
 
     def dismiss(self, ref: str, note: str = "", *, by: str = "human") -> None:

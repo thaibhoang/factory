@@ -202,19 +202,22 @@ class QueueRepo:
         *,
         error: str | None = None,
         not_before: datetime | None = None,
+        refund: bool = False,
     ) -> bool:
-        """Leased job → `state`. With `owner`, only if that owner still holds the lease."""
+        """Leased job → `state`. With `owner`, only if that owner still holds the lease.
+        `refund`: the attempt does not count."""
         with self.db.tx() as c:
             n = c.execute(
                 "UPDATE queue_jobs SET "
                 + _NEXT_SEQ
                 + "state=?, last_error=COALESCE(?, last_error), not_before=COALESCE(?,"
-                " not_before), lease_owner=NULL, lease_until=NULL, updated_at=?"
+                " not_before), attempts=attempts-?, lease_owner=NULL, lease_until=NULL, updated_at=?"
                 " WHERE id=? AND state='leased' AND (? IS NULL OR lease_owner=?)",
                 (
                     state,
                     error,
                     ts(not_before) if not_before else None,
+                    int(refund),
                     ts(now),
                     job_id,
                     owner,
