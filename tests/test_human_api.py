@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,7 +22,7 @@ from factory.human import (
 )
 from factory.models import Event, ExecResult, HumanRequest, Job
 from factory.services import Services
-from factory.system import GitError
+from factory.system import GitCli, GitError, SubprocessProc
 from tests.fakes import FakeGit, FakeProc, make_config, make_services
 
 
@@ -230,3 +231,69 @@ def test_other_requests_have_no_review(make: Any) -> None:
     svc = make()
     r = ask(svc)
     assert svc.details(r.id, with_files=True)["review"] is None
+
+
+def test_review_with_real_git(make: Any, tmp_path: Path) -> None:
+    wt = tmp_path / "real"
+    wt.mkdir()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=wt, check=True)
+
+    git("init", "-q", "-b", "main")
+    (wt / "old.md").write_text("old")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    git("checkout", "-qb", "ctx/FEAT-001")
+    (wt / "old.md").unlink()
+    (wt / "committed.md").write_text("done")
+    git("add", "-A")
+    git("commit", "-qm", "spec")
+    (wt / "đặc tả.md").write_text("Nội dung", encoding="utf-8")
+    (tmp_path / "secret").write_text("secret")
+    (wt / "link.md").symlink_to(tmp_path / "secret")
+    proc = SubprocessProc()
+    svc = make(proc=proc, git=GitCli(proc))
+    r = spec_request(svc, wt)
+    review = svc.details(r.id, with_files=True)["review"]
+    assert review["error"] is None
+    assert {f["path"]: (f["text"], f["reason"]) for f in review["files"]} == {
+        "committed.md": ("done", None),
+        "old.md": (None, "missing"),
+        "link.md": (None, "outside"),
+        "đặc tả.md": ("Nội dung", None),
+    }
+
+
+def test_a_refused_decision_leaves_the_request_open(make: Any) -> None:
+    svc = make()
+    r = ask(svc)
+    refused: list[Callable[[], object]] = [
+        lambda: svc.answer(r.id, "  "),
+        lambda: svc.answer(r.id, "t", add_budget=0),
+        lambda: svc.answer(r.id, "t", add_budget=float("nan")),
+        lambda: svc.approve(r.id),
+    ]
+    for decide in refused:
+        with pytest.raises(HumanError) as e:
+            decide()
+        assert type(e.value) is HumanError
+    assert svc.get(r.id).state == "open"
+    assert (count(svc, "queue_jobs"), count(svc, "budget_grants")) == (0, 0)
+
+
+@pytest.mark.parametrize("first", ["approve", "dismiss", "answer"])
+def test_a_different_second_decision_changes_nothing(make: Any, first: str) -> None:
+    svc = make()
+    r = spec_request(svc, None)
+    decide: dict[str, Callable[[], object]] = {
+        "approve": lambda: svc.approve(r.id),
+        "dismiss": lambda: svc.dismiss(r.id),
+        "answer": lambda: svc.answer(r.id, "change it"),
+    }
+    decide[first]()
+    before = (svc.get(r.id), count(svc, "queue_jobs"))
+    for again in decide.values():
+        with pytest.raises(AlreadyClosed):
+            again()
+    assert (svc.get(r.id), count(svc, "queue_jobs")) == before
