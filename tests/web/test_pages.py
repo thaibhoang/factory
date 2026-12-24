@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.types import Message
 
@@ -16,6 +17,7 @@ import factory
 from factory.web import pages
 from factory.web.app import create_app
 from factory.web.auth import Auth
+from factory.web.guard import Guard
 from factory.web.pages import ui_dir
 from tests.web.conftest import BASE, PASSWORD
 
@@ -189,7 +191,9 @@ def test_every_answer_carries_the_policy(auth: Auth, dist: Path) -> None:
     ]
     client.cookies.set("factory_session", auth.login(PASSWORD).token)
     answers += [client.get("/api/session"), client.get("/api/nothing")]
-    client.app.app.add_api_route("/api/boom", boom)  # type: ignore[attr-defined]
+    guard = client.app
+    assert isinstance(guard, Guard) and isinstance(guard.app, FastAPI)
+    guard.app.add_api_route("/api/boom", boom)
     answers.append(client.get("/api/boom"))
     assert [r.status_code for r in answers] == [200, 400, 401, 403, 404, 200, 404, 500]
     for r in answers:
