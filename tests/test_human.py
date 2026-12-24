@@ -274,3 +274,11 @@ def test_cli_round_trip(tmp_path: Path) -> None:
     assert "FEAT-001 resumes at ba" in cli("answer", "ABCDEF", "xanh")
     cli("answer", "ZZZZZZ", "x", code=2)
     assert "nothing waits" in cli("inbox")
+
+
+def test_cli_works_without_a_login_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_user() -> str:
+        raise KeyError("getpwuid(): uid not found")
+
+    monkeypatch.setattr("factory.cli.getuser", no_user)
+    test_cli_round_trip(tmp_path)

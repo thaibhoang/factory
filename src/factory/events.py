@@ -12,6 +12,9 @@ HANDOFF_ACCEPTED = "handoff.accepted"  # data: handoff_id, status, to, findings 
 HANDOFF_INVALID = "handoff.invalid"
 ROUTE_DECIDED = "route.decided"
 ESCALATED = "escalated"  # data: cause (orchestrator.ESCALATION_CAUSES), reason; opens a human request
+# pm said `done`: data cause (store.human.READY_CAUSE), reason, handoff_id, branch, worktree; opens a human
+# request unless the feature already has an open or dismissed one. Not an escalation.
+FEATURE_READY = "feature.ready"
 TASK_DONE = "task.done"
 FEATURE_DONE = "feature.done"  # every task done (and merged, with a merge queue): the pm join job starts
 HOOK_ERROR = "hook.error"

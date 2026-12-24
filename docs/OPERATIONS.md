@@ -38,6 +38,18 @@ A `budget.warning` event fires once per level and day at 80 %. Runs with less th
 are denied (`escalated`, cause `denied`). Set a level to `null` to disable it. The loop detector kills runs that
 repeat the same tool call (4×), the same failure (3×) or make no edit for 15 turns (`loop.detected`).
 
+## Finished features (native context only)
+
+When `pm` says `done`, the pipeline stops and `factory inbox` shows a `feature_ready` request naming the branch
+`ctx/<FEAT>`. The factory does not merge, push or check that you did. Either:
+
+- review and merge the branch by hand, then `factory dismiss <request> [note]`. Dismiss is final: later `done`
+  handoffs on that feature open no new request; or
+- `factory answer <request> "<changes>"`: `pm` resumes with your text, plans the changes as new tasks and, once
+  they are done, a new request opens.
+
+Projects with `context: ctxkit` have no `done` and get no ready request.
+
 ## Pause and kill switch
 
 - `factory queue pause`: no new leases; workers finish their current job and exit 0 (systemd keeps them
