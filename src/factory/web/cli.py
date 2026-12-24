@@ -68,6 +68,7 @@ def serve(
     from factory.human import HumanService
     from factory.services import build_services
     from factory.web.app import create_app
+    from factory.web.pages import ui_dir
 
     services = build_services(cfg)
     try:
@@ -77,7 +78,7 @@ def serve(
         if not _is_loopback(host):
             typer.echo(f"warning: {host} is not a loopback address: passwords travel unencrypted", err=True)
         uvicorn.run(
-            create_app(HumanService(cfg, services), auth, host=host),
+            create_app(HumanService(cfg, services), auth, host=host, ui=ui_dir()),
             host=host,
             port=port,
             proxy_headers=False,  # or a local program could set X-Forwarded-*

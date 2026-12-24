@@ -15,6 +15,7 @@ from factory.cli import app
 from factory.store.db import Database
 from factory.web.auth import Auth
 from factory.web.guard import Guard
+from factory.web.pages import Pages, ui_dir
 from tests.web.conftest import PASSWORD
 
 
@@ -51,7 +52,9 @@ def test_starts_on_loopback(tmp_path: Path, served: list[dict[str, Any]]) -> Non
     assert r.exit_code == 0, r.output
     assert "warning" not in r.output
     (call,) = served
-    assert isinstance(call.pop("app"), Guard)
+    guard = call.pop("app")
+    assert isinstance(guard, Guard)
+    assert isinstance(guard.pages, Pages) and guard.pages.ui == ui_dir()
     assert call == {
         "host": "127.0.0.1",
         "port": 8765,
