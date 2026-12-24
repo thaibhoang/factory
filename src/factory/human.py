@@ -18,8 +18,10 @@ from factory.models import HUMAN, ROLES, Event, HumanRequest, Job, feature_of
 from factory.orchestrator import JOIN_KEY
 from factory.routing import APPROVING
 from factory.services import Services
+from factory.store.human import READY_CAUSE
 
-NEEDS_TEXT = frozenset({"needs_human", "rounds"})  # resuming these without new information only loops
+# resuming these without new information only loops
+NEEDS_TEXT = frozenset({"needs_human", "rounds", READY_CAUSE})
 _FEAT_FILE = re.compile(r"^FEAT-(\d{3,})")
 
 

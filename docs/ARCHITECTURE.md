@@ -55,7 +55,7 @@ Subjects: feature `FEAT-012`, task `T-012-03` (same IDs as ctxkit).
 | `GateOutcome` | `passed: bool`, `findings: list[Finding]`, `summary: str` (≤ 300 tokens, already trimmed), `details_path` |
 | `Event` | `id`, `ts`, `kind`, `project`, `subject?`, `role?`, `run_id?`, `job_id?`, `data: dict` |
 | `Job` | `id`, `kind` (`stage`, …), `project`, `subject`, `role?`, `payload: dict`, `state` (`queued, leased, done, failed, dead, cancelled`), `attempts` (incremented by `lease`), `max_attempts`, `not_before`, `priority`, `idempotency_key`, `lease_owner?`, `lease_until?`, `last_error?` |
-| `StageResult` | `run_id`, `handoff_id`, `next_role`, `status` (`routed, escalated, denied, verify_failed`), `enqueued: list[job id]` |
+| `StageResult` | `run_id`, `handoff_id`, `next_role`, `status` (`routed, escalated, denied, verify_failed, done`), `enqueued: list[job id]` |
 
 Pydantic v2 models, frozen where practical. Event kinds are strings with constants in `factory.events`
 (`run.started`, `run.finished`, `run.denied`, `run.killed`, `verify.finished`, `handoff.accepted`,
@@ -206,6 +206,16 @@ repos `.runs`, `.events`, `.context`); blocks put their repos in their own `stor
    or the task card's `acs`, else null); when every task of the feature is done, one `pm` job on the feature is enqueued (key
    `"{feature}:pm:tasks-done:<hash of the task ids>"`, so a later task wave joins again). NullContext learns a feature's tasks from task IDs in pm/tech `refs`.
 9. Return `StageResult(run_id, handoff_id, next_role, status)`.
+
+Finishing a feature (native context only): `pm` → `done` → `human`, offered and accepted only on a feature
+whose tasks are all `done` (without tasks: qa accepted the feature) and with no `open` questions. When
+`context.finishes(h)` is true (never under ctxkit, nor while a repeated finding is due, which escalates as
+usual), step 8 is replaced: `handoff.accepted`, `route.decided` (`next_role: human`) and `feature.ready` (data
+`cause: feature_ready`, `reason`, `handoff_id`, `branch`, `worktree`) are committed with the handoff and the
+human request in **one transaction**, no job is enqueued and the status is `done`. It is not an escalation: no
+`escalated` event, no escalation metrics, no loop cap reset. A re-run of a job that has a `feature.ready` event
+returns at once. A feature has at most one `feature_ready` request open or dismissed (only an answer allows a
+new one), and `job.dead` of the finishing job opens nothing. `feature.done` still means the join started.
 
 `handoff.accepted` data carries `status`, `to`, `findings [{id, sev, ref, at, msg, source}]`, `closed`,
 `resolves`, all with the **stored, qualified ids** (`submit_handoff` returns them; ctxkit's own numbering

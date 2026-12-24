@@ -37,6 +37,7 @@ from factory.ports import HandoffError, StreamAction, StreamCallback
 from factory.progress import visits_without_progress
 from factory.routing import NEEDS_HUMAN
 from factory.services import Services
+from factory.store.human import READY_CAUSE
 
 log = logging.getLogger(__name__)
 
@@ -163,6 +164,9 @@ class Orchestrator:
         if job.kind != "stage" or not job.role:
             raise ValueError(f"run_stage needs a stage job with a role, got kind={job.kind} role={job.role}")
         project = self.cfg.project(job.project)
+        finished = self._already_finished(job)
+        if finished is not None:
+            return finished
         worktree = Path(job.payload.get("worktree") or project.repo_path)
         plan = self._plan(job, project, worktree)
         self._emit(ev.RUN_PLANNED, plan, job, model=plan.model, effort=plan.effort, max_turns=plan.max_turns)
@@ -244,6 +248,8 @@ class Orchestrator:
                 handoff, stored, verify_failed = synthetic, False, True
         elif outcomes and plan.role in AUTHOR_ROLES:  # checked and passed (no outcome = nothing was checked)
             ctxp.checks_passed(project, worktree, plan.subject, plan.role)  # also for agent-stored handoffs
+        if ctxp.finishes(project, worktree, handoff):
+            return self._finish(project, worktree, plan, job, handoff, stored)
         if not stored:
             submitted = self._submit(project, worktree, plan, job, handoff)
             if submitted is None:
@@ -279,6 +285,44 @@ class Orchestrator:
             status="verify_failed" if verify_failed else "routed",
             enqueued=enqueued,
         )
+
+    def _already_finished(self, job: Job) -> StageResult | None:
+        """A re-run (crash before the job completed) of the job that finished a feature does nothing."""
+        for e in self.s.store.events.list(kind=ev.FEATURE_READY, project=job.project, subject=job.subject):
+            if e.job_id == job.id:
+                return StageResult(
+                    run_id=e.run_id, handoff_id=e.data["handoff_id"], next_role=HUMAN, status="done"
+                )
+        return None
+
+    def _finish(
+        self, project: ProjectRef, worktree: Path, plan: RunPlan, job: Job, h: Handoff, stored: bool
+    ) -> StageResult:
+        """Stop the pipeline on a finished feature. One transaction, so a crash leaves either nothing or the
+        handoff, its events and the ready request."""
+        with self.s.store.db.tx():
+            if stored:
+                self._accepted(plan, job, h)
+            else:
+                submitted = self._submit(project, worktree, plan, job, h)
+                if submitted is None:
+                    return self._human(plan, None, "escalated")
+                h = submitted
+            assert h.id is not None
+            self.s.store.runs.set_handoff(plan.run_id, h.id)
+            self._emit(ev.ROUTE_DECIDED, plan, job, handoff_id=h.id, next_role=HUMAN)
+            branch = f"ctx/{plan.subject}"
+            self._emit(
+                ev.FEATURE_READY,
+                plan,
+                job,
+                cause=READY_CAUSE,
+                reason=f"{plan.subject} is ready for your review and merge (branch {branch})",
+                handoff_id=h.id,
+                branch=branch,
+                worktree=str(plan.worktree),
+            )
+        return self._human(plan, h.id, "done")
 
     def _plan_run(self, plan: RunPlan, ctx: StageCtx, job: Job) -> RunPlan | StageResult:
         try:

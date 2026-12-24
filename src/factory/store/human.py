@@ -12,6 +12,7 @@ from factory.models import Event, HumanRequest, feature_of
 from factory.store.db import Database
 
 _TOP = "CAST(substr({col}, 6) AS INTEGER)"
+READY_CAUSE = "feature_ready"  # a finished feature waiting for review and merge; not an escalation
 
 
 class HumanRepo:
@@ -44,11 +45,29 @@ class HumanRepo:
 
     # -- requests
     def open_from_event(self, e: Event) -> None:
-        """One open request per job: a job that escalates again (a re-run after a crash) updates its own."""
+        """One open request per job: a job that escalates again (a re-run after a crash) updates its own.
+        A feature gets one ready request until it is answered, and the job that finished it opens no other
+        for `feature.ready` or `job.dead`."""
         cause = "dead" if e.kind == ev.JOB_DEAD else str(e.data.get("cause") or "unknown")
         reason = str(e.data.get("reason") or e.data.get("error") or "")
         data = {k: v for k, v in e.data.items() if k not in ("cause", "reason")}
         with self.db.tx() as c:
+            if (
+                e.kind in (ev.FEATURE_READY, ev.JOB_DEAD)
+                and c.execute(
+                    "SELECT 1 FROM human_requests WHERE job_id=? AND cause=?", (e.job_id, READY_CAUSE)
+                ).fetchone()
+            ):
+                return
+            if (
+                e.kind == ev.FEATURE_READY
+                and c.execute(
+                    "SELECT 1 FROM human_requests WHERE project=? AND subject=? AND cause=?"
+                    " AND state IN ('open', 'dismissed')",
+                    (e.project, e.subject, READY_CAUSE),
+                ).fetchone()
+            ):
+                return
             c.execute(
                 "INSERT INTO human_requests(id, project, subject, role, cause, reason, data, run_id, job_id,"
                 " created_at) VALUES (?,?,?,?,?,?,?,?,?,?)"

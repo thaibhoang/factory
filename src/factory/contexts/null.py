@@ -110,6 +110,15 @@ class NullContext:
     def statuses(self, role: str, subject: str) -> list[str]:
         return allowed_statuses(role, finish=bool(FEATURE_RE.match(subject)))
 
+    def finishes(self, project: ProjectRef, worktree: Path, h: Handoff) -> bool:
+        """A `pm` `done` that ends its feature. A repeated finding still wins: that one is an escalation."""
+        return (
+            (h.from_role, h.status) == FINISH
+            and bool(FEATURE_RE.match(h.subject))
+            and not h.open
+            and not escalation_due(self.findings(project, worktree, h.subject))
+        )
+
     def latest_handoff(self, project: ProjectRef, worktree: Path, subject: str) -> Handoff | None:
         hs = self.repo.handoffs(project.name, subject)
         return hs[-1] if hs else None

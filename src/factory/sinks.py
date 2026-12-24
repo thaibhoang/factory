@@ -20,7 +20,8 @@ class StoreEventSink:
     def emit(self, e: Event) -> None:
         with self.store.db.tx():
             self.store.events.insert(e)
-            if e.kind in (ev.ESCALATED, ev.JOB_DEAD):  # never an escalation without an inbox entry
+            # never an escalation or a finished feature without an inbox entry
+            if e.kind in (ev.ESCALATED, ev.JOB_DEAD, ev.FEATURE_READY):
                 self.store.human.open_from_event(e)
         log.debug("event %s %s %s", e.kind, e.subject or "", e.data)
         self.hooks.dispatch_event(e)
