@@ -114,12 +114,11 @@ def test_statuses_offer_done_only_to_pm_on_a_feature(ctx: NullContext) -> None:
     assert "only if `done` is listed as allowed in this run" in " ".join(role_prompt("pm").split())
 
 
-def test_ctxkit_does_not_offer_done(tmp_path: Path) -> None:
-    pytest.importorskip("ctxkit")
+def test_ctxkit_does_not_offer_done() -> None:
     from factory.contexts.ctxkit import CtxkitContext
 
-    store = Store.open(tmp_path / "f.db")
-    assert "done" not in CtxkitContext(NullContext(store.context, FakeClock())).statuses("pm", FEAT)
+    # ctxkit is optional and imported by __init__ only; `statuses` needs no instance state
+    assert "done" not in object.__new__(CtxkitContext).statuses("pm", FEAT)
 
 
 def test_done_on_first_run(orch: Orchestrator) -> None:
