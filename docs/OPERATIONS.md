@@ -61,18 +61,23 @@ When `pm` says `done`, the pipeline stops and `factory inbox` shows a `feature_r
 
 Projects with `context: ctxkit` have no `done` and get no ready request.
 
-## Web API
+## Web UI and API
 
-The inbox, submit, the feature list and pause are also an HTTP API with a login (a browser UI comes later).
-It needs the sqlite queue.
+`factory web` serves a browser UI (log in, inbox, decide, submit) and, under `/api`, an HTTP API with a login
+that also has the feature list and pause. It needs the sqlite queue.
 
 1. Install the extra: `uv sync --extra web`. A later plain `uv sync` removes it again.
 2. Set the password (12 characters or more, asked twice): `factory web set-password`. Setting it again ends
    every session and lifts a login block, also while the server runs.
-3. Start: `factory web` (127.0.0.1:8765; `--host`, `--port`). There is no TLS: keep it on loopback and reach
+3. Build the UI (Node 24 or newer): `cd ui && npm ci && npm run build`. Build again after an update. The
+   server reads `ui/dist` of the factory's own source checkout, whatever directory it is started from; an
+   installation without the checkout has no UI.
+4. Start: `factory web` (127.0.0.1:8765; `--host`, `--port`). There is no TLS: keep it on loopback and reach
    it from your machine with `ssh -L 8765:127.0.0.1:8765 you@server`.
+5. Open `http://127.0.0.1:8765` in a browser and log in. Without a build that page says how to build; reload
+   after building, no restart is needed.
 
-Log in with `POST /api/login {"password": …}`; the answer sets the session cookie, valid for 7 days. After 5
+Only `/api` paths need the session; the files of the build are served without one. For the API, log in with `POST /api/login {"password": …}`; the answer sets the session cookie, valid for 7 days. After 5
 wrong passwords login is blocked for 1 minute, doubling up to 15. Every request but GET needs an `Origin`
 header equal to the address it is sent to (`http://127.0.0.1:8765`), and a body must be `application/json`.
 Failures answer `{"error": {"code", "message", "data"}}`.

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from factory.review import MAX_BYTES, read_text
+from factory.review import MAX_BYTES, read_bytes, read_text
 
 
 @pytest.fixture
@@ -54,6 +54,13 @@ def test_size_and_encoding(wt: Path) -> None:
     assert read_text(wt, "big") == (None, "too_large")
     assert read_text(wt, "latin1") == (None, "not_text")
     assert read_text(wt, "nul") == (None, "not_text")
+
+
+def test_bytes_up_to_the_given_limit(wt: Path) -> None:
+    (wt / "bin").write_bytes(b"a\0\xff")
+    assert read_bytes(wt, "bin", limit=3) == (b"a\0\xff", None)
+    assert read_bytes(wt, "bin", limit=2) == (None, "too_large")
+    assert read_bytes(wt, "../out/secret", limit=100) == (None, "outside")
 
 
 @pytest.mark.parametrize(("swap", "reason"), [("link", "outside"), ("fifo", "not_a_file")])

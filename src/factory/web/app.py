@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 from starlette.types import ASGIApp
@@ -12,6 +13,7 @@ from factory.web import api, errors
 from factory.web.api import Body
 from factory.web.auth import SESSION_S, Auth
 from factory.web.guard import COOKIE, SESSION_KEY, Guard
+from factory.web.pages import Pages
 
 
 class Login(Body):
@@ -22,7 +24,8 @@ def _expiry(expires_at: datetime) -> dict[str, str]:
     return {"expires_at": expires_at.isoformat()}
 
 
-def create_app(svc: HumanService, auth: Auth, *, host: str) -> ASGIApp:
+def create_app(svc: HumanService, auth: Auth, *, host: str, ui: Path | None = None) -> ASGIApp:
+    """`ui` is the directory of the UI build; None: there is no build."""
     app = FastAPI(
         docs_url=None,
         redoc_url=None,
@@ -59,4 +62,4 @@ def create_app(svc: HumanService, auth: Auth, *, host: str) -> ASGIApp:
         response.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict")
         return response
 
-    return Guard(app, auth, host=host)
+    return Guard(app, auth, host=host, pages=Pages(ui))

@@ -1,7 +1,8 @@
-"""The protection in front of the whole app (FEAT-002.AC8-AC10, AC22).
+"""The protection in front of the whole app (FEAT-002.AC8-AC10, AC22; FEAT-003.AC1-AC3).
 
 A plain ASGI wrapper outside FastAPI, so that FastAPI's own answers (500 included) pass through it and no
-route, known or unknown, can be reached around it.
+route, known or unknown, can be reached around it. Only `/api` paths need a session and reach FastAPI; every
+other path goes to the pages, which serve the UI build and nothing else.
 """
 
 from __future__ import annotations
@@ -23,6 +24,10 @@ COOKIE = "factory_session"
 SESSION_KEY = "factory.session"  # in the ASGI scope: (token, expires_at)
 LOGIN = ("POST", "/api/login")
 MAX_BODY = 1024 * 1024
+POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
 _LOCAL = frozenset({"127.0.0.1", "localhost", "[::1]"})
 
 
@@ -52,9 +57,14 @@ def _split_authority(value: str) -> tuple[str, str] | None:
     return name, port or "80"
 
 
+def _is_api(path: str) -> bool:
+    return path == "/api" or path.startswith("/api/")
+
+
 class Guard:
-    def __init__(self, app: ASGIApp, auth: Auth, *, host: str) -> None:
+    def __init__(self, app: ASGIApp, auth: Auth, *, host: str, pages: ASGIApp) -> None:
         self.app = app
+        self.pages = pages
         self.auth = auth
         self.names = _allowed_names(host)
 
@@ -74,6 +84,7 @@ class Guard:
                 headers = MutableHeaders(scope=message)
                 headers["Cache-Control"] = "no-store"
                 headers["X-Content-Type-Options"] = "nosniff"
+                headers["Content-Security-Policy"] = POLICY
             await send(message)
 
         try:
@@ -99,6 +110,11 @@ class Guard:
             if not origin.startswith("http://") or _split_authority(origin[len("http://") :]) != target:
                 await error(403, "cross_site", "the Origin header does not match")(scope, receive, send)
                 return
+
+        # one branch decides who needs a session and who answers, so that the two cannot disagree
+        if not _is_api(scope["path"]):
+            await self.pages(scope, receive, send)
+            return
 
         if (method, scope["path"]) != LOGIN:
             token = Request(scope).cookies.get(COOKIE)

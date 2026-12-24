@@ -297,12 +297,12 @@ Each plugin validates only its own section with its `config_model`. Unknown top-
 | 2 cost+trace | `src/factory/cost/**`, `src/factory/trace/**`, `src/factory/store/cost.py`, `src/factory/store/trace.py`, `tests/cost/**`, `tests/trace/**` | 020–029 | same |
 | 3 sandbox+queue | `src/factory/sandbox/**`, `src/factory/queue/**`, `src/factory/store/queue.py`, `docker/**`, `tests/sandbox/**`, `tests/queue/**`, `deploy/**` | 030–039 | same |
 | 4 evals+learning | `src/factory/evals/**`, `src/factory/learning/**`, `src/factory/store/learning.py`, `golden/**`, `tests/evals/**`, `tests/learning/**` | 040–049 | same |
-| 5 web | `src/factory/web/**`, `src/factory/store/web.py`, `tests/web/**` | 050–059 | same |
+| 5 web | `src/factory/web/**`, `src/factory/store/web.py`, `tests/web/**`, `ui/src/**` | 050–059 | same |
 
 A group that needs a core change (new hook arg, new port method) does **not** edit core: it writes the request
 in its handover notes ("CORE-REQUEST: …") and the coordinator applies it. Small additive fields on models are
 the usual answer.
 
 ## 9. Out of scope for v1
-Web UI in the browser (there is a web API, `factory web`; no frontend yet), multi-server, agent-in-container network egress proxy (design note only),
+Multi-server, agent-in-container network egress proxy (design note only),
 non-Claude engines (runner port allows them later), automatic edits to rules/prompts (learning only proposes).
