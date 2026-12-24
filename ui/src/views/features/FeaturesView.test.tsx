@@ -140,3 +140,20 @@ test("the list of another project is never shown under the chosen one", async ()
   await act(async () => beta.release(json([feature("FEAT-009")])))
   expect(await screen.findByRole("link", { name: "FEAT-009" })).toBeTruthy()
 })
+
+test("Back and forward follow the chosen project", async () => {
+  const { user } = renderApp("#/features?project=alpha", {
+    "GET /api/projects": PROJECTS,
+    [ALPHA]: json([feature("FEAT-001")]),
+    [BETA]: json([feature("FEAT-009")]),
+  })
+  await screen.findByRole("link", { name: "FEAT-001" })
+  await screen.findByRole("option", { name: "beta" })
+  await user.selectOptions(select(), "beta")
+  await screen.findByRole("link", { name: "FEAT-009" })
+  act(() => window.history.back())
+  expect(await screen.findByRole("link", { name: "FEAT-001" })).toBeTruthy()
+  expect(window.location.hash).toBe("#/features?project=alpha")
+  expect(select().value).toBe("alpha")
+  expect(screen.queryByRole("link", { name: "FEAT-009" })).toBeNull()
+})
