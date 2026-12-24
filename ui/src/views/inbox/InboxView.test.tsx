@@ -120,3 +120,13 @@ test("a failed project list does not hide the inbox", async () => {
   expect((await screen.findByRole("alert")).textContent).toContain("no projects")
   expect(await screen.findByText("reason of r1")).toBeTruthy()
 })
+
+test("hostile text in a reason is shown as text and makes no element", async () => {
+  const reason = '<script>alert(1)</script> <img src=x onerror=alert(1)> [a](javascript:alert(1)) ![b](data:,x)'
+  renderApp("", { "GET /api/projects": PROJECTS, "GET /api/requests": json([request("r1", { reason })]) })
+  await screen.findByRole("link", { name: "Duyệt đặc tả: FEAT-001" })
+  const [entry] = entries()
+  expect(entry!.textContent).toContain(reason)
+  expect(entry!.querySelector("script, img")).toBeNull()
+  expect(entry!.querySelectorAll("a")).toHaveLength(1)
+})
