@@ -30,6 +30,12 @@ def _q(s: Services) -> SqliteQueue:
     return s.queue
 
 
+def _state(q: SqliteQueue, job_id: str) -> str:
+    job = q.get(job_id)
+    assert job is not None
+    return job.state
+
+
 def test_plugin_wires_durable_queue_and_worker(qservices: tuple[FactoryConfig, Services]) -> None:
     _, s = qservices
     assert isinstance(s.queue, SqliteQueue) and isinstance(s.worker, DurableWorker)
@@ -115,7 +121,7 @@ def test_paused_worker_waits_and_resume_starts_the_next_job(
     states = []
 
     def resume() -> None:
-        states.extend([q.get("J1").state, q.get("J2").state])  # type: ignore[union-attr]
+        states.extend([_state(q, "J1"), _state(q, "J2")])
         q.resume()
 
     _on_idle_poll(q, monkeypatch, 5, resume)
@@ -123,7 +129,7 @@ def test_paused_worker_waits_and_resume_starts_the_next_job(
     with _watchdog(s.worker):
         assert s.worker.work(StubOrch(s, cfg, pause_first), max_jobs=2) == 2  # one call runs both
     assert states == ["done", "queued"]
-    assert q.get("J2").state == "done"  # type: ignore[union-attr]
+    assert _state(q, "J2") == "done"
     messages = [r.getMessage() for r in caplog.records]
     assert sum("queue paused" in m for m in messages) == 1
     assert sum("queue resumed" in m for m in messages) == 1
@@ -139,7 +145,7 @@ def test_once_returns_while_paused(qservices: tuple[FactoryConfig, Services]) ->
     with _watchdog(s.worker):
         assert s.worker.work(StubOrch(s, cfg, ok_result), once=True) == 0
         assert not s.worker.stop.is_set()  # it returned by itself
-    assert q.get("J1").state == "queued"  # type: ignore[union-attr]
+    assert _state(q, "J1") == "queued"
 
 
 def test_sigterm_stops_paused_worker(
@@ -152,14 +158,16 @@ def test_sigterm_stops_paused_worker(
     q.pause()
     signalled = []
 
-    def term() -> None:
+    def term() -> None:  # calls the handler `work()` installed; delivery is covered by the test below
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        handler(signal.SIGTERM, None)
         signalled.append(True)
-        os.kill(os.getpid(), signal.SIGTERM)
 
     _on_idle_poll(q, monkeypatch, 3, term)
     with _watchdog(s.worker):
         assert s.worker.work(StubOrch(s, cfg, ok_result)) == 0
-    assert signalled and q.get("J1").state == "queued"  # type: ignore[union-attr]
+    assert signalled and _state(q, "J1") == "queued"
 
 
 def test_crashing_stage_is_retried(qservices: tuple[FactoryConfig, Services]) -> None:
