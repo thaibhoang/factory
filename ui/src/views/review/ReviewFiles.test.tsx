@@ -120,3 +120,16 @@ test("a file that cannot be rendered falls back to its source", () => {
   expect(screen.getByRole("heading", { name: "docs/spec.md" })).toBeDefined()
   expect(container.textContent).toContain("# BREAK-THE-RENDERER")
 })
+
+test("autolinks, reference links and images inside links pass the same gate", () => {
+  const { container } = show(
+    "[ref][x] <javascript:alert(2)> www.example.com\n\n[![pic](javascript:alert(3))](http://e.com)\n\n[x]: javascript:alert(1)",
+  )
+  expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+    "http://www.example.com/",
+    "http://e.com/",
+  ])
+  expect(container.querySelector("img")).toBeNull()
+  expect(container.textContent).toContain("ref (javascript:alert(1))")
+  expect(container.textContent).toContain("[Hình: pic — javascript:alert(3)]")
+})
