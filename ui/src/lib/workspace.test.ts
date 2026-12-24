@@ -85,7 +85,7 @@ test("submits once, with the trimmed text; success empties the form", async () =
   const result: Submitted = { feature: "FEAT-001" }
   expect(workspace.submission()).toEqual({
     draft: { project: "", text: "" },
-    send: { state: "done", action: "submit", result },
+    send: { state: "done", action: "submit", result: { ...result, project: "p" } },
     attempts: [],
   })
   await submit("text")
