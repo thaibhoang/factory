@@ -17,7 +17,9 @@ from factory.verify.install import install_hooks
 from factory.verify.pins import VerifyState
 from factory.verify.profile import Profile, detect_profile, load_profile
 
-ProfileOpt = Annotated[str | None, typer.Option("--profile", help="go|python|rails|ts (default: detect)")]
+ProfileOpt = Annotated[
+    str | None, typer.Option("--profile", help="go|python|python-ts|rails|ts (default: detect)")
+]
 ProtectOpt = Annotated[list[str] | None, typer.Option("--protect", help="Extra protected glob.")]
 cli = typer.Typer(help="Deterministic verify gate and anti-cheat.", no_args_is_help=True)
 
@@ -25,7 +27,7 @@ cli = typer.Typer(help="Deterministic verify gate and anti-cheat.", no_args_is_h
 def _profile(worktree: Path, name: str | None) -> Profile:
     name = name or detect_profile(worktree)
     if not name:
-        typer.echo("cannot detect the stack: pass --profile (go, python, rails, ts)", err=True)
+        typer.echo("cannot detect the stack: pass --profile (go, python, python-ts, rails, ts)", err=True)
         raise typer.Exit(2)
     try:
         return load_profile(name)

@@ -8,7 +8,7 @@ import shlex
 from functools import cache
 from importlib import resources
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -30,8 +30,9 @@ SKIP_DIRS = frozenset({".git", "node_modules", "vendor", ".venv", "venv", "__pyc
 
 class Step(BaseModel):
     """One check. `cmd` is a shell string; placeholders (shell-quoted on substitution):
-    `{files}` changed files matching `files`, `{tests}` related test files, `{packages}` Go-style `./dir`
-    of `{files}`, `{base}` base sha, `{race}` `-race` when enabled. With `scope: changed`, an empty
+    `{files}` changed files matching `files`, `{tests}` related test files (also matching `files`),
+    `{packages}` Go-style `./dir` of `{files}`, `{base}` base sha, `{race}` `-race` when enabled. With
+    `scope: changed`, an empty
     placeholder list skips the step. `when`: shell condition; a non-zero exit skips the step (warned).
     `kind: test` steps run the tests; for collect-only roles (qa) they run `collect` instead (compile/collect
     the tests without running them) or are skipped when it is unset. `evidence`: regex that must match the
@@ -57,8 +58,9 @@ class Step(BaseModel):
 class Deps(BaseModel):
     """How the factory rebuilds dependencies from lockfiles into a factory-owned dir (`$VERIFY_DEPS`, keyed by
     the lockfile contents) instead of using the worktree's. `install` runs once per key (network allowed);
-    `link`: worktree path replaced by a symlink to `$VERIFY_DEPS/<link>` before the checks; `env`: added to
-    every check when installed (`{deps}` = the dir). No lockfile but a `requires` file → the check fails."""
+    `link`: worktree path replaced by a symlink to `$VERIFY_DEPS/<link>` (if installed) before the checks;
+    `env`: added to every check when installed (`{deps}` = the dir). No lockfile but a `requires` file →
+    the check fails."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -119,6 +121,16 @@ class SectionRule(BaseModel):
     lines: str | None = None
 
 
+class CommentRule(BaseModel):
+    """Comment syntax of the files matching `globs`, in a profile that covers several languages."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    globs: tuple[str, ...]
+    line: tuple[str, ...] = ()
+    block: tuple[tuple[str, str], ...] = ()
+
+
 class Profile(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -135,6 +147,7 @@ class Profile(BaseModel):
     suppress_patterns: tuple[str, ...] = ()  # inline lint/type suppressions, any changed file
     line_comments: tuple[str, ...] = ()
     block_comments: tuple[tuple[str, str], ...] = ()
+    comment_rules: tuple[CommentRule, ...] = ()  # the first match wins over the two above
     config_globs: tuple[str, ...] = Field(default=())  # stack's verify/lint config, on top of COMMON
     config_sections: tuple[SectionRule, ...] = ()
     lockfiles: tuple[str, ...] = ()  # dependency pins: changes are config (major unless allowed)
@@ -152,16 +165,31 @@ class Profile(BaseModel):
     def is_test(self, path: str) -> bool:
         return match_any(path, self.test_globs)
 
+    def comments(self, path: str) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+        """(line, block) comment syntax of a file."""
+        rule = next((r for r in self.comment_rules if match_any(path, r.globs)), None)
+        return (rule.line, rule.block) if rule else (self.line_comments, self.block_comments)
 
-PROFILE_NAMES = ("go", "python", "rails", "ts")
+
+PROFILE_NAMES = ("go", "python", "python-ts", "rails", "ts")
 
 
 @cache
 def load_profile(name: str) -> Profile:
     if name not in PROFILE_NAMES:
         raise ValueError(f"unknown verify profile {name!r} (known: {', '.join(PROFILE_NAMES)})")
+    return Profile.model_validate(_profile_data(name))
+
+
+def _profile_data(name: str) -> dict[str, Any]:
+    """The file's data. `extends: [a, b]`: lists of a and b are joined; the file's own keys replace them."""
     text = resources.files("factory").joinpath("profiles", f"{name}.yaml").read_text(encoding="utf-8")
-    return Profile.model_validate(yaml.safe_load(text))
+    own: dict[str, Any] = yaml.safe_load(text)
+    out: dict[str, Any] = {}
+    for parent in own.pop("extends", ()):
+        for k, v in _profile_data(parent).items():
+            out[k] = [*out[k], *v] if isinstance(v, list) and k in out else v
+    return {**out, **own}
 
 
 def detect_profile(worktree: Path) -> str | None:
@@ -262,7 +290,8 @@ def render(
     if "{packages}" in template:
         values["packages"] = sorted({"./" + str(Path(f).parent) if "/" in f else "." for f in files})
     if "{tests}" in template:
-        values["tests"] = related_tests(worktree, profile, changed)
+        tests = related_tests(worktree, profile, changed)
+        values["tests"] = [t for t in tests if not step.files or match_any(t, step.files)]
     if "{patch}" in template:
         if patch is None:
             return None

@@ -1,0 +1,43 @@
+# Python repo with a TypeScript UI in `ui/` (own package.json and package-lock.json; Vite, vitest, ESLint).
+# The UI steps check the whole UI when any of its files changed; the Python steps are those of `python`.
+name: python-ts
+extends: [python, ts]
+format: 'case {file} in *.py) ruff format --no-cache {file} ;; esac'
+line_comments: ['#']
+block_comments: [['"""', '"""'], ["'''", "'''"]]
+comment_rules:
+  - {globs: ['*.ts', '*.tsx', '*.js', '*.jsx', '*.mjs', '*.cjs'], line: ['//'], block: [['/*', '*/']]}
+deps:
+  lockfiles: [uv.lock, ui/package-lock.json]
+  install: 'if [ -f uv.lock ]; then UV_PROJECT_ENVIRONMENT="$VERIFY_DEPS/venv" UV_CACHE_DIR="$VERIFY_CACHE/uv"
+    uv sync --locked --no-install-project --all-extras || exit 1; fi;
+    if [ -f ui/package-lock.json ]; then mkdir -p "$VERIFY_DEPS/ui" && cp ui/package.json ui/package-lock.json "$VERIFY_DEPS/ui/"
+    && npm ci --ignore-scripts --no-audit --no-fund --prefix "$VERIFY_DEPS/ui" --cache "$VERIFY_CACHE/npm" || exit 1; fi'
+  link: ui/node_modules
+  env: {VERIFY_PYTHON: '{deps}/venv/bin/python'}
+steps:
+  - {name: lint, cmd: 'ruff check --no-cache --output-format concise {files}', scope: changed, files: ['*.py'],
+     timeout_s: 120, parser: ruff}
+  - name: typecheck
+    # the project's own mypy when its lockfile has one: mypy plugins (pydantic.mypy) load in mypy's own process
+    cmd: 'if [ -n "$VERIFY_PYTHON" ] && "$VERIFY_PYTHON" -P -c "import mypy" 2>/dev/null; then
+      "$VERIFY_PYTHON" -P -m mypy --cache-dir=/dev/null {files};
+      else mypy --cache-dir=/dev/null --python-executable "${VERIFY_PYTHON:-python}" {files}; fi'
+    scope: changed
+    files: ['*.py']
+    when: "test -f mypy.ini || test -f .mypy.ini || grep -qs '^\\[tool.mypy\\]' pyproject.toml"
+    timeout_s: 300
+    parser: mypy
+  # -P + cwd appended last: the real pytest is imported before any repo module can shadow it
+  - {name: test, kind: test, scope: changed, files: ['*.py'], timeout_s: 900, parser: pytest, evidence: '\b(\d+) passed\b',
+     cmd: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" "${VERIFY_PYTHON:-python}" -B -P -c "$VERIFY_PYTEST" -q --tb=line -p no:cacheprovider {tests}',
+     collect: 'PYTHONPYCACHEPREFIX="$(mktemp -d)" "${VERIFY_PYTHON:-python}" -B -P -c "$VERIFY_PYTEST" -q --collect-only -p no:cacheprovider {tests}'}
+  # {files} only decides whether a UI step runs. `--configLoader native`: Vite must not write into node_modules
+  - {name: ui-typecheck, scope: changed, files: ['ui/**'], timeout_s: 300, parser: tsc,
+     cmd: ': {files}; B=ui/node_modules/.bin; $B/tsc -p ui/tsconfig.json && $B/tsc -p ui/tsconfig.node.json'}
+  - {name: ui-lint, scope: changed, files: ['ui/**'], timeout_s: 300, parser: eslint,
+     cmd: ': {files}; cd ui && node_modules/.bin/eslint . --max-warnings 0'}
+  - {name: ui-test, kind: test, scope: changed, files: ['ui/**'], timeout_s: 600, evidence: 'Tests\s+([1-9]\d*) passed',
+     cmd: ': {files}; cd ui && NO_COLOR=1 node_modules/.bin/vitest run --configLoader native', collect: ': {files}; cd ui && node_modules/.bin/vitest list --configLoader native'}
+  - {name: ui-build, scope: changed, files: ['ui/**'], timeout_s: 300,
+     cmd: ': {files}; cd ui && node_modules/.bin/vite build --configLoader native --outDir "$(mktemp -d)"'}

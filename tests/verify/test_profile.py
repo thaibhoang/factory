@@ -6,11 +6,13 @@ from pathlib import Path
 
 import pytest
 
+from factory.verify.anticheat import blank_comments
 from factory.verify.globs import match
 from factory.verify.profile import (
     PROFILE_NAMES,
     Step,
     detect_profile,
+    is_config,
     load_profile,
     related_tests,
     render,
@@ -96,3 +98,34 @@ def test_repo_contract_prefers_verify_changed(tmp_path: Path) -> None:
     (tmp_path / "Makefile").write_text("verify:\n\ttrue\nverify-changed:\n\ttrue\n")
     step = repo_contract(tmp_path)
     assert step is not None and step.cmd == "make verify-changed BASE={base}"
+
+
+def test_python_ts_joins_both_profiles_and_keeps_their_rules_apart(tmp_path: Path) -> None:
+    p, py = load_profile("python-ts"), load_profile("python")
+    assert p.steps[: len(py.steps)] == py.steps  # copied, as `extends` replaces a key as a whole
+    assert p.is_test("tests/test_a.py") and p.is_test("ui/src/App.test.tsx")
+    for path in (
+        "uv.lock",
+        "ui/package-lock.json",
+        "ui/tsconfig.json",
+        "ui/eslint.config.js",
+        "ui/vite.config.ts",
+    ):
+        assert is_config(path, p), path
+    text = "a // b  # c\n"
+    assert blank_comments(text, p, "x.py") == "a // b     \n"
+    assert blank_comments(text, p, "ui/x.ts") == "a          \n"
+
+    for f in ("src/app.py", "tests/test_app.py", "ui/src/App.tsx", "ui/src/App.test.tsx"):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text("")
+
+    def runs(*changed: str) -> dict[str, str]:
+        cmds = {s.name: render(s, tmp_path, p, list(changed), "base", False) for s in p.steps}
+        return {name: cmd for name, cmd in cmds.items() if cmd}
+
+    ui = runs("ui/src/App.tsx")
+    assert set(ui) == {"ui-typecheck", "ui-lint", "ui-test", "ui-build"}
+    assert set(runs("src/app.py")) == {"lint", "typecheck", "test"}
+    both = runs("src/app.py", "ui/src/App.tsx")
+    assert "test_app.py" in both["test"] and "App.test.tsx" not in both["test"]  # pytest gets no UI test
