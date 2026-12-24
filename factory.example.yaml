@@ -91,7 +91,7 @@ roles:
 #   pids_limit: 512
 #   default_stack: go        # when the spec names none and no marker file (go.mod, Gemfile, …) is found
 #   user: auto               # worktree owner's uid:gid
-#   env_allow: [LANG, "LC_*", TZ, CI, BASE, "GO*", "PIP_*"]   # *TOKEN*/*KEY*/*SECRET*/*PASSWORD* always dropped
+#   env_allow: [LANG, "LC_*", TZ, CI, BASE, "GO*", "PIP_*", "VERIFY_*"]   # *TOKEN*/*KEY*/*SECRET*/*PASSWORD* always dropped
 #   build_args: []           # extra `docker build` args for `factory sandbox build-images`
 
 # --- queue block (plugin factory.queue). Select the durable worker with `worker: {kind: durable}`.

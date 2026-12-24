@@ -193,3 +193,11 @@ def test_containers_are_labelled_and_orphans_reaped(tmp_path: Path) -> None:
     proc = FakeProc().on(["docker", "ps"], stdout=ps)
     assert sbx(proc).reap_orphans() == ["c2"]
     assert [c["argv"] for c in proc.calls[1:]] == [["docker", "kill", "c2"]]
+
+
+def test_verify_variables_reach_the_container() -> None:
+    """The verify block passes its cache, deps and interpreter paths this way; without them no dependency can
+    be rebuilt and `python -c "$VERIFY_PYTEST"` runs nothing (exit 0, no tests)."""
+    names = ("VERIFY_CACHE", "VERIFY_DEPS", "VERIFY_PYTHON", "VERIFY_PYTEST")
+    kept, dropped = filter_env(dict.fromkeys(names, "x"), SandboxConfig().env_allow)
+    assert sorted(kept) == sorted(names) and dropped == []

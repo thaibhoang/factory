@@ -52,7 +52,10 @@ steps:
   - {name: lint, cmd: 'ruff check --no-cache --output-format concise {files}', scope: changed, files: ['*.py'],
      timeout_s: 120, parser: ruff}
   - name: typecheck
-    cmd: 'mypy --cache-dir=/dev/null --python-executable "${VERIFY_PYTHON:-python}" {files}'
+    # the project's own mypy when its lockfile has one: mypy plugins (pydantic.mypy) load in mypy's own process
+    cmd: 'if [ -n "$VERIFY_PYTHON" ] && "$VERIFY_PYTHON" -P -c "import mypy" 2>/dev/null; then
+      "$VERIFY_PYTHON" -P -m mypy --cache-dir=/dev/null {files};
+      else mypy --cache-dir=/dev/null --python-executable "${VERIFY_PYTHON:-python}" {files}; fi'
     scope: changed
     files: ['*.py']
     when: "test -f mypy.ini || test -f .mypy.ini || grep -qs '^\\[tool.mypy\\]' pyproject.toml"

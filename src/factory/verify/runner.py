@@ -355,7 +355,8 @@ def prepare_deps(
             msg = f"{need[0]} without {names}: dependencies cannot be rebuilt (commit a lockfile)"
             return {}, StepResult("deps", "fail", exit_code=None, problems=(Problem(need[0], msg),)), ""
         return {}, None, ""
-    h = hashlib.sha256(profile.name.encode())
+    # one copy per kind of sandbox: a venv built on the host points at an interpreter no container has
+    h = hashlib.sha256(f"{profile.name}\0{type(sandbox).__name__}".encode())
     for lf in locks:
         h.update(lf.encode() + b"\0" + (worktree / lf).read_bytes() + b"\0")
     target = deps_root / h.hexdigest()[:24]

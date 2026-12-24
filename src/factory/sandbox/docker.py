@@ -47,8 +47,10 @@ DEFAULT_CACHES: dict[str, dict[str, str]] = {
     "ruby": {"factory-bundle": "/cache/bundle"},
     "node": {"factory-npm": "/cache/npm"},
 }
+# VERIFY_*: set by the verify block itself (cache, deps and interpreter paths); its checks need them
 DEFAULT_ENV_ALLOW = ["LANG", "LC_*", "TZ", "CI", "BASE", "GO*", "CGO_ENABLED", "PYTHON*", "PIP_*", "PYTEST_*",
-                     "NODE_ENV", "NPM_CONFIG_*", "BUNDLE_*", "RAILS_ENV", "RACK_ENV"]  # fmt: skip
+                     "NODE_ENV", "NPM_CONFIG_*", "BUNDLE_*", "RAILS_ENV", "RACK_ENV",
+                     "VERIFY_*"]  # fmt: skip
 
 
 class SandboxConfig(BaseModel):
