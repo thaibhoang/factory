@@ -11,8 +11,8 @@ Spec: `docs/specs/FEAT-003.md`. No migration, no new config, no new package, no 
 | T-003-02 | UI logic without screens: API client, session, workspace, routes | AC6, AC7, AC8, AC18, AC19 | – |
 | T-003-03 | UI shell: login, navigation, shared components, placeholder views | AC6–AC9, AC19 | 02 |
 | T-003-04 | inbox | AC9–AC11, AC14, AC19 | 03 |
-| T-003-05 | files to review, Markdown | AC9, AC13, AC14, AC19 | 03 |
-| T-003-06 | request page and decisions | AC7–AC9, AC11, AC12, AC14–AC16, AC19 | 03 |
+| T-003-05 | files to review, Markdown (the component) | AC9, AC13, AC14, AC19 | 03 |
+| T-003-06 | request page, with the files to review mounted, and decisions | AC7–AC9, AC11–AC16, AC19 | 03 |
 | T-003-07 | new request | AC7–AC9, AC17–AC19 | 03 |
 
 01 and 02 can run at the same time, then 04 to 07. No task is `[trivial]`. Cards:
@@ -42,8 +42,8 @@ Spec: `docs/specs/FEAT-003.md`. No migration, no new config, no new package, no 
   code: [ui/src/views/review/**]
   after: [T-003-03]
 - id: T-003-06
-  acs: [FEAT-003.AC7, FEAT-003.AC8, FEAT-003.AC9, FEAT-003.AC11, FEAT-003.AC12, FEAT-003.AC14, FEAT-003.AC15,
-        FEAT-003.AC16, FEAT-003.AC19]
+  acs: [FEAT-003.AC7, FEAT-003.AC8, FEAT-003.AC9, FEAT-003.AC11, FEAT-003.AC12, FEAT-003.AC13, FEAT-003.AC14,
+        FEAT-003.AC15, FEAT-003.AC16, FEAT-003.AC19]
   code: [ui/src/views/request/**]
   after: [T-003-03]
 - id: T-003-07
@@ -160,12 +160,16 @@ several unclear pairs and back to the first.
 - `views/index.tsx`: the one list of views (route, component, navigation label or none). FEAT-004 adds there.
 - Placeholders with final names and props, so that 04 to 07 each touch one directory: `inbox/InboxView` (`project`),
   `request/RequestView` (`id`), `submit/SubmitView`, `review/ReviewFiles` (`review`).
+- **Contract of `ReviewFiles`**, kept by the placeholder and by T-003-05, so that the test of T-003-06 passes with either:
+  prop `review: Review` (never null); a `<section>` with the accessible name `Tệp cần duyệt`; in it one heading per
+  file whose accessible name is exactly the relative path, and `review.error` as text when set. It uses no services
+  and no query. The placeholder does just this, without the file texts.
 - `components/`: `ErrorNote` (Vietnamese title, then the server's message or the "no answer" text), `PlainText`
   (`pre-wrap`, breaks long words), `ErrorBoundary` (optional fallback), `Page` (one `h1`, focused after a change of
   address, never after a refresh).
 - Login: wrong password; blocked, with the time counting down from `Retry-After`; one call at a time.
 - Never use `href="#…"` for a jump inside the page: it would change the route.
-- `test/render.tsx`: `renderApp(address, answers)`. View tests go through the whole `App`.
+- `test/render.tsx`: `renderApp(address, answers)`. Tests of 04, 06 and 07 go through the whole `App`; 05 does not.
 
 ## T-003-04: inbox
 - `GET /api/requests` with the project in the query key and no placeholder data (another project's list must not show).
@@ -175,6 +179,8 @@ several unclear pairs and back to the first.
 - Reason is `PlainText`; the entry links to `#/requests/{id}`.
 
 ## T-003-05: files and Markdown
+- Replaces the placeholder `ReviewFiles` and keeps its contract (T-003-03). Tests render `<ReviewFiles review={…} />`
+  directly, never through `App` or `RequestView`: T-003-06 mounts it, in parallel.
 - `react-markdown` with `remark-gfm`; no `rehype-raw`, no `skipHtml` (raw HTML then shows as text). Files over 200 kB open
   in the source view, and an `ErrorBoundary` falls back to the source: a hostile file must not take the page down.
 - `urlTransform` returns the address unchanged (the default blanks unsafe ones, and we must show them). So the `a` and
@@ -198,6 +204,11 @@ several unclear pairs and back to the first.
 - Dismiss: the note is on the page; a native `<dialog>` only asks for confirmation. jsdom has no `showModal`: stub it
   in the test, not in the configuration.
 - Questions are in `request.data.questions` (may be missing). Use `review`, not `to_review` or `worktree`.
+- **Mounts `ReviewFiles`** (AC13) whenever `review` is not null, open or closed: the server sends it only for
+  `approve_spec`. Do not edit `views/review/`. Test through `App`: an `approve_spec` request shows the section
+  `Tệp cần duyệt` with a heading for every path; one with `review.error` shows the error; another cause (`review: null`)
+  has no such section. Assert only the contract of T-003-03, not file texts, and use `.txt` files in the answer, so the
+  test passes before and after T-003-05 is merged.
 
 ## T-003-07: new request
 - A single configured project is preselected without writing it into the draft; the attempt gets the effective one.
