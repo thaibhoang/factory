@@ -9,11 +9,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from getpass import getuser
 from importlib import resources
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
+import yaml
 
 from factory.config import (
     CONFIG_ENV,
@@ -27,6 +31,9 @@ from factory.config import (
 from factory.ids import new_id
 from factory.models import Job
 from factory.plugins import PluginError
+
+if TYPE_CHECKING:
+    from factory.human import HumanService
 
 app = typer.Typer(
     help="Self-hosted multi-agent software factory.", no_args_is_help=True, pretty_exceptions_enable=False
@@ -101,6 +108,98 @@ def run_stage(
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(2) from e
     typer.echo(res.model_dump_json(indent=2))
+
+
+def _human() -> HumanService:
+    from factory.human import HumanService
+    from factory.services import build_services
+
+    cfg = _cfg()
+    if cfg.provider_name("queue", "memory") == "memory":
+        typer.echo("error: needs `queue: {kind: sqlite}`: a memory queue is lost on exit", err=True)
+        raise typer.Exit(2)
+    return HumanService(cfg, build_services(cfg))
+
+
+@contextmanager
+def _human_errors() -> Iterator[None]:
+    from factory.human import HumanError
+
+    try:
+        yield
+    except (HumanError, ConfigError) as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(2) from e
+
+
+def _text(value: str) -> str:
+    return sys.stdin.read() if value == "-" else value
+
+
+@app.command()
+def submit(
+    project: Annotated[str, typer.Argument()],
+    request: Annotated[str, typer.Argument(help="What you want built; `-` reads stdin.")],
+    priority: Annotated[int, typer.Option(help="Higher runs first.")] = 0,
+) -> None:
+    """Give the factory a new feature (starts at the ba stage)."""
+    svc = _human()
+    with _human_errors():
+        fid, job = svc.submit(project, _text(request), by=getuser(), priority=priority)
+    typer.echo(f"{fid} queued ({job.id})")
+
+
+@app.command()
+def inbox(
+    project: Annotated[str | None, typer.Option()] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Work that waits for you (oldest first)."""
+    items = _human().inbox(project)
+    if as_json:
+        typer.echo(json.dumps([r.model_dump(mode="json") for r in items], indent=2))
+        return
+    if not items:
+        typer.echo("nothing waits for you")
+    for r in items:
+        ask = "; ".join(r.questions) or r.reason
+        head = f"{r.id[-6:]}  {r.project}  {r.subject}  {r.role or '-'}  {r.cause}"
+        typer.echo(f"{head}\n        {ask[:300]}")
+
+
+@app.command()
+def show(request: Annotated[str, typer.Argument(help="Request id or its last characters.")]) -> None:
+    """Everything about one request: handoff, open findings, cost, earlier answers (YAML)."""
+    svc = _human()
+    with _human_errors():
+        doc = svc.details(request)
+    typer.echo(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=110))
+
+
+@app.command()
+def answer(
+    request: Annotated[str, typer.Argument(help="Request id or its last characters.")],
+    text: Annotated[str, typer.Argument(help="Your decision; `-` reads stdin.")] = "",
+    role: Annotated[str | None, typer.Option(help="Resume at this role instead of the default.")] = None,
+    add_budget: Annotated[float | None, typer.Option(help="Extra USD for the budget that ran out.")] = None,
+) -> None:
+    """Answer a request: the work resumes and every later stage sees the answer."""
+    svc = _human()
+    with _human_errors():
+        job = svc.answer(request, _text(text), by=getuser(), role=role, add_budget=add_budget)
+    typer.echo(f"{job.subject} resumes at {job.role} ({job.id})")
+
+
+@app.command()
+def dismiss(
+    request: Annotated[str, typer.Argument(help="Request id or its last characters.")],
+    note: Annotated[str, typer.Argument()] = "",
+) -> None:
+    """Close a request without running anything (you solved it by hand, or drop the work)."""
+    svc = _human()
+    with _human_errors():
+        svc.dismiss(request, note, by=getuser())
+    typer.echo("dismissed")
 
 
 @app.command()

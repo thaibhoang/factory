@@ -102,6 +102,13 @@ class CtxkitContext:
     def checks_passed(self, project: ProjectRef, worktree: Path, subject: str, role: str) -> None:
         self.native.checks_passed(project, worktree, subject, role)
 
+    def reset_rounds(self, project: ProjectRef, worktree: Path, subject: str) -> None:
+        proj = self._proj(worktree)
+        if not hasattr(proj, "reset_rounds"):
+            raise RuntimeError("this ctxkit has no Project.reset_rounds: update ctxkit")
+        proj.reset_rounds(subject)
+        self.native.reset_rounds(project, worktree, subject)
+
     def route(self, project: ProjectRef, worktree: Path, h: Handoff) -> str:
         if h.from_role == SYSTEM:
             return self.native.route(project, worktree, h)

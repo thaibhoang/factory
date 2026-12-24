@@ -209,6 +209,31 @@ class Event(_Frozen):
     data: dict[str, Any] = Field(default_factory=dict)
 
 
+class HumanRequest(_Frozen):
+    """Something only a human can move on: an escalation or a dead job (`cause`: ESCALATION_CAUSES | dead)."""
+
+    id: str
+    project: str
+    subject: str
+    role: str | None = None  # the stage that stopped
+    cause: str
+    reason: str = ""
+    data: dict[str, Any] = Field(default_factory=dict)  # the event's data: questions, status, to, worktree, …
+    run_id: str | None = None
+    job_id: str | None = None
+    state: Literal["open", "answered", "dismissed"] = "open"
+    created_at: datetime
+    answer: str | None = None
+    closed_by: str | None = None
+    closed_at: datetime | None = None
+    next_job_id: str | None = None
+
+    @property
+    def questions(self) -> list[str]:
+        q = self.data.get("questions")
+        return [str(x) for x in q] if isinstance(q, list) else []
+
+
 class Job(_Frozen):
     id: str
     kind: str = "stage"

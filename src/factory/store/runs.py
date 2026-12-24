@@ -77,6 +77,16 @@ class RunRepo:
         rows = self.db.query("SELECT * FROM runs WHERE id=?", (run_id,))
         return dict(rows[0]) if rows else None
 
+    def feature_cost(self, project: str, feature: str) -> float:
+        """Reported spend of a feature and its tasks."""
+        num = feature.removeprefix("FEAT-")
+        r = self.db.query(
+            "SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM runs"
+            " WHERE project=? AND (subject=? OR subject GLOB ?)",
+            (project, feature, f"T-{num}-*"),
+        )
+        return float(r[0]["usd"])
+
     def list(self, project: str | None = None, subject: str | None = None) -> list[dict[str, Any]]:
         sql, params = "SELECT * FROM runs WHERE 1=1", []
         if project:

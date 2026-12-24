@@ -1,9 +1,10 @@
-"""StoreEventSink: persist the event, then notify `on_event` observers."""
+"""StoreEventSink: persist the event (and the human request it opens), then notify `on_event` observers."""
 
 from __future__ import annotations
 
 import logging
 
+from factory import events as ev
 from factory.hooks import HookRegistry
 from factory.models import Event
 from factory.store import Store
@@ -17,6 +18,9 @@ class StoreEventSink:
         self.hooks = hooks
 
     def emit(self, e: Event) -> None:
-        self.store.events.insert(e)
+        with self.store.db.tx():
+            self.store.events.insert(e)
+            if e.kind in (ev.ESCALATED, ev.JOB_DEAD):  # never an escalation without an inbox entry
+                self.store.human.open_from_event(e)
         log.debug("event %s %s %s", e.kind, e.subject or "", e.data)
         self.hooks.dispatch_event(e)

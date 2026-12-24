@@ -7,6 +7,7 @@ from pathlib import Path
 from factory.store.context import ContextRepo
 from factory.store.db import Database
 from factory.store.events import EventRepo
+from factory.store.human import HumanRepo
 from factory.store.runs import RunRepo
 
 
@@ -18,6 +19,7 @@ class Store:
         self.runs = RunRepo(db)
         self.events = EventRepo(db)
         self.context = ContextRepo(db)
+        self.human = HumanRepo(db)
 
     @classmethod
     def open(cls, path: Path) -> Store:

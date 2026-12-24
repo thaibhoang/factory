@@ -55,6 +55,8 @@ ESCALATION_CAUSES = frozenset(
         "merge",
     }
 )
+ANSWERS_MAX_CHARS = 6000  # newest human answers win when a subject collected more than this
+REQUEST_ROLES = frozenset({"ba", "gate_spec"})  # who writes and who checks the spec sees the original request
 CHECK_NOTES_MAX_CHARS = 1200  # ≈ 300 tokens of passing-check summaries handed to the next stage
 DISPATCHABLE = frozenset({"todo", "blocked"})  # task states a gate_plan approval (re)sends to dev
 # payload keys inherited by the next stage job (protected/allow_config: verify; labels: cost attribution)
@@ -258,7 +260,16 @@ class Orchestrator:
             asked = handoff.status == NEEDS_HUMAN or (bool(handoff.open) and plan.role == "pm")
             cause = "needs_human" if asked else "rounds"  # otherwise the context escalated a repeated finding
             reason = f"routed to human after {handoff.status}"
-            self._escalate(plan, job, cause, reason, handoff_id=handoff.id)
+            self._escalate(
+                plan,
+                job,
+                cause,
+                reason,
+                handoff_id=handoff.id,
+                status=handoff.status,
+                to=handoff.to_role,
+                questions=list(handoff.open),
+            )
             return self._human(plan, handoff.id, "escalated")
         enqueued = self._enqueue_next(job, plan, project, worktree, handoff, next_role, check_notes(outcomes))
         return StageResult(
@@ -291,6 +302,7 @@ class Orchestrator:
     def _escalate(self, plan: RunPlan, job: Job, cause: str, reason: str, **data: Any) -> None:
         """`escalated` event; `cause` ∈ ESCALATION_CAUSES for metrics, `reason` for humans."""
         assert cause in ESCALATION_CAUSES, cause
+        data["worktree"] = str(plan.worktree)
         self._emit(ev.ESCALATED, plan, job, cause=cause, reason=reason, **data)
 
     def _submit(
@@ -351,11 +363,34 @@ class Orchestrator:
             parts.append(pack.notes)
         if job.payload.get("instructions"):
             parts.append("## Instructions\n" + str(job.payload["instructions"]))
+        elif plan.role in REQUEST_ROLES:
+            request = self.s.store.human.feature_request(plan.project.name, plan.subject)
+            if request:
+                parts.append("## Original request\n" + request)
+        answers = self._answers(plan)
+        if answers:
+            parts.append(answers)
         if job.payload.get("check_notes"):
             notes = str(job.payload["check_notes"])[:CHECK_NOTES_MAX_CHARS]
             parts.append("## Factory checks on the previous stage (passed, with notes)\n" + notes)
         parts.append(instructions(plan.role, plan.subject))
         return "\n".join(parts)
+
+    def _answers(self, plan: RunPlan) -> str:
+        """Human answers on the subject (a task also gets its feature's), for every stage that follows."""
+        blocks: list[str] = []
+        room = ANSWERS_MAX_CHARS
+        for r in reversed(self.s.store.human.answers(plan.project.name, plan.subject)):
+            asked = "; ".join(r.questions) or r.reason
+            block = f"- {r.subject}, asked by {r.role or 'the factory'}: {asked[:500]}\n  Answer: {r.answer}"
+            if blocks and len(block) > room:
+                break
+            blocks.append(block[:ANSWERS_MAX_CHARS])
+            room -= len(block)
+        if not blocks:
+            return ""
+        head = "## Decisions by the human (final: follow them, do not ask again; later ones win)\n"
+        return head + "\n".join(reversed(blocks))
 
     def _run_agent(self, plan: RunPlan, prompt: str, pack: Pack, job: Job) -> AgentResult:
         transcript = self.cfg.state_dir / "transcripts" / f"{plan.run_id}.jsonl"

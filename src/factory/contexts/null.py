@@ -243,6 +243,12 @@ class NullContext:
                 closed = f.model_copy(update={"state": "closed"})
                 self.repo.put_finding(project.name, closed, claim=claim, now=now)
 
+    def reset_rounds(self, project: ProjectRef, worktree: Path, subject: str) -> None:
+        now = self.clock.now()
+        for f, claim in self.repo.findings(project.name, subject):
+            if f.state != "closed" and f.rounds:
+                self.repo.put_finding(project.name, f.model_copy(update={"rounds": 0}), claim=claim, now=now)
+
     def route(self, project: ProjectRef, worktree: Path, h: Handoff) -> str:
         if h.status == NEEDS_HUMAN:
             return HUMAN

@@ -92,4 +92,10 @@ def mark_merged(
             err=True,
         )
         raise typer.Exit(1)
+    from factory.store.human import HumanRepo
+
+    human = HumanRepo(q.repo.db)
+    for r in human.requests(project=project):
+        if r.subject == task and r.cause == "merge":
+            human.close(r.id, "dismissed", answer="merged by hand", by="mark-merged", now=q.clock.now())
     typer.echo(f"{task} recorded as merged into {feature}")

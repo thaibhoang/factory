@@ -207,3 +207,24 @@ def test_task_cards_declared_in_the_pm_handoff_become_ctxkit_tasks(tmp_path: Pat
     assert meta["after"] == ["T-001-01"] and meta["labels"] == ["trivial"]
     assert meta["acs"] == ["FEAT-001.AC2"]
     assert ctx.pack(proj, r, "dev", "T-001-02", {}).tokens > 0
+
+
+def test_reset_rounds_after_a_human_answer(repo: Path, tmp_path: Path) -> None:
+    """ctxkit keeps its own round count: an answered escalation must not route to the human again."""
+    store = Store.open(tmp_path / "f.db")
+    ctx = CtxkitContext(NullContext(store.context, FakeClock()))
+    proj = ProjectRef(name="demo", repo_path=repo)
+
+    def submit(frm: str, to: str, status: str, **kw: Any) -> str:
+        note = {"subject": "FEAT-001", "from": frm, "to": to, "status": status, "did": ["x"], **kw}
+        return ctx.route(proj, repo, ctx.submit_handoff(proj, repo, Handoff.model_validate(note)))
+
+    finding = {"id": "F1", "sev": "major", "ref": "FEAT-001.AC1", "msg": "vague"}
+    submit("ba", "gate_spec", "needs_review")
+    assert submit("gate_spec", "ba", "changes_requested", findings=[finding]) == "ba"
+    submit("ba", "gate_spec", "needs_review", resolves=["F1"])
+    submit("gate_spec", "ba", "changes_requested")
+    submit("ba", "gate_spec", "needs_review", resolves=["F1"])
+    assert submit("gate_spec", "ba", "changes_requested") == "human"
+    ctx.reset_rounds(proj, repo, "FEAT-001")
+    assert submit("ba", "gate_spec", "needs_review", resolves=["F1"]) == "gate_spec"

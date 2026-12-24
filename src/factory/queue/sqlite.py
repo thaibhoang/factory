@@ -15,6 +15,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from factory import events as ev
 from factory.ids import new_id
 from factory.models import FEATURE_RE, TASK_RE, Event, Job, feature_of
 from factory.ports import Clock, EventSink
@@ -31,7 +32,7 @@ TaskMeta = Callable[[str, str], Mapping[str, Any]]  # (project, task) -> task ca
 # call for the heads plus one per checked task worktree. Never called inside a DB transaction.
 TaskHeads = Callable[[str, str, set[str]], dict[str, "str | None"]]
 ENQUEUE_DISCARDED = "job.enqueue_discarded"  # a staged job was not written (stage raised or lease lost)
-JOB_DEAD = "job.dead"  # data: error, attempts (out of attempts: reaped lease or failed retry)
+JOB_DEAD = ev.JOB_DEAD
 
 
 def is_merged(recorded_head: str | None, current_head: str | None, live: bool) -> bool:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 from factory import events as ev
@@ -64,10 +65,16 @@ class CostGovernor:
         feature = feature_of(plan.subject)
         day = day_of(self.s.clock.now(), self.c.zone)
         spent = self.repo.spent(plan.project.name, plan.subject, feature, day)
-        d = decide(b, levels(b, plan.project.name, plan.subject, feature, spent), plan.max_cost_usd)
+        lvs = [
+            replace(lv, limit=lv.limit + self.s.store.human.granted(lv.name, lv.key, day))  # human top-ups
+            for lv in levels(b, plan.project.name, plan.subject, feature, spent)
+        ]
+        d = decide(b, lvs, plan.max_cost_usd)
         if d.denied is not None:
             lv = d.denied
             data = {"level": lv.name, "key": lv.key, "spent": round(lv.spent, 6), "limit": lv.limit}
+            if lv.name.endswith("_day"):
+                data["day"] = day  # a grant on a daily level is for that day only
             self._emit(BUDGET_EXCEEDED, plan, **data)
             raise RunDenied(f"{lv.name} budget spent: ${lv.spent:.2f} of ${lv.limit:.2f}", escalate=True)
         for w in d.warnings:
