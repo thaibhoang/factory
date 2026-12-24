@@ -139,3 +139,29 @@ test("a 401 leads to the login and the action is not sent again", async () => {
   await screen.findByText("Nhà máy không tạm dừng")
   expect(server.count(PAUSE)).toBe(1)
 })
+
+test.each([null, OUTAGE])("a paused factory offers only resume (outage: %o)", async (outage) => {
+  renderApp("#/new", { [GET]: state({ paused: true, outage }) })
+  await screen.findByText("Nhà máy đang tạm dừng")
+  expect(button("Chạy tiếp")).toBeTruthy()
+  expect(button("Tạm dừng")).toBeNull()
+})
+
+test("a failed resume keeps the state, is not sent again, and a missing role is said", async () => {
+  const { user, server } = renderApp("#/new", {
+    [GET]: state({
+      paused: true,
+      jobs: { queued: 0, running: 1 },
+      running: [{ project: "alpha", subject: "T-001-01", role: null, job: "j1" }],
+      today: { day: "2026-12-01", spent_usd: null, limit_usd: 300 },
+    }),
+    [RESUME]: fail(409, "refused", "this queue cannot resume"),
+  })
+  await user.click(await screen.findByRole("button", { name: "Chạy tiếp" }))
+  await screen.findByText("Chưa cho chạy tiếp được")
+  expect(area().getByText("this queue cannot resume")).toBeTruthy()
+  expect(area().getByText("Nhà máy đang tạm dừng")).toBeTruthy()
+  expect(area().getByText("alpha · T-001-01 · không có vai trò")).toBeTruthy()
+  expect(area().getByText(/Chi hôm nay: không có dữ liệu · Giới hạn ngày: 300,00/)).toBeTruthy()
+  expect(server.count(RESUME)).toBe(1)
+})
