@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
+import { href } from "@/lib/route"
 
 const NO_PROJECT = "Hãy chọn dự án."
 const NO_TEXT = "Hãy viết nội dung yêu cầu."
@@ -49,7 +50,11 @@ function SubmitForm() {
     <>
       {send.state === "done" && (
         <p role="status" className="font-medium wrap-anywhere">
-          Đã tạo tính năng {send.result.feature}.
+          Đã tạo tính năng{" "}
+          <a className="underline" href={href({ view: "feature", project: send.result.project, id: send.result.feature })}>
+            {send.result.feature}
+          </a>
+          .
         </p>
       )}
       {send.state === "failed" && <ErrorNote title="Chưa gửi được yêu cầu" error={send.error} />}

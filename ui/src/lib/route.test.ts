@@ -9,6 +9,13 @@ test.each<[string, Route]>([
   ["#/inbox?project=a%26b", { view: "inbox", project: "a&b" }],
   ["#/requests/R-1", { view: "request", id: "R-1" }],
   ["#/new", { view: "new" }],
+  ["#/features", { view: "features" }],
+  ["#/features?project=a%26b", { view: "features", project: "a&b" }],
+  ["#/features/alpha/FEAT-001", { view: "feature", project: "alpha", id: "FEAT-001" }],
+  ["#/features?project=..", { view: "unknown" }],
+  ["#/features/alpha", { view: "unknown" }],
+  ["#/features/%2E%2E/FEAT-001", { view: "unknown" }],
+  ["#/features/alpha/%2E", { view: "unknown" }],
   ["#/requests/", { view: "unknown" }],
   ["#/requests/%", { view: "unknown" }],
   ["#/requests/%2E%2E", { view: "unknown" }],
@@ -24,6 +31,9 @@ test("href is read back", () => {
     { view: "inbox", project: "a b/c?" },
     { view: "request", id: "x/y#%" },
     { view: "new" },
+    { view: "features" },
+    { view: "features", project: "a b/c?" },
+    { view: "feature", project: "a/b", id: "x?#%" },
   ] as const) {
     expect(parse(href(route))).toEqual(route)
   }
