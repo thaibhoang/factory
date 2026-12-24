@@ -338,7 +338,7 @@ class Orchestrator:
         return StageResult(run_id=plan.run_id, handoff_id=handoff_id, next_role=HUMAN, status=status)
 
     def _visits_without_progress(self, project: str, subject: str, role: str) -> int:
-        kinds = [ev.ROUTE_DECIDED, ev.HANDOFF_ACCEPTED, ev.ESCALATED]
+        kinds = [ev.ROUTE_DECIDED, ev.HANDOFF_ACCEPTED, ev.ESCALATED, ev.APPROVAL_REQUESTED]
         events = self.s.store.events.subject_tree(project, subject, kinds)
         return visits_without_progress(events, subject, role)
 

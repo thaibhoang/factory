@@ -42,6 +42,8 @@ Each block's section and its defaults are documented in `factory.example.yaml`. 
 ## Run
 
 ```bash
+uv run factory submit --help                    # start a feature from your own words
+uv run factory inbox                            # what waits for you; then: show, approve, answer, dismiss
 uv run factory queue status                     # pause flag, job counts
 uv run factory run-stage --project demo --role ba --subject FEAT-001   # one stage, synchronous (debug)
 uv run factory worker                           # lease/run loop (--once: one job)

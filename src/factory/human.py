@@ -21,7 +21,8 @@ from factory.services import Services
 from factory.store.human import SPEC_CAUSE
 from factory.system import GitError
 
-NEEDS_TEXT = frozenset({"needs_human", "rounds", SPEC_CAUSE})  # resuming these without new information only loops
+# resuming these without new information only loops
+NEEDS_TEXT = frozenset({"needs_human", "rounds", SPEC_CAUSE})
 _FEAT_FILE = re.compile(r"^FEAT-(\d{3,})")
 
 

@@ -210,8 +210,14 @@ class Harness:
         user = {
             **self.base,
             "state_dir": str(work / "state"),
-            "projects": {PROJECT: {"repo_path": str(repo), "base_branch": "main", "stack": task.spec.stack,
-                                   "approve_spec": False}},
+            "projects": {
+                PROJECT: {
+                    "repo_path": str(repo),
+                    "base_branch": "main",
+                    "stack": task.spec.stack,
+                    "approve_spec": False,  # nobody is there to approve
+                }
+            },
         }
         if task.spec.max_visits_without_progress is not None:
             user["max_visits_without_progress"] = task.spec.max_visits_without_progress

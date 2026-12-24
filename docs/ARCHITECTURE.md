@@ -55,7 +55,7 @@ Subjects: feature `FEAT-012`, task `T-012-03` (same IDs as ctxkit).
 | `GateOutcome` | `passed: bool`, `findings: list[Finding]`, `summary: str` (≤ 300 tokens, already trimmed), `details_path` |
 | `Event` | `id`, `ts`, `kind`, `project`, `subject?`, `role?`, `run_id?`, `job_id?`, `data: dict` |
 | `Job` | `id`, `kind` (`stage`, …), `project`, `subject`, `role?`, `payload: dict`, `state` (`queued, leased, done, failed, dead, cancelled`), `attempts` (incremented by `lease`), `max_attempts`, `not_before`, `priority`, `idempotency_key`, `lease_owner?`, `lease_until?`, `last_error?` |
-| `StageResult` | `run_id`, `handoff_id`, `next_role`, `status` (`routed, escalated, denied, verify_failed`), `enqueued: list[job id]` |
+| `StageResult` | `run_id`, `handoff_id`, `next_role`, `status` (`routed, escalated, denied, verify_failed, waiting`), `enqueued: list[job id]` |
 
 Pydantic v2 models, frozen where practical. Event kinds are strings with constants in `factory.events`
 (`run.started`, `run.finished`, `run.denied`, `run.killed`, `verify.finished`, `handoff.accepted`,
@@ -205,6 +205,11 @@ repos `.runs`, `.events`, `.context`); blocks put their repos in their own `stor
    `done` on a task emits `task.done` (data `task`, `pending`, `acs` = number of the task's ACs from payload `acs`
    or the task card's `acs`, else null); when every task of the feature is done, one `pm` job on the feature is enqueued (key
    `"{feature}:pm:tasks-done:<hash of the task ids>"`, so a later task wave joins again). NullContext learns a feature's tasks from task IDs in pm/tech `refs`.
+   **Spec approval** (`projects.<name>.approve_spec`, default true): when a feature's spec is finished
+   (gate_spec `approved` / ba `spec_ready`), nothing is enqueued. `approval.requested` opens a human request
+   (cause `approve_spec`) and the stage returns `waiting`; it is not an escalation. `approve` starts `pm`,
+   `answer` sends the text back to `ba`, whose new spec needs a new approval. `pm` itself cannot pass a
+   feature on while its newest approval request is not approved. A re-run of the same job asks only once.
 9. Return `StageResult(run_id, handoff_id, next_role, status)`.
 
 `handoff.accepted` data carries `status`, `to`, `findings [{id, sev, ref, at, msg, source}]`, `closed`,
@@ -224,7 +229,7 @@ spec approved (gate_spec `approved` / ba `spec_ready`) < tech `plan_ready` < pla
 number of distinct tasks of the feature that reached qa `done`. **Progress** means the mark strictly rises.
 Re-reaching a milestone is not progress: a gate approving again inside a qa_failed lap does not count.
 A role's `route.decided` stages on the subject are counted since the last progress; the stage that made the
-progress does not count. An `escalated` event on the subject also resets the count (a human resume gets a fresh
+progress does not count. An `escalated` or `approval.requested` event on the subject also resets the count (a human resume gets a fresh
 budget), but it does not reset the mark. When the count is ≥ the cap, the stage escalates (`cause: max_visits`)
 **before** running. After a verify escalation, resume at the author role: only a passing run of that role closes
 its verify findings.
@@ -255,7 +260,7 @@ context: {kind: "null", pack_budget_tokens: 6000}  # "null" | ctxkit (unquoted n
 worker: {kind: simple}            # worker provider (queue block adds a durable one)
 max_visits_without_progress: 4    # stages per (subject, role) without progress; the next goes to a human
 projects:
-  demo: {repo_path: /srv/repos/demo, base_branch: main, stack: go}
+  demo: {repo_path: /srv/repos/demo, base_branch: main, stack: go, approve_spec: true}
 roles:
   dev: {model: sonnet, effort: medium, max_turns: 60, timeout_s: 3600,
         allowed_tools: [Read, Edit, Write, Bash, Grep, Glob]}

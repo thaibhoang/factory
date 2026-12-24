@@ -89,7 +89,9 @@ def full_config(tmp_path: Path) -> Path:
         "runner": {"kind": "fake"},
         "context": {"kind": "null"},
         "worker": {"kind": "durable"},
-        "projects": {"demo": {"repo_path": "./repo", "base_branch": "main", "stack": "go", "approve_spec": False}},
+        "projects": {
+            "demo": {"repo_path": "./repo", "base_branch": "main", "stack": "go", "approve_spec": False}
+        },
         "verify": {"roles": ["dev", "qa"], "network": "none"},
         "cost": {"tz": "UTC", "loop": {"enabled": True, "same_call": 4}},
         "trace": {"transcripts": True},

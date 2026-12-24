@@ -12,8 +12,8 @@ HANDOFF_ACCEPTED = "handoff.accepted"  # data: handoff_id, status, to, findings 
 HANDOFF_INVALID = "handoff.invalid"
 ROUTE_DECIDED = "route.decided"
 ESCALATED = "escalated"  # data: cause (orchestrator.ESCALATION_CAUSES), reason; opens a human request
-# a spec waits for a human: data cause (store.human.SPEC_CAUSE), reason, handoff_id, questions, worktree; opens a
-# human request. Not an escalation.
+# a spec waits for a human: data cause (store.human.SPEC_CAUSE), reason, handoff_id, questions, worktree;
+# opens a human request. Not an escalation.
 APPROVAL_REQUESTED = "approval.requested"
 TASK_DONE = "task.done"
 FEATURE_DONE = "feature.done"  # every task done (and merged, with a merge queue): the pm join job starts

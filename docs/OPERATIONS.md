@@ -38,6 +38,17 @@ A `budget.warning` event fires once per level and day at 80 %. Runs with less th
 are denied (`escalated`, cause `denied`). Set a level to `null` to disable it. The loop detector kills runs that
 repeat the same tool call (4×), the same failure (3×) or make no edit for 15 turns (`loop.detected`).
 
+## Working with the factory (the inbox)
+
+- `factory submit` starts a feature from your text; `factory inbox` lists what waits for you, `factory show ID`
+  gives the details (ID = the last characters are enough).
+- **A spec to approve** (`approve_spec`): `show` lists the files to read. `factory approve ID ["remark"]` starts
+  planning; `factory answer ID "what to change"` sends it back to the BA, then you are asked again.
+  No agent runs, and nothing is spent, while it waits. `approve_spec: false` on a project skips this stop.
+- **A question or a stopped stage**: `factory answer ID "…"` resumes it (`--add-budget USD` when a budget ran
+  out); `factory dismiss ID` closes it without running anything.
+- Features started before `approve_spec` was on have no approval: `pm` asks for one the next time it runs.
+
 ## Pause and kill switch
 
 - `factory queue pause`: no new leases; workers finish their current job and exit 0 (systemd keeps them

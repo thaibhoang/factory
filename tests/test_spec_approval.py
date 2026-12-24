@@ -84,6 +84,30 @@ def test_changes_go_back_to_the_ba_and_need_a_new_approval(env: Any) -> None:
     assert steps(orch, 1).next_role == "tech"
 
 
+def test_many_rounds_of_changes_are_not_a_loop(env: Any) -> None:
+    svc, orch, _ = env(*[REVIEW, APPROVED] * 7)
+    svc.submit("demo", "x")
+    for i in range(6):  # more than max_visits_without_progress
+        assert steps(orch, 2).status == "waiting"
+        svc.answer(only(svc).id, f"change {i}")
+    assert steps(orch, 2).status == "waiting"
+    assert orch.s.store.events.list(kind=ev.ESCALATED) == []
+
+
+def test_cli_approve(env: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+
+    from factory import cli
+
+    svc, orch, _ = env(REVIEW, APPROVED)
+    svc.submit("demo", "x")
+    steps(orch, 2)
+    monkeypatch.setattr(cli, "_human", lambda: svc)
+    res = CliRunner().invoke(cli.app, ["approve", only(svc).id[-6:]])
+    assert res.exit_code == 0 and "goes on at pm" in res.output
+    assert CliRunner().invoke(cli.app, ["approve", "nope"]).exit_code != 0
+
+
 def test_a_trivial_spec_waits_too(env: Any) -> None:
     svc, orch, _ = env(ho(F, "ba", "pm", "spec_ready"))
     svc.submit("demo", "x")
