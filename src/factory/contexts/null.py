@@ -23,7 +23,7 @@ from factory.models import (
     feature_of,
 )
 from factory.ports import Clock, HandoffError
-from factory.routing import APPROVING, NEEDS_HUMAN, target
+from factory.routing import APPROVING, FINISH, NEEDS_HUMAN, allowed_statuses, target
 from factory.store.context import ContextRepo
 
 log = logging.getLogger(__name__)
@@ -107,6 +107,18 @@ class NullContext:
         return p.read_text(encoding="utf-8", errors="replace")
 
     # -- handoffs
+    def statuses(self, role: str, subject: str) -> list[str]:
+        return allowed_statuses(role, finish=bool(FEATURE_RE.match(subject)))
+
+    def finishes(self, project: ProjectRef, worktree: Path, h: Handoff) -> bool:
+        """A `pm` `done` that ends its feature. A repeated finding still wins: that one is an escalation."""
+        return (
+            (h.from_role, h.status) == FINISH
+            and bool(FEATURE_RE.match(h.subject))
+            and not h.open
+            and not escalation_due(self.findings(project, worktree, h.subject))
+        )
+
     def latest_handoff(self, project: ProjectRef, worktree: Path, subject: str) -> Handoff | None:
         hs = self.repo.handoffs(project.name, subject)
         return hs[-1] if hs else None
@@ -127,6 +139,23 @@ class NullContext:
         for fid in h.closed:
             if self.repo.finding(project.name, qualify(fid, h.subject)) is None:
                 errs.append(f"closed: unknown finding {fid}")
+        if (h.from_role, h.status) == FINISH:
+            errs += self._finish_errors(project.name, h)
+        return errs
+
+    def _finish_errors(self, project: str, h: Handoff) -> list[str]:
+        """`pm` may say `done` only when the feature is complete, counting the tasks `h` itself names."""
+        if not FEATURE_RE.match(h.subject):
+            return ["done: only on a feature (FEAT-…)"]
+        errs = ["done: open must be empty; questions need needs_human"] if h.open else []
+        ids = self._task_ids(project, h.subject, h)
+        if ids:
+            statuses = {tid: self._task_status(project, tid) for tid in ids}
+            left = [f"{tid} ({s})" for tid, s in statuses.items() if s != "done"]
+            if left:
+                errs.append(f"done: tasks not done: {', '.join(left)}")
+        elif self._feature_status(project, h.subject) != "done":
+            errs.append(f"done: qa has not accepted {h.subject}")
         return errs
 
     def submit_handoff(self, project: ProjectRef, worktree: Path, h: Handoff) -> Handoff:
@@ -280,25 +309,34 @@ class NullContext:
         return {}
 
     def tasks(self, project: ProjectRef, worktree: Path, feature: str) -> dict[str, str]:
+        ids = self._task_ids(project.name, feature)
+        return {tid: self._task_status(project.name, tid) for tid in ids}
+
+    def _task_ids(self, project: str, feature: str, extra: Handoff | None = None) -> list[str]:
+        """Task ids named in the feature's handoffs (and in `extra`, one not stored yet), first seen first."""
         m = FEATURE_RE.match(feature)
         if not m:
-            return {}
+            return []
         task_re = re.compile(rf"^T-{m.group(1)}-\d{{2,}}$")
-        ids: list[str] = []
-        for h in self.repo.handoffs(project.name, feature):
-            for r in [*h.refs, *(t.id for t in h.tasks)]:
-                if task_re.match(r) and r not in ids:
-                    ids.append(r)
-        out: dict[str, str] = {}
-        for tid in ids:
-            status = "todo"
-            for h in reversed(self.repo.handoffs(project.name, tid)):
-                eff = EFFECTIVE.get((h.from_role, h.status))
-                if eff:
-                    status = eff
-                    break
-            out[tid] = status
-        return out
+        hs = self.repo.handoffs(project, feature) + ([extra] if extra else [])
+        refs = (r for h in hs for r in [*h.refs, *(t.id for t in h.tasks)])
+        return list(dict.fromkeys(r for r in refs if task_re.match(r)))
+
+    def _task_status(self, project: str, task: str) -> str:
+        return _effective(self.repo.handoffs(project, task)) or "todo"
+
+    def _feature_status(self, project: str, feature: str) -> str | None:
+        """Like a task's, but a failed check on a pm/ba/tech run says nothing about the built feature."""
+        hs = self.repo.handoffs(project, feature)
+        return _effective([h for h in hs if h.from_role != SYSTEM or h.to_role in ("dev", "qa")])
+
+
+def _effective(handoffs: list[Handoff]) -> str | None:
+    for h in reversed(handoffs):
+        status = EFFECTIVE.get((h.from_role, h.status))
+        if status:
+            return status
+    return None
 
 
 def escalation_due(findings: list[Finding]) -> bool:

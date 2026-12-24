@@ -9,16 +9,18 @@ from typing import Any
 
 import pytest
 
-ctxkit = pytest.importorskip("ctxkit")
+from factory import events as ev
+from factory.contexts.ctxkit import CtxkitContext
+from factory.contexts.null import NullContext
+from factory.handoff import synthetic_handoff
+from factory.models import AgentRequest, AgentResult, Finding, GateOutcome, Handoff, ProjectRef
+from factory.orchestrator import Orchestrator
+from factory.runners.fake import FakeRunner
+from factory.store import Store
+from tests.fakes import FakeClock, make_config, make_services
+from tests.helpers import ho, stage_job
 
-from factory.contexts.ctxkit import CtxkitContext  # noqa: E402
-from factory.contexts.null import NullContext  # noqa: E402
-from factory.handoff import synthetic_handoff  # noqa: E402
-from factory.models import AgentRequest, AgentResult, Finding, GateOutcome, Handoff, ProjectRef  # noqa: E402
-from factory.orchestrator import Orchestrator  # noqa: E402
-from factory.store import Store  # noqa: E402
-from tests.fakes import FakeClock, make_config, make_services  # noqa: E402
-from tests.helpers import stage_job  # noqa: E402
+ctxkit = pytest.importorskip("ctxkit")
 
 CTXKIT = str(Path(sys.executable).parent / "ctxkit")
 
@@ -228,3 +230,20 @@ def test_reset_rounds_after_a_human_answer(repo: Path, tmp_path: Path) -> None:
     assert submit("gate_spec", "ba", "changes_requested") == "human"
     ctx.reset_rounds(proj, repo, "FEAT-001")
     assert submit("ba", "gate_spec", "needs_review", resolves=["F1"]) == "gate_spec"
+
+
+def test_ctxkit_pm_is_not_offered_done_and_opens_no_ready_request(repo: Path, tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    store = Store.open(cfg.db_path)
+    clock = FakeClock()
+    ctx = CtxkitContext(NullContext(store.context, clock))
+    runner = FakeRunner().add("pm", *[ho("FEAT-001", "pm", "human", "done")] * 2, subject="FEAT-001")
+    o = Orchestrator(cfg, make_services(tmp_path, cfg, store=store, clock=clock, context=ctx, runner=runner))
+
+    res = o.run_stage(stage_job("FEAT-001", "pm"))  # `done` is invalid here: one fix-up run, then escalated
+    assert res.status == "escalated"
+    assert "needs_human." in runner.calls[0].prompt and "needs_human, done" not in runner.calls[0].prompt
+    assert "done, needs_human" not in runner.calls[0].prompt
+    assert not store.events.list(kind=ev.FEATURE_READY)
+    assert [r.cause for r in store.human.requests(state=None)] == ["no_handoff"]

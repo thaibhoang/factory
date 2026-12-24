@@ -210,8 +210,8 @@ class Event(_Frozen):
 
 
 class HumanRequest(_Frozen):
-    """Something only a human can move on: an escalation, a dead job or a spec to approve
-    (`cause`: ESCALATION_CAUSES | dead | approve_spec)."""
+    """Something only a human can move on: an escalation, a dead job, a spec to approve or a finished
+    feature (`cause`: ESCALATION_CAUSES | dead | approve_spec | feature_ready)."""
 
     id: str
     project: str

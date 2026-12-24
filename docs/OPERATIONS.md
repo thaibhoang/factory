@@ -49,6 +49,18 @@ repeat the same tool call (4×), the same failure (3×) or make no edit for 15 t
   out); `factory dismiss ID` closes it without running anything.
 - Features started before `approve_spec` was on have no approval: `pm` asks for one the next time it runs.
 
+## Finished features (native context only)
+
+When `pm` says `done`, the pipeline stops and `factory inbox` shows a `feature_ready` request naming the branch
+`ctx/<FEAT>`. The factory does not merge, push or check that you did. Either:
+
+- review and merge the branch by hand, then `factory dismiss <request> [note]`. Dismiss is final: later `done`
+  handoffs on that feature open no new request; or
+- `factory answer <request> "<changes>"`: `pm` resumes with your text, plans the changes as new tasks and, once
+  they are done, a new request opens.
+
+Projects with `context: ctxkit` have no `done` and get no ready request.
+
 ## Pause and kill switch
 
 - `factory queue pause`: no new leases; workers finish their current job and exit 0 (systemd keeps them

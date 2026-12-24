@@ -15,6 +15,9 @@ ESCALATED = "escalated"  # data: cause (orchestrator.ESCALATION_CAUSES), reason;
 # a spec waits for a human: data cause (store.human.SPEC_CAUSE), reason, handoff_id, questions, worktree;
 # opens a human request. Not an escalation.
 APPROVAL_REQUESTED = "approval.requested"
+# pm said `done`: data cause (store.human.READY_CAUSE), reason, handoff_id, branch, worktree; opens a human
+# request unless the feature already has an open or dismissed one. Not an escalation.
+FEATURE_READY = "feature.ready"
 TASK_DONE = "task.done"
 FEATURE_DONE = "feature.done"  # every task done (and merged, with a merge queue): the pm join job starts
 HOOK_ERROR = "hook.error"

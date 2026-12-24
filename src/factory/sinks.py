@@ -10,7 +10,7 @@ from factory.models import Event
 from factory.store import Store
 
 log = logging.getLogger(__name__)
-OPENS_REQUEST = frozenset({ev.ESCALATED, ev.JOB_DEAD, ev.APPROVAL_REQUESTED})
+OPENS_REQUEST = frozenset({ev.ESCALATED, ev.JOB_DEAD, ev.APPROVAL_REQUESTED, ev.FEATURE_READY})
 
 
 class StoreEventSink:
@@ -21,7 +21,7 @@ class StoreEventSink:
     def emit(self, e: Event) -> None:
         with self.store.db.tx():
             self.store.events.insert(e)
-            if e.kind in OPENS_REQUEST:  # never an escalation or a waiting spec without an inbox entry
+            if e.kind in OPENS_REQUEST:  # never one of these without an inbox entry
                 self.store.human.open_from_event(e)
         log.debug("event %s %s %s", e.kind, e.subject or "", e.data)
         self.hooks.dispatch_event(e)

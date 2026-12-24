@@ -302,3 +302,11 @@ def test_dev_may_resolve_the_verify_findings_its_green_run_closed(env: Any) -> N
     )
     project = orch.cfg.project("demo")
     assert any("F9" in e for e in orch.s.context.validate(project, project.repo_path, bad))
+
+
+def test_cli_works_without_a_login_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_user() -> str:
+        raise KeyError("getpwuid(): uid not found")
+
+    monkeypatch.setattr("factory.cli.getuser", no_user)
+    test_cli_round_trip(tmp_path)

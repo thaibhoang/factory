@@ -167,3 +167,28 @@ def test_show_names_the_files_to_review(env: Any, tmp_path: Path) -> None:
     orch.s.runner.texts.pop(0)
     steps(orch, 1)
     assert svc.details(only(svc).id)["to_review"] == [str(wt / "docs/specs/FEAT-001.md")]
+
+
+def test_a_feature_from_request_to_ready(env: Any) -> None:
+    """C5 and C6 together: submit, change the spec, approve, build, one question, finish. Two stops by design
+    plus one question; nothing else ever waits, and nothing is reported as an incident except the question."""
+    ask = ho(F, "pm", "human", "needs_human", open=["SMS or app?"])
+    texts = [REVIEW, APPROVED, REVIEW, APPROVED, ask, ho(F, "pm", "dev", "ready_for_dev")]
+    texts += [ho(F, "dev", "gate_code", "ready_for_review"), ho(F, "gate_code", "qa", "approved")]
+    texts += [ho(F, "qa", "pm", "done"), ho(F, "pm", "human", "done")]
+    svc, orch, run = env(*texts)
+    svc.submit("demo", "Owners log in")
+    steps(orch, 2)
+    svc.answer(only(svc).id, "mention lockout")
+    steps(orch, 2)
+    svc.approve(only(svc).id)
+    steps(orch, 1)
+    assert only(svc).cause == "needs_human"
+    svc.answer(only(svc).id, "app")
+    res = steps(orch, 5)
+    assert (res.status, only(svc).cause) == ("done", "feature_ready")
+    assert run_next(orch) == (False, None)
+    assert [e.data["cause"] for e in orch.s.store.events.list(kind=ev.ESCALATED)] == ["needs_human"]
+    assert "mention lockout" in run.reqs[-1].prompt
+    svc.dismiss(only(svc).id, "merged")
+    assert svc.inbox() == []

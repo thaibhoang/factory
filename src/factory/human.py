@@ -18,11 +18,11 @@ from factory.models import HUMAN, ROLES, Event, HumanRequest, Job, feature_of
 from factory.orchestrator import JOIN_KEY
 from factory.routing import APPROVING
 from factory.services import Services
-from factory.store.human import SPEC_CAUSE
+from factory.store.human import READY_CAUSE, SPEC_CAUSE
 from factory.system import GitError
 
 # resuming these without new information only loops
-NEEDS_TEXT = frozenset({"needs_human", "rounds", SPEC_CAUSE})
+NEEDS_TEXT = frozenset({"needs_human", "rounds", SPEC_CAUSE, READY_CAUSE})
 _FEAT_FILE = re.compile(r"^FEAT-(\d{3,})")
 
 
