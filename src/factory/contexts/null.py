@@ -110,6 +110,9 @@ class NullContext:
     def statuses(self, role: str, subject: str) -> list[str]:
         return allowed_statuses(role, finish=bool(FEATURE_RE.match(subject)))
 
+    def builds_whole_features(self) -> bool:
+        return True
+
     def finishes(self, project: ProjectRef, worktree: Path, h: Handoff) -> bool:
         """A `pm` `done` that ends its feature. A repeated finding still wins: that one is an escalation."""
         return (

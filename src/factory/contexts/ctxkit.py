@@ -12,7 +12,7 @@ from typing import Any
 
 from factory.contexts.null import NullContext, escalation_due
 from factory.handoff import handoff_from_dict, qualify
-from factory.models import HUMAN, SYSTEM, Finding, Handoff, Pack, ProjectRef, TaskCard, feature_of
+from factory.models import FEATURE_RE, HUMAN, SYSTEM, Finding, Handoff, Pack, ProjectRef, TaskCard, feature_of
 from factory.ports import HandoffError
 from factory.routing import allowed_statuses
 
@@ -79,6 +79,9 @@ class CtxkitContext:
     def statuses(self, role: str, subject: str) -> list[str]:
         return allowed_statuses(role)  # ctxkit's contract decides; it has no pm `done`
 
+    def builds_whole_features(self) -> bool:
+        return False  # ctxkit has dev/gate_code packs for tasks only
+
     def finishes(self, project: ProjectRef, worktree: Path, h: Handoff) -> bool:
         return False  # ctxkit has no pm `done`
 
@@ -95,7 +98,13 @@ class CtxkitContext:
     def validate(self, project: ProjectRef, worktree: Path, h: Handoff) -> list[str]:
         if h.from_role == SYSTEM:
             return self.native.validate(project, worktree, h)
-        return list(self._proj(worktree).validate_handoff(h.to_note()))
+        proj = self._proj(worktree)
+        errs = list(proj.validate_handoff(h.to_note()))
+        if h.to_role == "dev" and FEATURE_RE.match(h.subject):
+            tasks = h.tasks or proj.tasks_of_feature(h.subject) or self._declared_cards(proj, h.subject)
+            if not tasks:
+                errs.append(f"{h.subject} has no tasks and dev works on tasks only: at least one is needed")
+        return errs
 
     def submit_handoff(self, project: ProjectRef, worktree: Path, h: Handoff) -> Handoff:
         if h.from_role == SYSTEM:

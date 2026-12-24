@@ -205,6 +205,8 @@ repos `.runs`, `.events`, `.context`); blocks put their repos in their own `stor
    `done` on a task emits `task.done` (data `task`, `pending`, `acs` = number of the task's ACs from payload `acs`
    or the task card's `acs`, else null); when every task of the feature is done, one `pm` job on the feature is enqueued (key
    `"{feature}:pm:tasks-done:<hash of the task ids>"`, so a later task wave joins again). NullContext learns a feature's tasks from task IDs in pm/tech `refs`.
+   A feature without tasks is built as one unit by the native context only; ctxkit's dev works on tasks, so
+   there such a handoff is invalid (or, when the agent stored it itself, escalates: `needs_human`).
    **Spec approval** (`projects.<name>.approve_spec`, default true): when a feature's spec is finished
    (gate_spec `approved` / ba `spec_ready`), nothing is enqueued. `approval.requested` opens a human request
    (cause `approve_spec`) and the stage returns `waiting`; it is not an escalation. `approve` starts `pm`,

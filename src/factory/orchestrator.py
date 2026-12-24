@@ -279,6 +279,15 @@ class Orchestrator:
                 questions=list(handoff.open),
             )
             return self._human(plan, handoff.id, "escalated")
+        if (
+            next_role == "dev"
+            and FEATURE_RE.match(handoff.subject)
+            and not ctxp.builds_whole_features()
+            and not ctxp.tasks(project, worktree, handoff.subject)
+        ):  # an agent-stored handoff is not checked by `validate`
+            reason = f"{handoff.subject} was sent to dev without any task"
+            self._escalate(plan, job, "needs_human", reason, handoff_id=handoff.id, questions=[reason])
+            return self._human(plan, handoff.id, "escalated")
         enqueued = self._enqueue_next(job, plan, project, worktree, handoff, next_role, check_notes(outcomes))
         return StageResult(
             run_id=plan.run_id,
