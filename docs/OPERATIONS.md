@@ -63,8 +63,10 @@ Projects with `context: ctxkit` have no `done` and get no ready request.
 
 ## Pause and kill switch
 
-- `factory queue pause`: no new leases; workers finish their current job and exit 0 (systemd keeps them
-  stopped). `factory queue resume`, then `systemctl start factory-worker`.
+- `factory queue pause`: no new leases; workers finish their current job, then wait (the process stays).
+  `factory queue resume`: they start queued jobs again by themselves. `factory worker --once` exits when
+  the queue is paused. Workers started before this update still exit on pause and keep the old code until
+  restarted: after updating, run `systemctl restart factory-worker` once.
 - Stop: `systemctl stop factory-worker` sends SIGTERM and lets running agents finish, so a stop or restart can
   take up to `TimeoutStopSec` (65 min). Stop now: `systemctl kill --signal=SIGKILL factory-worker`; the jobs
   are re-leased after `lease_s`. Leftover sandbox containers: `factory sandbox reap`.
