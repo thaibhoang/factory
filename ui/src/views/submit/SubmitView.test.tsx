@@ -33,14 +33,14 @@ test("a single project is preselected; success shows the id and empties the form
 
   await user.type(textBox(), "  add a thing ")
   await user.click(sendButton())
-  await screen.findByText("Đã tạo tính năng FEAT-007.")
+  await screen.findByRole("link", { name: "FEAT-007" })
   expect(textBox().value).toBe("")
   expect(sent(server.calls)[0]!.request).toBe("add a thing")
 
   await user.type(textBox(), "add a thing")
-  expect(screen.getByText("Đã tạo tính năng FEAT-007.")).toBeTruthy()
+  expect(screen.getByRole("status").textContent).toBe("Đã tạo tính năng FEAT-007.")
   await user.click(sendButton())
-  expect(screen.queryByText("Đã tạo tính năng FEAT-007.")).toBeNull()
+  expect(screen.queryByRole("link", { name: "FEAT-007" })).toBeNull()
   expect(sent(server.calls)[1]!.key).not.toBe(sent(server.calls)[0]!.key)
 })
 
@@ -64,7 +64,7 @@ test("a double click sends once", async () => {
   await user.dblClick(sendButton())
   expect(sendButton().disabled).toBe(true)
   await act(async () => answer.release(CREATED))
-  await screen.findByText("Đã tạo tính năng FEAT-007.")
+  await screen.findByRole("link", { name: "FEAT-007" })
   expect(server.count(POST)).toBe(1)
 })
 
@@ -99,7 +99,7 @@ test.each([
   await user.type(textBox(), "first")
   expect(screen.queryByText(WARNING)).toBeNull()
   await user.click(sendButton())
-  await screen.findByText("Đã tạo tính năng FEAT-007.")
+  await screen.findByRole("link", { name: "FEAT-007" })
   const [one, again, changed, back] = sent(server.calls).map((body) => body.key)
   expect(again).toBe(one)
   expect(changed).not.toBe(one)
@@ -127,7 +127,7 @@ test("after a 401 and a new login the text and the key are still there", async (
   expect(server.count(POST)).toBe(1) // not sent again by itself
 
   await user.click(sendButton())
-  await screen.findByText("Đã tạo tính năng FEAT-007.")
+  await screen.findByRole("link", { name: "FEAT-007" })
   const [first, second] = sent(server.calls)
   expect(second!.key).toBe(first!.key)
 })
@@ -144,7 +144,7 @@ test("a send under way is still shown after leaving and coming back", async () =
   expect(sendButton().disabled).toBe(true)
 
   await act(async () => answer.release(CREATED))
-  await screen.findByText("Đã tạo tính năng FEAT-007.")
+  await screen.findByRole("link", { name: "FEAT-007" })
   expect(textBox().value).toBe("")
   expect(server.count(POST)).toBe(1)
 })
@@ -182,4 +182,22 @@ test("a send that fails while the view is left is shown on return, and is not re
   expect(textBox().value).toBe("slow")
   expect(sendButton().disabled).toBe(false)
   expect(server.count(POST)).toBe(1)
+})
+
+test("the new feature is linked in the project it was sent to, also later and after another choice", async () => {
+  const { user } = await open({
+    "GET /api/projects": json(["alpha", "beta"]),
+    "POST /api/projects/alpha/features": CREATED,
+    "GET /api/requests": json([]),
+  })
+  await screen.findByRole("option", { name: "alpha" })
+  await user.selectOptions(projectBox(), "alpha")
+  await user.type(textBox(), "thing")
+  await user.click(sendButton())
+  const link = await screen.findByRole("link", { name: "FEAT-007" })
+  await user.selectOptions(projectBox(), "beta")
+  expect(link.getAttribute("href")).toBe("#/features/alpha/FEAT-007")
+  await go("#/inbox")
+  await go("#/new")
+  expect(screen.getByRole("link", { name: "FEAT-007" }).getAttribute("href")).toBe("#/features/alpha/FEAT-007")
 })

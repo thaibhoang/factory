@@ -12,7 +12,8 @@ export type Decision = { draft: DecisionDraft; send: Send<Decided> }
 export type Attempt = { project: string; text: string; key: string; unclear: boolean }
 export type Submission = {
   draft: { project: string; text: string }
-  send: Send<Submitted>
+  /** The result keeps the project it was sent to: the form's may change afterwards. */
+  send: Send<Submitted & { project: string }>
   attempts: readonly Attempt[]
 }
 
@@ -102,7 +103,7 @@ export class Workspace {
     try {
       const result = await call(key, trimmed)
       if (generation !== this.generation) return
-      this.setSubmission({ ...NEW_SUBMISSION, send: { state: "done", action, result } })
+      this.setSubmission({ ...NEW_SUBMISSION, send: { state: "done", action, result: { ...result, project } } })
     } catch (e) {
       if (generation !== this.generation) return
       const error = toApiError(e)

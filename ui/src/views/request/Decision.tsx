@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import type { Closed, Decided, HumanRequest } from "@/lib/api"
 import { dateTime } from "@/lib/format"
+import { requestStateLabel } from "@/lib/labels"
 import type { DecisionDraft } from "@/lib/workspace"
 import { Section, Terms } from "./Details"
 
@@ -31,7 +32,6 @@ const FAILED: Record<string, string> = {
   approve: "Chưa duyệt được",
   dismiss: "Chưa bỏ qua được",
 }
-const STATES: Record<string, string> = { answered: "Đã trả lời", approved: "Đã duyệt", dismissed: "Đã bỏ qua" }
 const BUDGET_FORMAT = "Chỉ nhập chữ số, tối đa hai chữ số thập phân, ví dụ 5, 2.5 hoặc 2,50."
 
 /** `{}` for no extra budget, null for text that is not an amount. */
@@ -127,7 +127,7 @@ function ClosedNote({ closed }: { closed: Closed }) {
     <Section title="Yêu cầu đã đóng">
       <Terms
         items={[
-          ["Kết quả", STATES[closed.state] ?? closed.state],
+          ["Kết quả", requestStateLabel(closed.state)],
           ["Câu trả lời hoặc ghi chú", <PlainText>{closed.answer || "Không có"}</PlainText>],
           ["Người quyết định", <PlainText>{closed.closed_by ?? "Không rõ"}</PlainText>],
           ["Lúc", closed.closed_at ? dateTime(closed.closed_at) : "Không rõ"],

@@ -29,3 +29,14 @@ const FEATURE_STATES: Record<string, string> = {
 export function featureStateLabel(state: string): string {
   return Object.hasOwn(FEATURE_STATES, state) ? FEATURE_STATES[state]! : state
 }
+
+const REQUEST_STATES: Record<string, string> = {
+  open: "Đang mở",
+  answered: "Đã trả lời",
+  approved: "Đã duyệt",
+  dismissed: "Đã bỏ qua",
+}
+
+export function requestStateLabel(state: string): string {
+  return Object.hasOwn(REQUEST_STATES, state) ? REQUEST_STATES[state]! : state
+}
