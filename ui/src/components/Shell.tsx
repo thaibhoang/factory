@@ -8,7 +8,7 @@ import { createQueryClient } from "@/components/query"
 import { useServices } from "@/components/services"
 import { Button } from "@/components/ui/button"
 import type { ApiError } from "@/lib/api"
-import { useRoute } from "@/lib/route"
+import { href, useRoute } from "@/lib/route"
 import { NAVIGATION, View } from "@/views"
 
 function Logout() {
@@ -61,8 +61,8 @@ export function Shell() {
           </div>
         </header>
         <main className="mx-auto w-full max-w-3xl p-4">
-          {/* a new key per request: nothing a view holds is carried over to another one */}
-          <ErrorBoundary key={route.view === "request" ? `request/${route.id}` : route.view}>
+          {/* a new key per request and feature: nothing a view holds is carried over to another one */}
+          <ErrorBoundary key={route.view === "request" || route.view === "feature" ? href(route) : route.view}>
             <View route={route} />
           </ErrorBoundary>
         </main>

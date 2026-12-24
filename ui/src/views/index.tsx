@@ -2,6 +2,8 @@
 import type { ReactNode } from "react"
 import { Page } from "@/components/Page"
 import { href, type Route } from "@/lib/route"
+import { FeatureView } from "@/views/features/FeatureView"
+import { FeaturesView } from "@/views/features/FeaturesView"
 import { InboxView } from "@/views/inbox/InboxView"
 import { RequestView } from "@/views/request/RequestView"
 import { SubmitView } from "@/views/submit/SubmitView"
@@ -18,6 +20,11 @@ export const VIEWS: { [V in Name]: Entry<V> } = {
     Component: ({ project }) => <InboxView project={project} />,
   },
   request: { Component: ({ id }) => <RequestView id={id} /> },
+  features: {
+    nav: { label: "Tính năng", href: href({ view: "features" }) },
+    Component: ({ project }) => <FeaturesView project={project} />,
+  },
+  feature: { Component: ({ project, id }) => <FeatureView project={project} id={id} /> },
   new: { nav: { label: "Yêu cầu mới", href: href({ view: "new" }) }, Component: () => <SubmitView /> },
 }
 
