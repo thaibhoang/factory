@@ -5,19 +5,13 @@ from __future__ import annotations
 from datetime import datetime
 
 from fastapi import FastAPI, Request, Response
-from pydantic import BaseModel, ConfigDict
 from starlette.types import ASGIApp
 
 from factory.human import HumanService
-from factory.web import errors
+from factory.web import api, errors
+from factory.web.api import Body
 from factory.web.auth import SESSION_S, Auth
 from factory.web.guard import COOKIE, SESSION_KEY, Guard
-
-
-class Body(BaseModel):
-    """Base of the request models."""
-
-    model_config = ConfigDict(strict=True, extra="forbid")
 
 
 class Login(Body):
@@ -36,8 +30,8 @@ def create_app(svc: HumanService, auth: Auth, *, host: str) -> ASGIApp:
         redirect_slashes=False,
         default_response_class=errors.AsciiJSONResponse,
     )
-    app.state.service = svc
     errors.install(app)
+    app.include_router(api.router(svc))
 
     # plain `def`: run in the threadpool, as they wait for scrypt and the database
     @app.post("/api/login")
