@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { act, render, screen } from "@testing-library/react"
 import { afterEach, expect, test, vi } from "vitest"
 import { ErrorBoundary } from "@/components/ErrorBoundary"
+import { POLL } from "@/components/query"
 import { useServices } from "@/components/services"
 import { renderApp, SESSION } from "@/test/render"
 import { fail, held, noContent } from "@/test/server"
@@ -141,4 +142,59 @@ test("an error boundary keeps a failure to its part", () => {
     </ErrorBoundary>,
   )
   expect(screen.getByText("source")).toBeTruthy()
+})
+
+test("after an expiry by polling, typed text and the submit key are still there", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  VIEWS.inbox.Component = function Probe() {
+    const { api } = useServices()
+    const { data } = useQuery({ queryKey: ["inbox"], queryFn: () => api.inbox(), ...POLL })
+    return <p>{data ? `loaded ${data.length}` : "loading"}</p>
+  }
+  const { user, server, services } = renderApp("", {
+    "GET /api/requests": [{ status: 200, body: "[1]" }, NO_SESSION, { status: 200, body: "[1,2]" }],
+  })
+  await screen.findByText("loaded 1")
+  await act(async () => {
+    services.workspace.editSubmission({ project: "p", text: "work" })
+    services.workspace.editDecision("r1", { answer: "yes", budget: "2,5" })
+    await services.workspace.submit("p", "work", () => Promise.reject(new Error("lost")))
+  })
+  const attempts = services.workspace.submission().attempts
+  await act(() => vi.advanceTimersByTimeAsync(10_000))
+  await heading("Đăng nhập")
+  expect(screen.queryByText("loaded 1")).toBeNull()
+  await logIn(user)
+  await screen.findByText("loaded 2")
+  expect(services.workspace.submission().draft).toEqual({ project: "p", text: "work" })
+  expect(services.workspace.submission().attempts).toEqual(attempts)
+  expect(services.workspace.decision("r1").draft).toMatchObject({ answer: "yes", budget: "2,5" })
+  expect(server.count("GET /api/requests")).toBe(3)
+})
+
+test("logout with the session already gone discards loaded data, typed text and submit keys", async () => {
+  VIEWS.inbox.Component = function Probe() {
+    const { api } = useServices()
+    const { data } = useQuery({ queryKey: ["inbox"], queryFn: () => api.inbox() })
+    return <p>{data ? `loaded ${data.length}` : "loading"}</p>
+  }
+  const again = held()
+  const { user, services } = renderApp("", {
+    "GET /api/requests": [{ status: 200, body: "[1]" }, again.reply],
+    "POST /api/logout": NO_SESSION,
+  })
+  await screen.findByText("loaded 1")
+  await act(async () => {
+    services.workspace.editSubmission({ text: "work" })
+    services.workspace.editDecision("r1", { answer: "yes" })
+    await services.workspace.submit("p", "work", () => Promise.reject(new Error("lost")))
+  })
+  await user.click(screen.getByRole("button", { name: "Đăng xuất" }))
+  await heading("Đăng nhập")
+  expect(screen.queryByText("Phiên đăng nhập đã hết hạn.")).toBeNull()
+  expect(services.workspace.submission().draft.text).toBe("")
+  expect(services.workspace.submission().attempts).toEqual([])
+  expect(services.workspace.decision("r1").draft.answer).toBe("")
+  await logIn(user)
+  expect(await screen.findByText("loading")).toBeTruthy()
 })
