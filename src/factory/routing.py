@@ -9,6 +9,8 @@ SAME_ROLE = "$same"  # system verify_failed goes back to the author role
 NEEDS_HUMAN = "needs_human"
 VERIFY_FAILED = "verify_failed"
 APPROVING = frozenset({"approved", "done"})
+# pm closes a feature. Not in ROUTES: only a context that can check the claim offers it (`finish`).
+FINISH = ("pm", "done")
 
 ROUTES: dict[str, dict[str, str]] = {
     "ba": {"spec_ready": "pm", "needs_review": "gate_spec"},
@@ -23,15 +25,16 @@ ROUTES: dict[str, dict[str, str]] = {
 }
 
 
-def allowed_statuses(role: str) -> list[str]:
-    return [*ROUTES.get(role, {}), NEEDS_HUMAN]
+def allowed_statuses(role: str, *, finish: bool = False) -> list[str]:
+    done = [FINISH[1]] if finish and role == FINISH[0] else []
+    return [*ROUTES.get(role, {}), *done, NEEDS_HUMAN]
 
 
 def target(
     role: str, status: str, *, reviewed_from: str | None = None, same_role: str | None = None
 ) -> str | None:
     """Next role for (role, status); None when the status is not allowed for the role."""
-    if status == NEEDS_HUMAN:
+    if status == NEEDS_HUMAN or (role, status) == FINISH:
         return HUMAN
     to = ROUTES.get(role, {}).get(status)
     if to == REVIEWED_FROM:

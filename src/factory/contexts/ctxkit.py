@@ -14,6 +14,7 @@ from factory.contexts.null import NullContext, escalation_due
 from factory.handoff import handoff_from_dict, qualify
 from factory.models import HUMAN, SYSTEM, Finding, Handoff, Pack, ProjectRef, TaskCard, feature_of
 from factory.ports import HandoffError
+from factory.routing import allowed_statuses
 
 HOOK_MARK = "hook session-start"
 # dontAsk denies tools outside --allowedTools; agents need ctx_get/ctx_find/ctx_handoff (MCP server ctxkit)
@@ -74,6 +75,9 @@ class CtxkitContext:
             notes=self.native.verify_notes(project.name, subject),
             allowed_tools=CTXKIT_TOOLS,
         )
+
+    def statuses(self, role: str, subject: str) -> list[str]:
+        return allowed_statuses(role)  # ctxkit's contract decides; it has no pm `done`
 
     def latest_handoff(self, project: ProjectRef, worktree: Path, subject: str) -> Handoff | None:
         notes = self._proj(worktree).handoffs.notes(subject)

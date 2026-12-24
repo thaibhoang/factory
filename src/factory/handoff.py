@@ -74,9 +74,8 @@ def validate_native(h: Handoff, *, reviewed_from: str | None = None) -> list[str
         return [f"unknown from role {role!r}"]
     want = target(role, h.status, reviewed_from=reviewed_from, same_role=h.to_role)
     if want is None:
-        errs.append(
-            f"status {h.status!r} not allowed for {role} (allowed: {', '.join(allowed_statuses(role))})"
-        )
+        allowed = ", ".join(allowed_statuses(role, finish=bool(FEATURE_RE.match(h.subject))))
+        errs.append(f"status {h.status!r} not allowed for {role} (allowed: {allowed})")
     elif h.to_role != want:
         errs.append(f"to must be {want} for {role}/{h.status}")
     if len(h.did) > MAX_DID:
@@ -154,12 +153,11 @@ def synthetic_handoff(subject: str, role: str, outcomes: list[GateOutcome]) -> H
     )
 
 
-def instructions(role: str, subject: str) -> str:
-    statuses = ", ".join(allowed_statuses(role))
+def instructions(role: str, subject: str, statuses: list[str]) -> str:
     return (
         f"## This run\nrole: {role} · subject: {subject}\n"
         f"Finish with exactly one fenced ```handoff YAML block (subject: {subject}, from: {role}, "
-        f"to: <per your role prompt>). Allowed status: {statuses}.\n"
+        f"to: <per your role prompt>). Allowed status: {', '.join(statuses)}.\n"
     )
 
 
