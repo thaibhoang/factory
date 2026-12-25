@@ -628,7 +628,8 @@ class Orchestrator:
             self._emit(ev.TASK_DONE, plan, job, task=h.subject, pending=pending, acs=acs)
             if not pending:  # join: the feature goes back to pm once every task is done
                 done = hashlib.sha1(",".join(sorted(tasks)).encode()).hexdigest()[:8]  # new wave → new key
-                subjects = [(feat, f"{feat}:{next_role}:tasks-done:{done}")]
+                # feature ids repeat across projects and the key is unique in the whole queue
+                subjects = [(feat, f"{project.name}:{feat}:{next_role}:tasks-done:{done}")]
                 join_tasks[feat] = sorted(tasks)  # feature.done is emitted when this join job starts
         else:
             subjects = [(h.subject, f"{h.subject}:{next_role}:{h.id}")]

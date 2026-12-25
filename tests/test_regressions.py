@@ -467,6 +467,25 @@ def test_join_key_changes_with_a_new_task_wave(tmp_path: Path) -> None:
     assert len(first.enqueued) == 1 and len(second.enqueued) == 1 and len(keys) == 2
 
 
+def test_join_of_the_same_feature_id_in_two_projects(tmp_path: Path) -> None:
+    F = "FEAT-012"
+    projects = {}
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        projects[name] = {"repo_path": str(tmp_path / name), "stack": "go", "approve_spec": False}
+    o = _orch(tmp_path, projects=projects)
+    r = _r(o)
+    joins = []
+    for name in projects:
+        r.add("tech", ho(F, "tech", "gate_plan", "needs_review", refs=[T1]), subject=F)
+        r.add("qa", ho(T1, "qa", "pm", "done", verify=V), subject=T1)
+        o.run_stage(stage_job(F, "tech").model_copy(update={"project": name, "id": f"J-tech-{name}"}))
+        out = o.run_stage(stage_job(T1, "qa").model_copy(update={"project": name, "id": f"J-qa-{name}"}))
+        joins += out.enqueued
+    queued = {j.id: j.project for j in o.s.queue.jobs()}  # type: ignore[attr-defined]
+    assert [queued[j] for j in joins] == ["one", "two"]
+
+
 # -- round 4 (reviewer repros R11-R12)
 
 F = "FEAT-012"
