@@ -171,7 +171,7 @@ class Profile(BaseModel):
         return (rule.line, rule.block) if rule else (self.line_comments, self.block_comments)
 
 
-PROFILE_NAMES = ("go", "python", "python-ts", "rails", "ts")
+PROFILE_NAMES = ("finamate", "go", "python", "python-ts", "rails", "ts")
 
 
 @cache

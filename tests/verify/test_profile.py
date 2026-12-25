@@ -129,3 +129,32 @@ def test_python_ts_joins_both_profiles_and_keeps_their_rules_apart(tmp_path: Pat
     assert set(runs("src/app.py")) == {"lint", "typecheck", "test"}
     both = runs("src/app.py", "ui/src/App.tsx")
     assert "test_app.py" in both["test"] and "App.test.tsx" not in both["test"]  # pytest gets no UI test
+
+
+def test_finamate_runs_the_checks_of_the_changed_language(tmp_path: Path) -> None:
+    p = load_profile("finamate")
+    go, py = "services/tax/internal/calc/tax.go", "libs/finamate/src/finamate/a.py"
+    ui = "services/frontend/lib/a.ts"
+    for f in (go, py, ui, "docs/a.md"):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text("")
+
+    def runs(changed: str) -> set[str]:
+        return {s.name for s in p.steps if render(s, tmp_path, p, [changed], "base", False)}
+
+    assert runs(go) == {"go-build", "go-vet", "go-modules", "go-lint", "go-test"}
+    assert runs(py) == {"py-lint", "py-typecheck", "py-test"}
+    assert runs(ui) == {"ui-typecheck", "ui-lint", "ui-test"}
+    assert runs("docs/a.md") == set()
+    for path in ("go.work", "services/tax/go.sum", "services/csv-parser/requirements.txt", ".golangci.yml",
+                 "services/frontend/package-lock.json", "services/frontend/vitest.config.ts"):  # fmt: skip
+        assert is_config(path, p), path
+    for path in (
+        "services/tax/a_test.go",
+        "libs/finamate/tests/test_a.py",
+        "services/frontend/lib/a.test.ts",
+    ):
+        assert p.is_test(path), path
+    text = "a // b  # c\n"
+    assert blank_comments(text, p, "x.py") == "a // b     \n"
+    assert blank_comments(text, p, "x.go") == blank_comments(text, p, "x.ts") == "a          \n"

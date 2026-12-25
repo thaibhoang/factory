@@ -1,0 +1,97 @@
+# The Finamate monorepo (project `matefina`): Go services and `pkg/` in one go.work, Python services and
+# `libs/finamate`, a Next.js UI in `services/frontend`. A step runs when a file of its language changed and then
+# checks all modules of that language: `pkg/` and `libs/` are shared. Linters and mypy report changed files only. Set `verify: {repo_contract: false}` for
+# this repo: its `make verify` is a smoke test of the running stack, not a check of the code.
+# Not covered: migrations, sqlc output, docker files and `next build` (it downloads fonts).
+name: finamate
+extends: [go, python, ts]
+format: 'case {file} in *.go) gofmt -w {file} ;; esac'
+line_comments: ['#']
+block_comments: [['"""', '"""'], ["'''", "'''"]]
+comment_rules:
+  - {globs: ['*.go', '*.ts', '*.tsx', '*.js', '*.jsx', '*.mjs', '*.cjs'], line: ['//'], block: [['/*', '*/']]}
+env:
+  GOFLAGS: '-mod=readonly -buildvcs=false'
+  GOMODCACHE: '{cache}/gomod'
+  GOCACHE: '{cache}/gobuild'
+  VERIFY_PYTEST: 'import sys, pytest; sys.path.append(""); raise SystemExit(pytest.console_main())'
+# One venv for all Python services: their requirements pin the same versions. A new service needs its files here.
+deps:
+  lockfiles:
+    - go.work
+    - go.work.sum
+    - pkg/go.sum
+    - services/alert/go.sum
+    - services/gateway/go.sum
+    - services/market/go.sum
+    - services/portfolio/go.sum
+    - services/tax/go.sum
+    - libs/finamate/pyproject.toml
+    - services/ai-service/requirements.txt
+    - services/ai-service/requirements-dev.txt
+    - services/csv-parser/requirements.txt
+    - services/csv-parser/requirements-dev.txt
+    - services/data-pipeline/requirements.txt
+    - services/data-pipeline/requirements-dev.txt
+    - services/frontend/package-lock.json
+  # the workspace needs modules that no single service does, but downloading them rewrites go.work.sum: put it back
+  install: 'set -e; cp go.work.sum "$VERIFY_DEPS/go.work.sum"; r=0; go mod download || r=1;
+    cat "$VERIFY_DEPS/go.work.sum" > go.work.sum; [ $r = 0 ];
+    for m in pkg/go.mod services/*/go.mod; do (cd "$(dirname "$m")" && GOWORK=off go mod download && GOWORK=off go mod verify); done;
+    export UV_CACHE_DIR="$VERIFY_CACHE/uv"; uv venv -q --python python3.12 "$VERIFY_DEPS/venv"; set --;
+    for r in libs/finamate/pyproject.toml services/*/requirements*.txt; do set -- "$@" -r "$r"; done;
+    uv pip install -q --python "$VERIFY_DEPS/venv/bin/python" "$@";
+    F=services/frontend; mkdir -p "$VERIFY_DEPS/$F"; cp $F/package.json $F/package-lock.json "$VERIFY_DEPS/$F/";
+    npm ci --ignore-scripts --no-audit --no-fund --prefix "$VERIFY_DEPS/$F" --cache "$VERIFY_CACHE/npm"'
+  link: services/frontend/node_modules
+  env: {VERIFY_PYTHON: '{deps}/venv/bin/python'}
+steps:
+  # `{files}` only decides whether a step runs
+  - {name: go-build, scope: changed, files: ['*.go', go.mod, go.sum], timeout_s: 600, parser: go,
+     cmd: ': {files}; go build ./pkg/... ./services/alert/... ./services/gateway/... ./services/market/... ./services/portfolio/... ./services/tax/...'}
+  - {name: go-vet, scope: changed, files: ['*.go', go.mod, go.sum], timeout_s: 600, parser: go,
+     cmd: ': {files}; go vet ./pkg/... ./services/alert/... ./services/gateway/... ./services/market/... ./services/portfolio/... ./services/tax/...'}
+  # each service alone, as its Dockerfile builds it: the workspace hides a go.mod that lacks a dependency
+  - {name: go-modules, scope: changed, files: ['*.go', go.mod, go.sum], timeout_s: 600,
+     cmd: ': {files}; r=0; for m in pkg/go.mod services/*/go.mod; do (cd "$(dirname "$m")" && GOWORK=off go build ./...) || { echo "module $m"; r=1; }; done; exit $r'}
+  # filtered here and not with `--new-from-patch={patch}`: the docker sandbox does not mount the patch file
+  - {name: go-lint, scope: changed, files: ['*.go'], timeout_s: 600, parser: go,
+     cmd: 'T="$(mktemp -d)"; golangci-lint run --print-issued-lines=false --max-issues-per-linter 0 --max-same-issues 0
+       ./pkg/... ./services/alert/... ./services/gateway/... ./services/market/... ./services/portfolio/... ./services/tax/... > "$T/out" 2> "$T/err";
+       c=$?; r=0; [ $c -le 1 ] || { cat "$T/out" "$T/err"; r=1; };
+       for f in {files}; do if grep -F -- "${f#./}:" "$T/out"; then r=1; fi; done; exit $r'}
+  - {name: go-test, kind: test, scope: changed, files: ['*.go', go.mod, go.sum], timeout_s: 900, parser: gotest,
+     evidence: '^\s*--- PASS: ',
+     cmd: ': {files}; go test -count=1 -v {race} ./pkg/... ./services/alert/... ./services/gateway/... ./services/market/... ./services/portfolio/... ./services/tax/...',
+     collect: ": {files}; go test -count=1 -run '^$' ./pkg/... ./services/alert/... ./services/gateway/... ./services/market/... ./services/portfolio/... ./services/tax/..."}
+  - {name: py-lint, scope: changed, files: ['*.py'], timeout_s: 120, parser: ruff,
+     cmd: 'ruff check --no-cache --output-format concise {files}'}
+  # the whole of each service is checked, but only errors in changed files count: older files have many
+  - {name: py-typecheck, scope: changed, files: ['*.py'], timeout_s: 600, parser: mypy,
+     cmd: 'R="$PWD"; T="$(mktemp -d)"; export MYPYPATH="$R/libs/finamate/src"; r=0;
+       m() { (cd "$1" && "$VERIFY_PYTHON" -P -m mypy --cache-dir=/dev/null --disable-error-code import-untyped --config-file "$R/pyproject.toml" "$2") > "$T/out" 2>&1;
+       c=$?; sed "s#^$R/##; s#^$2/#$1/$2/#" "$T/out" >> "$T/all"; [ $c -le 1 ] || { cat "$T/out"; r=1; }; };
+       for s in services/data-pipeline services/csv-parser services/ai-service; do m $s app; done; m libs/finamate src/finamate;
+       for f in {files}; do grep -F -- "${f#./}:" "$T/all" | grep ": error:" | sort -u > "$T/hit"; if [ -s "$T/hit" ]; then cat "$T/hit"; r=1; fi; done; exit $r'}
+  # from each directory: every service has its own package `app` and its own pytest settings
+  - {name: py-test, kind: test, scope: changed, files: ['*.py', 'requirements*.txt'], timeout_s: 900, parser: pytest,
+     evidence: '\b([1-9]\d*) passed\b',
+     cmd: ': {files}; export PYTHONPATH="$PWD/libs/finamate/src" PYTHONPYCACHEPREFIX="$(mktemp -d)"; r=0;
+       for s in libs/finamate services/data-pipeline services/csv-parser services/ai-service; do echo "== $s";
+       (cd $s && "$VERIFY_PYTHON" -B -P -c "$VERIFY_PYTEST" -q --tb=line -p no:cacheprovider tests) || r=1; done; exit $r',
+     collect: ': {files}; export PYTHONPATH="$PWD/libs/finamate/src" PYTHONPYCACHEPREFIX="$(mktemp -d)"; r=0;
+       for s in libs/finamate services/data-pipeline services/csv-parser services/ai-service; do echo "== $s";
+       (cd $s && "$VERIFY_PYTHON" -B -P -c "$VERIFY_PYTEST" -q --collect-only -p no:cacheprovider tests) || r=1; done; exit $r'}
+  - {name: ui-typecheck, scope: changed, files: ['services/frontend/**'], timeout_s: 600, parser: tsc,
+     cmd: ': {files}; cd services/frontend && node_modules/.bin/tsc --noEmit --incremental false'}
+  - {name: ui-lint, scope: changed, timeout_s: 300, parser: eslint,
+     files: ['services/frontend/**/*.ts', 'services/frontend/**/*.tsx', 'services/frontend/**/*.js', 'services/frontend/**/*.mjs'],
+     cmd: 'R="$PWD"; set --; for f in {files}; do set -- "$@" "$R/${f#./}"; done;
+       cd services/frontend && node_modules/.bin/eslint --max-warnings 0 --no-warn-ignored --ignore-pattern next-env.d.ts "$@"'}
+  # in a copy: Vite writes the compiled config into node_modules, which is read-only here
+  - {name: ui-test, kind: test, scope: changed, files: ['services/frontend/**'], timeout_s: 600,
+     evidence: 'Tests\s+([1-9]\d*) passed',
+     cmd: ': {files}; T="$(mktemp -d)"; D="$VERIFY_DEPS/services/frontend/node_modules"; cp -a services/frontend "$T/ui" && cd "$T/ui" && rm node_modules
+       && mkdir node_modules && ln -s "$D"/* "$D/.bin" node_modules/ && NO_COLOR=1 node_modules/.bin/vitest run',
+     collect: ': {files}; T="$(mktemp -d)"; D="$VERIFY_DEPS/services/frontend/node_modules"; cp -a services/frontend "$T/ui" && cd "$T/ui" && rm node_modules
+       && mkdir node_modules && ln -s "$D"/* "$D/.bin" node_modules/ && node_modules/.bin/vitest list'}

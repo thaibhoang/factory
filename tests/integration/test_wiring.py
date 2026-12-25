@@ -107,7 +107,8 @@ def test_project_stack_picks_the_docker_image_over_marker_files(tmp_path: Path) 
     assert "factory-go:latest" in argv(plain)  # detection is the fallback
     for stack, img in (("python", "factory-python:latest"), ("ts", "factory-node:latest"),
                        ("rails", "factory-ruby:latest"),
-                       ("python-ts", "factory-python-ts:latest")):  # fmt: skip
+                       ("python-ts", "factory-python-ts:latest"),
+                       ("finamate", "factory-finamate:latest")):  # fmt: skip
         rec = Recorder()
         StackSandbox(rec, stack).exec(plain)
         assert rec.seen[0].image == stack and img in argv(rec.seen[0])

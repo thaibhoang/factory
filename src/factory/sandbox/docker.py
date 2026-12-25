@@ -66,7 +66,9 @@ class SandboxConfig(BaseModel):
     cpus: float = Field(2.0, gt=0)
     memory: str = "2g"
     pids_limit: int = Field(512, ge=16)
-    read_only_stacks: list[str] = Field(default_factory=lambda: ["go", "python", "python-ts", "node", "ruby"])
+    read_only_stacks: list[str] = Field(
+        default_factory=lambda: ["finamate", "go", "python", "python-ts", "node", "ruby"]
+    )
     tmpfs_size: str = "1g"
     user: str = "auto"  # "auto" = owner uid:gid of the worktree; or "uid:gid"
     env_allow: list[str] = Field(default_factory=lambda: list(DEFAULT_ENV_ALLOW))  # name globs
