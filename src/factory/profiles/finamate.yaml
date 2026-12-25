@@ -6,6 +6,7 @@
 name: finamate
 extends: [go, python, ts]
 format: 'case {file} in *.go) gofmt -w {file} ;; esac'
+generated: [services/frontend/.next]
 line_comments: ['#']
 block_comments: [['"""', '"""'], ["'''", "'''"]]
 comment_rules:

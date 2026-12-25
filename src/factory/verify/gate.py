@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -90,6 +91,30 @@ def write_patch(cs: ChangeSet, path: Path) -> Path:
     return path
 
 
+def drop_generated(worktree: Path, base: Manifest, profile: Profile, deps_root: Path | None) -> Manifest:
+    """Delete `generated` dirs and the worktree's own `deps.link`; returns `base` without them. An agent that
+    ran `npm ci` or a build would otherwise have "changed" thousands of files. A dir with files that were not
+    git-ignored at the pin is part of the project and stays."""
+    dirs = list(profile.generated)
+    if deps_root is not None and profile.deps is not None and profile.deps.link:
+        dirs.append(profile.deps.link)
+    gone: list[str] = []
+    for d in dirs:
+        inside = (d, f"{d}/")
+        if any(changeset.under(p, inside) and not changeset.under(p, base.ignored) for p in base.files):
+            continue
+        path = worktree / d
+        if not path.parent.resolve().is_relative_to(worktree.resolve()):
+            continue  # a parent is a symlink out of the worktree: never delete there
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+        gone += inside
+    files = {p: e for p, e in base.files.items() if not changeset.under(p, gone)}
+    return Manifest(files, base.ignored, base.base_sha)
+
+
 def verify_worktree(
     *,
     sandbox: Sandbox,
@@ -113,6 +138,7 @@ def verify_worktree(
     files are compared with `base` (CLI). `own`: globs of protected files this role writes itself (QA's
     acceptance tests): their current version takes part in the proof run."""
     globs = [*(protected or []), *protected_in(base, store)]
+    base = drop_generated(worktree, base, profile, deps_root)
     cs = changeset.compute(worktree, base, store, dangerous=dangerous(profile), always_text=textual(profile))
     ac = anticheat.check(cs, profile, protected=globs, allow_config=allow_config, pristine=pristine)
     proof = _proof_files(cs, store, profile, globs, pristine, own or [])

@@ -151,6 +151,9 @@ class Profile(BaseModel):
     config_globs: tuple[str, ...] = Field(default=())  # stack's verify/lint config, on top of COMMON
     config_sections: tuple[SectionRule, ...] = ()
     lockfiles: tuple[str, ...] = ()  # dependency pins: changes are config (major unless allowed)
+    # Build output an agent may leave behind (git-ignored dirs, e.g. `.next`): deleted before the checks, like
+    # the worktree's own copy of `deps.link`, so it is neither a change nor an input of a check.
+    generated: tuple[str, ...] = ()
     test_requires: tuple[TestRequire, ...] = ()
     # Static tamper detector (see TamperRule): code that can end the test process or reach into the test
     # runner. A cheap layer against in-process tampering; gate_code reviewing the diff is the backstop.

@@ -36,7 +36,5 @@ def run_timeline(repo: TraceRepo, run_id: str) -> dict[str, Any] | None:
             "cost_usd": run["counted_usd"],
         },
         "tools": repo.get(run_id),
-        "events": [
-            {"ts": e["ts"], "kind": e["kind"], "data": e["data"]} for e in repo.events(run_id=run_id)
-        ],
+        "events": [{"ts": e["ts"], "kind": e["kind"], "data": e["data"]} for e in repo.events(run_id=run_id)],
     }
