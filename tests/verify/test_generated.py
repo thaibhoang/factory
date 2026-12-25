@@ -50,3 +50,10 @@ def test_never_deletes_through_a_symlink(tmp_path: Path) -> None:
     (wt / UI).symlink_to(out)
     drop_generated(wt, Manifest({}), load_profile("finamate"), None)
     assert (out / ".next/keep").exists()
+
+
+def test_every_python_service_venv_of_finamate_is_dropped(tmp_path: Path) -> None:
+    venvs = [f"services/{s}/.venv" for s in ("ai-service", "csv-parser", "data-pipeline")]
+    _write(tmp_path, *(f"{v}/lib/test_x.py" for v in venvs))
+    drop_generated(tmp_path, Manifest({}), load_profile("finamate"), None)
+    assert not any((tmp_path / v).exists() for v in venvs)
