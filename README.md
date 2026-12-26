@@ -65,7 +65,7 @@ systemd: `deploy/factory-worker.service` (see `docs/OPERATIONS.md`).
 | queue | `queue pause` / `resume` (kill switch), `queue status`, `queue cancel JOB`, `queue reap`, `queue mark-merged PROJECT TASK` |
 | web | `web` (browser UI and API with login), `web set-password` (see OPERATIONS "Web UI and API") |
 | evals | `evals run --suite smoke --variant NAME [--fake] [--config VARIANT.yaml]`, `evals compare A B`, `evals list` |
-| learning | `learning mine`, `learning list`, `learning accept ID` (prints the patch, applies nothing), `learning reject ID` |
+| learning | `learning mine`, `learning note PROJECT SUBJECT "text"` (a lesson the factory missed), `learning list`, `learning accept ID` (prints the patch, applies nothing), `learning reject ID` |
 
 Plugin commands appear only when the plugin is listed in `plugins:` of the loaded config.
 

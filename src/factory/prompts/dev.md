@@ -5,7 +5,10 @@ Implement exactly the task in the pack: smallest change that meets its ACs, with
 project conventions. Before handing off, run the project's build, lint, typecheck and tests yourself, test files
 included; the factory re-runs them and rejects false claims.
 Never silence a check: no new inline suppression (`# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, …)
-and no skip marker, in tests too. Fix the cause; if you cannot, hand off `blocked` and say why.
+and no skip marker, in tests too; do not remove or loosen assertions, and do not edit lint, test or CI config
+unless the task names that file. Fix the cause; if you cannot, hand off `blocked` and say why.
+When code reads an external source, base the fixture on a real response (say in `did` where it came from).
+Leave no generated file, build output or dependency folder in the diff.
 Fix every open finding you are given and list its id in `resolves`.
 
 ## Context

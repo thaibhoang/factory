@@ -181,6 +181,33 @@ class LearningRepo:
             )
             return cur.rowcount == 1
 
+    def occurrences(self, since: datetime | None = None) -> list[Occurrence]:
+        """Oldest first."""
+        rows = self.db.query(
+            "SELECT * FROM finding_occurrences WHERE ts >= ? ORDER BY ts, finding_id",
+            (ts_text(since) if since else "",),
+        )
+        return [Occurrence(**dict(r)) for r in rows]
+
+    def resign(self, o: Occurrence, signature: str, sig_key: str) -> None:
+        """Move an occurrence to another signature (the way signatures are made has changed)."""
+        with self.db.tx() as c:
+            c.execute(
+                "UPDATE finding_occurrences SET signature=?, sig_key=?"
+                " WHERE project=? AND subject=? AND finding_id=?",
+                (signature, sig_key, o.project, o.subject, o.finding_id),
+            )
+
+    def answer(self, request_id: str) -> tuple[str, str] | None:
+        """(what was asked, what the human answered) of an answered request."""
+        rows = self.db.query(
+            "SELECT reason, data, answer FROM human_requests WHERE id=? AND state='answered'", (request_id,)
+        )
+        if not rows or not rows[0]["answer"]:
+            return None
+        asked = "; ".join(json.loads(rows[0]["data"] or "{}").get("questions") or [])
+        return asked or str(rows[0]["reason"] or ""), str(rows[0]["answer"])
+
     def stats(self, since: datetime, signature: str | None = None) -> list[SignatureStats]:
         """Occurrences and distinct (project, subject) pairs per signature since `since`."""
         sql = (

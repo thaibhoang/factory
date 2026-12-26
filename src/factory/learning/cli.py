@@ -43,13 +43,31 @@ def _open(ctx: typer.Context) -> Iterator[tuple[Miner, Store]]:
 @cli.command("mine")
 def mine_cmd(ctx: typer.Context) -> None:
     """Backfill findings from the event log and propose every signature over the threshold."""
-    from factory.events import HANDOFF_ACCEPTED
+    from factory.events import HANDOFF_ACCEPTED, HUMAN_ANSWERED
 
     with _open(ctx) as (miner, store):
-        new = miner.mine(store.events.list(kind=HANDOFF_ACCEPTED))
+        kinds = (HANDOFF_ACCEPTED, HUMAN_ANSWERED)
+        new = miner.mine(e for kind in kinds for e in store.events.list(kind=kind))
         for p in new:
             typer.echo(f"{p.id} {p.kind} {p.occurrences}x/{p.subjects} subjects → {p.path}")
         typer.echo(f"{len(new)} new proposal(s)")
+
+
+@cli.command("note")
+def note_cmd(
+    ctx: typer.Context,
+    project: str,
+    subject: str,
+    text: str,
+    at: Annotated[str, typer.Option(help="path:line it is about")] = "",
+) -> None:
+    """Record a lesson the factory missed, e.g. a bug found while testing or merging SUBJECT."""
+    if not text.strip():
+        typer.echo("the note is empty", err=True)
+        raise typer.Exit(2)
+    with _open(ctx) as (miner, _store):
+        new = miner.note(project, subject, text, at)
+        typer.echo("noted" + "".join(f"\n{p.id} {p.kind} → {p.path}" for p in new))
 
 
 @cli.command("list")

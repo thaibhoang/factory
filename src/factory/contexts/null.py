@@ -44,6 +44,21 @@ EFFECTIVE = {
 DETERMINISTIC_SOURCES = frozenset({"verify", "anticheat"})
 
 
+def card_text(task: str, card: Mapping[str, Any]) -> str:
+    """The task card as pack text: without task files, this is the only place an agent can read its scope."""
+    lines = [f"## Your task: {task}" + (f" — {card['title']}" if card.get("title") else "")]
+    for key, label in (
+        ("acs", "Acceptance criteria (full text in the feature spec)"),
+        ("code", "Files it touches"),
+        ("after", "Runs after"),
+        ("labels", "Labels"),
+    ):
+        if card.get(key):
+            lines.append(f"- {label}: {', '.join(card[key])}")
+    lines.append("- Other tasks of the feature are not in scope.")
+    return "\n".join(lines) + "\n"
+
+
 class NullContext:
     def __init__(self, repo: ContextRepo, clock: Clock, *, pack_budget_tokens: int = 6000) -> None:
         self.repo = repo
@@ -55,6 +70,8 @@ class NullContext:
         self, project: ProjectRef, worktree: Path, role: str, subject: str, payload: Mapping[str, Any]
     ) -> Pack:
         parts: list[str] = []
+        if card := self.task_meta(project, worktree, subject):
+            parts.append(card_text(subject, card))
         last = self.latest_handoff(project, worktree, subject)
         feat = feature_of(subject)
         if last is None and feat and feat != subject:

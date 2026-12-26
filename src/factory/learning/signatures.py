@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -51,6 +52,13 @@ _PHRASES = [
     ),
     (re.compile(r"\b(?:no|without|lacks?|lacking|missing|absent)\s+"), "missing "),
     (re.compile(r"\bdoes(?:n't| not)\s+"), "missing "),
+    # Vietnamese (reviews are often written in it)
+    (
+        re.compile(r"\b(?:chưa|không)\s+(?:được\s+)?(?:định nghĩa|xác định|quy định|nêu|ghi|nói|rõ)\b"),
+        "undefined",
+    ),
+    (re.compile(r"\b(?:nuốt|bỏ qua|(?:chưa|không) (?:kiểm tra|xử lý|bắt))\b"), "unchecked"),
+    (re.compile(r"\b(?:thiếu|chưa có|không có|chưa đòi|không đòi)\s+"), "missing "),
 ]
 SYNONYMS = {
     "err": "error",
@@ -152,9 +160,62 @@ STOPWORDS = frozenset(
         "used",
         "line",
         "lines",
+        # Vietnamese function words
+        *[
+            "và",
+            "của",
+            "là",
+            "có",
+            "các",
+            "cho",
+            "khi",
+            "thì",
+            "mà",
+            "nếu",
+            "với",
+            "để",
+            "đã",
+            "đang",
+            "sẽ",
+            "được",
+            "bị",
+            "này",
+            "đó",
+            "trong",
+            "ngoài",
+            "trên",
+            "dưới",
+            "từ",
+        ],
+        *[
+            "theo",
+            "hay",
+            "hoặc",
+            "như",
+            "một",
+            "những",
+            "vào",
+            "ra",
+            "lại",
+            "nên",
+            "cần",
+            "phải",
+            "còn",
+            "chỉ",
+            "cả",
+            "sau",
+            "trước",
+            "nào",
+            "ở",
+            "do",
+            "vì",
+            "tại",
+            "rồi",
+        ],
+        *["chưa", "không"],
     }
 )
-_TOKEN = re.compile(r"[a-z][a-z_]*")
+_TOKEN = re.compile(r"[^\W\d_][^\W\d]*")  # letters of any script: ASCII only would cut "nghĩa" to "ngh"
 
 
 NO_STEM = frozenset(
@@ -164,7 +225,7 @@ NO_STEM = frozenset(
 
 def _stem(w: str) -> str:
     """Crude suffix stripping; a final -e goes too, so close/closed/closes all give `clos`."""
-    if w in NO_STEM:
+    if w in NO_STEM or not w.isascii():
         return w
     for suffix in ("ing", "ed", "es", "s"):
         if len(w) > len(suffix) + 3 and w.endswith(suffix):
@@ -174,7 +235,7 @@ def _stem(w: str) -> str:
 
 
 def keywords(msg: str) -> tuple[str, ...]:
-    text = msg.lower().replace("\u2019", "'")
+    text = unicodedata.normalize("NFC", msg).lower().replace("\u2019", "'")
     text = re.sub(r"\b(?:can't|cannot)\b", "can not", text)
     text = re.sub(r"\bwon't\b", "will not", text)
     text = re.sub(r"(\w)n't\b", r"\1 not", text)  # isn't → is not, before quotes are stripped
@@ -184,7 +245,7 @@ def keywords(msg: str) -> tuple[str, ...]:
         text = rx.sub(repl, text)
     out = set()
     for tok in _TOKEN.findall(text):
-        if tok in STOPWORDS or len(tok) < 3:
+        if tok in STOPWORDS or len(tok) < (3 if tok.isascii() else 2):
             continue
         w = SYNONYMS.get(tok) or SYNONYMS.get(_stem(tok)) or _stem(tok)
         out.add(w)
@@ -240,3 +301,17 @@ def signature(finding: Mapping[str, object]) -> Signature:
         path=path,
         keywords=keywords(str(finding.get("msg") or "")),
     )
+
+
+SIMILAR = 0.6  # shared / all keywords
+MIN_SHARED = 3  # short keyword sets overlap by chance
+
+
+def similarity(one: str, two: str) -> float:
+    """How alike two signature keys are (0 to 1): 0 unless severity, language and file kind agree."""
+    (head1, kw1), (head2, kw2) = one.rsplit("|", 1), two.rsplit("|", 1)
+    a, b = set(kw1.split()), set(kw2.split())
+    shared = len(a & b)
+    if head1 != head2 or not shared or (a != b and shared < MIN_SHARED):
+        return 0.0
+    return shared / len(a | b)
