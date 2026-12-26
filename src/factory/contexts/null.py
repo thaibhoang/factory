@@ -44,8 +44,9 @@ EFFECTIVE = {
 DETERMINISTIC_SOURCES = frozenset({"verify", "anticheat"})
 
 
-def card_text(task: str, card: Mapping[str, Any]) -> str:
-    """The task card as pack text: without task files, this is the only place an agent can read its scope."""
+def card_text(task: str, card: Mapping[str, Any], docs: list[str]) -> str:
+    """The task's scope as pack text. No task file holds it: it is a card in a handoff, or (features that
+    went through `tech`) a section of the plan, one of `docs`."""
     lines = [f"## Your task: {task}" + (f" — {card['title']}" if card.get("title") else "")]
     for key, label in (
         ("acs", "Acceptance criteria (full text in the feature spec)"),
@@ -55,6 +56,10 @@ def card_text(task: str, card: Mapping[str, Any]) -> str:
     ):
         if card.get(key):
             lines.append(f"- {label}: {', '.join(card[key])}")
+    if docs:
+        lines.append(
+            f"- {'Spec and plan' if card else 'Scope, files and ACs: read the task in'}: {', '.join(docs)}"
+        )
     lines.append("- Other tasks of the feature are not in scope.")
     return "\n".join(lines) + "\n"
 
@@ -70,8 +75,9 @@ class NullContext:
         self, project: ProjectRef, worktree: Path, role: str, subject: str, payload: Mapping[str, Any]
     ) -> Pack:
         parts: list[str] = []
-        if card := self.task_meta(project, worktree, subject):
-            parts.append(card_text(subject, card))
+        docs = self._task_docs(project.name, subject)
+        if (card := self.task_meta(project, worktree, subject)) or docs:
+            parts.append(card_text(subject, card, docs))
         last = self.latest_handoff(project, worktree, subject)
         feat = feature_of(subject)
         if last is None and feat and feat != subject:
@@ -327,6 +333,19 @@ class NullContext:
                 if card.id == task:
                     return card.meta()
         return {}
+
+    def _task_docs(self, project: str, task: str) -> list[str]:
+        """Documents the feature's authors cite (spec, plan), first cited first; [] for a feature."""
+        feature = feature_of(task)
+        if feature is None or feature == task:
+            return []
+        refs = (
+            r.split("#")[0]
+            for h in self.repo.handoffs(project, feature)
+            if h.from_role in ("ba", "tech", "pm")
+            for r in h.refs
+        )
+        return [r for r in dict.fromkeys(refs) if r.endswith(".md") and feature in r]
 
     def tasks(self, project: ProjectRef, worktree: Path, feature: str) -> dict[str, str]:
         ids = self._task_ids(project.name, feature)

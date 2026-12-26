@@ -39,3 +39,22 @@ def test_card_is_in_the_pack_after_the_plan_gate(tmp_path: Path, role: str) -> N
         assert "## Your task" not in ctx.pack(proj, tmp_path, role, "T-001-09", {}).text  # no card
     finally:
         store.close()
+
+
+def test_task_without_a_card_is_pointed_to_the_plan(tmp_path: Path) -> None:
+    """`tech` writes the task split into the plan and lists only the ids in its handoff."""
+    store = Store.open(tmp_path / "db.sqlite")
+    try:
+        ctx = NullContext(store.context, FakeClock())
+        proj = ProjectRef(name="demo", repo_path=tmp_path, stack="go")
+        spec, plan = "docs/specs/FEAT-001.md", "docs/specs/FEAT-001-plan.md"
+        for role, refs in (
+            ("ba", [spec, "docs/ROADMAP.md"]),
+            ("tech", [f"{spec}#ac", plan, "T-001-01"]),
+        ):
+            h = _handoff("FEAT-001", role, "gate_plan" if role == "tech" else "gate_spec", "needs_review", [])
+            ctx.submit_handoff(proj, tmp_path, h.model_copy(update={"refs": refs}))
+        text = ctx.pack(proj, tmp_path, "dev", "T-001-01", {}).text
+        assert f"## Your task: T-001-01\n- Scope, files and ACs: read the task in: {spec}, {plan}\n" in text
+    finally:
+        store.close()
