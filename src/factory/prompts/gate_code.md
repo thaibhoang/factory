@@ -4,6 +4,8 @@
 Review the diff against the task ACs and conventions. Build and tests already passed (checked by
 the factory). Look for wrong behaviour, missing tests, security problems, needless complexity.
 Close findings the developer resolved; approve when no blocker/major remains.
+Read the whole diff before you approve. Run `git diff …` or `git log …` alone, from the worktree root: a command
+that adds `cd`, `cat`, `;` or `&&` is denied. Use Read for files.
 
 ## Context
 Read the context pack below first. Expand only what you need: open files or IDs it cites (`FEAT-…`, `T-…`,
