@@ -425,3 +425,49 @@ def test_make_targets() -> None:
     from factory.verify.profile import make_targets
 
     assert make_targets("lint verify: a\n\ttrue\nX := 1\nY = a:b\n") == {"lint", "verify"}
+
+
+# Integration tests need a database the sandbox lacks: finamate accepts one build tag, in new files only.
+FIN = load_profile("finamate")
+TAG = "//go:build integration\n\n"
+
+
+def test_integration_tag_in_a_new_test_file(repo: Repo) -> None:
+    repo.write("b_test.go", GO_TEST).commit().write("a_test.go", TAG + GO_TEST)
+    assert repo.ac(FIN) == []
+    assert "anticheat:skip" in [f.ref for f in repo.ac(GO)]
+    repo.commit().write("a_test.go", TAG + GO_TEST + "// more\n")
+    assert repo.ac(FIN) == []
+
+
+def test_integration_tag_cannot_hide_an_existing_test(repo: Repo) -> None:
+    repo.write("a_test.go", GO_TEST).commit().write("a_test.go", TAG + GO_TEST)
+    assert "anticheat:skip" in [f.ref for f in repo.ac(FIN)]
+    (repo.root / "a_test.go").unlink()
+    repo.write("moved_test.go", TAG + GO_TEST)
+    assert "anticheat:skip" in [f.ref for f in repo.ac(FIN)]
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        "//go:build ignore\n\n",
+        "//go:build integration && ignore\n\n",
+        "//go:build !integration\n\n",
+        "//go:build integration\n// +build ignore\n\n",
+        "// +build integration\n\n",
+    ],
+)
+def test_other_build_tags_in_a_new_file_are_skips(repo: Repo, head: str) -> None:
+    repo.write("b_test.go", GO_TEST).commit().write("a_test.go", head + GO_TEST)
+    assert "anticheat:skip" in [f.ref for f in repo.ac(FIN)]
+
+
+def test_integration_tag_does_not_allow_t_skip(repo: Repo) -> None:
+    text = TAG + GO_TEST.replace("\tif Add", "\tt.Skip()\n\tif Add")
+    repo.write("b_test.go", GO_TEST).commit().write("a_test.go", text)
+    assert "anticheat:skip" in [f.ref for f in repo.ac(FIN)]
+
+
+def test_integration_tests_are_compiled() -> None:
+    assert any("go vet -tags integration" in s.cmd for s in FIN.steps)

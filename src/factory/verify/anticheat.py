@@ -181,6 +181,7 @@ class _Rules:
     profile: Profile
     skip: Patterns
     raw_skip: Patterns
+    new_file_skips: Patterns
     asserts: Patterns
     suppress: Patterns
 
@@ -193,6 +194,7 @@ class _Rules:
             p,
             comp(p.skip_markers),
             comp(p.raw_skip_markers),
+            comp(p.new_file_skips),
             comp(p.assert_patterns),
             comp(p.suppress_patterns),
         )
@@ -346,7 +348,10 @@ def _test_rules(f: FileDiff, r: _Rules) -> list[Finding]:
         return [_finding("deleted", "major", f, 1, msg)]
     out: list[Finding] = []
     base_c, head_c = blank_comments(f.base, p, f.path), blank_comments(f.head, p, f.path)
-    head_skips = sorted(_hits(head_c, r.skip) + _hits(f.head, r.raw_skip))
+    head_raw = _hits(f.head, r.raw_skip)
+    if f.old is None:
+        head_raw = [(n, ln) for n, ln in head_raw if not any(x.search(ln) for x in r.new_file_skips)]
+    head_skips = sorted(_hits(head_c, r.skip) + head_raw)
     if len(head_skips) > len(_hits(base_c, r.skip)) + len(_hits(f.base, r.raw_skip)):
         lines = f.head.splitlines()
         n = _first_new([(k, lines[k - 1]) for k, _ in head_skips], f.base)

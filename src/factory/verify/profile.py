@@ -143,6 +143,10 @@ class Profile(BaseModel):
     # blanked; raw_skip_markers (directives such as `//go:build ignore`) and suppress_patterns see raw text.
     skip_markers: tuple[str, ...] = ()
     raw_skip_markers: tuple[str, ...] = ()
+    # raw skip markers a NEW test file may carry (tests that need a service the sandbox lacks). Such tests are
+    # not run by verify: the profile needs a step that compiles them, and a human runs them before merging.
+    # Adding one to an existing or moved test file is still a skip.
+    new_file_skips: tuple[str, ...] = ()
     assert_patterns: tuple[str, ...] = ()
     suppress_patterns: tuple[str, ...] = ()  # inline lint/type suppressions, any changed file
     line_comments: tuple[str, ...] = ()

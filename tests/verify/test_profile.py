@@ -142,7 +142,7 @@ def test_finamate_runs_the_checks_of_the_changed_language(tmp_path: Path) -> Non
     def runs(changed: str) -> set[str]:
         return {s.name for s in p.steps if render(s, tmp_path, p, [changed], "base", False)}
 
-    assert runs(go) == {"go-build", "go-vet", "go-modules", "go-lint", "go-test"}
+    assert runs(go) == {"go-build", "go-vet", "go-vet-integration", "go-modules", "go-lint", "go-test"}
     assert runs(py) == {"py-lint", "py-typecheck", "py-test"}
     assert runs(ui) == {"ui-typecheck", "ui-lint", "ui-test"}
     assert runs("docs/a.md") == set()

@@ -13,6 +13,9 @@ generated:
   - services/data-pipeline/.venv
   - libs/finamate/build
   - libs/finamate/src/finamate.egg-info
+# Tests that need a real PostgreSQL: not run here (the sandbox has no database), only compiled by go-vet-integration.
+# Whoever merges the feature runs them first.
+new_file_skips: ['^//go:build integration$']
 line_comments: ['#']
 block_comments: [['"""', '"""'], ["'''", "'''"]]
 comment_rules:
@@ -58,6 +61,8 @@ steps:
      cmd: ': {files}; go build ./pkg/... ./services/alert/... ./services/gateway/... ./services/market/... ./services/portfolio/... ./services/tax/...'}
   - {name: go-vet, scope: changed, files: ['*.go', go.mod, go.sum], timeout_s: 600, parser: go,
      cmd: ': {files}; go vet ./pkg/... ./services/alert/... ./services/gateway/... ./services/market/... ./services/portfolio/... ./services/tax/...'}
+  - {name: go-vet-integration, scope: changed, files: ['*.go', go.mod, go.sum], timeout_s: 600, parser: go,
+     cmd: ': {files}; go vet -tags integration ./pkg/... ./services/alert/... ./services/gateway/... ./services/market/... ./services/portfolio/... ./services/tax/...'}
   # each service alone, as its Dockerfile builds it: the workspace hides a go.mod that lacks a dependency
   - {name: go-modules, scope: changed, files: ['*.go', go.mod, go.sum], timeout_s: 600,
      cmd: ': {files}; r=0; for m in pkg/go.mod services/*/go.mod; do (cd "$(dirname "$m")" && GOWORK=off go build ./...) || { echo "module $m"; r=1; }; done; exit $r'}
